@@ -233,8 +233,9 @@ The two values have these effects:
 In `performance` mode, the migration runs one WAL worker.
 A later release can permit more than one worker in this mode.
 
-This release gives no throughput recommendation for either mode.
 `performance` mode is available on request only, and `sqlite` mode stays the default with the behaviour of the earlier releases.
+[Performance tuning](operations/performance.md#what-we-measured-with-the-release-images) gives the numbers of one workload in both modes.
+They come from one workload shape on one machine.
 Measure your own workload in both modes before you select one.
 
 When `mode` is not set, the migration uses `sqlite`.
