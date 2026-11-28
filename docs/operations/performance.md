@@ -41,10 +41,55 @@ Receive appends the pgoutput stream unchanged to segment files on the work volum
 There is no `*-output.db` file, no `*-replay.db` file and no transform into SQLite.
 The mode uses one replication slot, and this release runs it at one WAL worker.
 
-This release gives no throughput recommendation for either mode.
 Mode `performance` is available on request only, and `sqlite` mode keeps the behaviour of the earlier releases.
+[What we measured with the release images](#what-we-measured-with-the-release-images) gives the numbers of one workload in both modes.
+They come from one workload shape on one machine.
 Measure your own workload in both modes before you select one.
 [Follow mode](../configuration.md#follow-mode) lists the cases in which the same source changes give a different target in the two modes.
+
+#### What we measured with the release images
+
+We measured the published runner images of v0.26.0 (`0.18.144.g86bf908`) and v0.29.0 (`0.18.357.gbed9234`) on 2026-11-28.
+The machine, the quotas and the workload are the ones of [What we measured with WAL workers](#what-we-measured-with-wal-workers).
+That is one 14-CPU machine under podman, with PostgreSQL 18.7 on both sides.
+The CPU quotas are 4 for the source, 2 for the target, and 8 for pgcopydb and pgbench.
+The workload has 32 table units of 100,000 rows in 35 leaf tables, and 4 of these tables are hot.
+pgbench wrote a backlog of 1.28 million transactions, which is 1058MB of WAL, while no worker ran.
+Then pgcopydb drained the backlog to endpos.
+Each of the three variants ran five times, on a new target, in rotated order.
+Every run applied 2,702,816 rows, and `pgcopydb compare data` passed after each of the 15 runs.
+
+| Variant | Apply | Apply rate | Receive | Runner CPU in apply | Peak runner memory | Spool |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| v0.26.0, `sqlite` | 287.1 s | 4,459 txn/s | 59.9 s | 253.8 s | 2303MB | 1457MB |
+| v0.29.0, `sqlite` | 139.9 s | 9,148 txn/s | 26.2 s | 106.8 s | 2469MB | 1457MB |
+| v0.29.0, `performance` | 23.7 s | 54,097 txn/s | 14.8 s | 15.0 s | 737MB | 712MB |
+
+Each value is the median of the five runs.
+The apply times have the ranges 281.2 to 287.3 s, 138.1 to 145.3 s, and 23.1 to 25.0 s.
+The harness flagged no run as contended.
+
+For each ratio below, we divide the slowest run of the slower variant by the fastest run of the faster one.
+Thus the ratio holds for every pair of runs that we made, and not only for the medians:
+
+- `performance` mode on v0.29.0 applies this backlog at least 11.2x faster than v0.26.0, and it uses at least 16.4x less runner CPU.
+  At the medians, the two ratios are 12.1x and 16.9x.
+- The upgrade alone, with no change to the spec, applies at least 1.9x faster and receives at least 2.2x faster.
+  At the medians, the two ratios are 2.05x and 2.29x.
+- At the same image, `performance` mode applies at least 5.5x faster than `sqlite` mode.
+  At the medians, the ratio is 5.9x.
+
+The base copy of these runs does not change.
+The 423MB corpus copied at 130.1MB/s with v0.26.0, and at 122.6MB/s with both modes of v0.29.0.
+The two ranges are 97.2 to 134.7MB/s and 118.8 to 130.6MB/s.
+They overlap, and thus this measurement gives no COPY claim in either direction.
+The lowest value is the first run of the session, which copied into a cold page cache.
+
+> [!important]
+> The two images are 213 fork commits apart, so the v0.29.0 `sqlite` row measures the whole upgrade and not one change.
+> Most of that row is the [#47 apply statement cache](#follow-receive-and-apply), which v0.26.0 does not have.
+> Workload B of the fork harness, which has rows of about 1.6kB, is not in this measurement.
+> Thus these numbers say nothing about the apply gain at that row shape.
 
 ### Apply groups
 

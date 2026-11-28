@@ -223,7 +223,9 @@ The #47 PR head `203ab5f` passed [Run Tests `45705698285`](https://github.com/yd
 In `sqlite` mode, the default, receive stores every change in `output.db` and the behavior stays as it was.
 In `performance` mode, receive writes a raw change spool and one worker applies from it in commit order.
 That mode needs `--plugin pgoutput` and one WAL worker.
-The release gives no throughput recommendation for either mode.
+We measured both modes with the published runner images of v0.26.0 and v0.29.0 on workload A of that harness.
+Apply took 287.1 s in `sqlite` mode on v0.26.0, 139.9 s in `sqlite` mode on v0.29.0, and 23.7 s in `performance` mode on v0.29.0, each the median of five runs.
+[Performance tuning](../../docs/operations/performance.md#what-we-measured-with-the-release-images) has the setup, the ranges and the conservative ratios.
 A work directory records the mode that started it, and a run with the other mode is refused rather than resumed.
 The build canary fails when `pgcopydb clone --help` does not list `--follow-mode`, and when the binary does not hold the refusal prefix that the operator matches.
 The pin also carries [#48](https://github.com/ydixken/pgcopydb/pull/48), [#49](https://github.com/ydixken/pgcopydb/pull/49), [#50](https://github.com/ydixken/pgcopydb/pull/50) and [#54](https://github.com/ydixken/pgcopydb/pull/54), which landed on `v0.18-fixes` after `e8eec0f`.
