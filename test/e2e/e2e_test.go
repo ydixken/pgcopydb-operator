@@ -1342,6 +1342,11 @@ func waitPhase(name, ns string, timeout time.Duration, want ...v1beta1.Migration
 // A phase wait cannot tell: a resume the gate holds already reads the next attempt's phase.
 func waitGatePassed(name string, attempt int32) {
 	GinkgoHelper()
+	waitGatePassedWithExempt(name, attempt, 0)
+}
+
+func waitGatePassedWithExempt(name string, attempt, exempt int32) {
+	GinkgoHelper()
 	Eventually(func(g Gomega) {
 		m := &v1beta1.Migration{}
 		g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: nsE2E, Name: name}, m)).To(Succeed())
@@ -1351,7 +1356,7 @@ func waitGatePassed(name string, attempt int32) {
 		}
 		g.Expect(m.Status.Attempts).To(BeNumerically(">=", attempt), "the retry gate has not started attempt %d", attempt)
 		expectConditionReason(g, m, v1beta1.ConditionRetryHeld, metav1.ConditionFalse, "GatePassed")
-		g.Expect(m.Status.ExemptAttempts).To(BeZero())
+		g.Expect(m.Status.ExemptAttempts).To(Equal(exempt))
 	}, migrationTimeout, time.Second).Should(Succeed())
 }
 

@@ -102,7 +102,7 @@ var _ = Describe("Automatic publication retries", SpecPriority(1), func() {
 
 		By("resuming the same work volume and proving delivery across the retry")
 		setSuspend(mig.Name, false)
-		retry := expectPublicationRetryAttempt(mig.Name)
+		retry := expectPublicationRetryAttempt(mig.Name, 1)
 		Expect(retry.Spec.Template.Spec.Containers[0].Image).To(Equal(image))
 		expectPublicationRetrySlotActive(mig, slot, 2)
 		Expect(psql(sourceCluster, publicationRetryStateSQL(slot))).To(Equal(publication),
@@ -150,7 +150,7 @@ var _ = Describe("Automatic publication retries", SpecPriority(1), func() {
 		Expect(duplicate).To(BeTrue(), "attempt 1 must report its duplicate-publication failure")
 
 		By("requiring the retry to recreate membership without touching another publication")
-		expectPublicationRetryAttempt(mig.Name)
+		expectPublicationRetryAttempt(mig.Name, 0)
 		expectPublicationRetrySlotActive(mig, slot, 2)
 		repaired := psql(sourceCluster, publicationRetryStateSQL(slot))
 		Expect(repaired).To(MatchRegexp(publicationRetryOwnerPattern() + regexp.QuoteMeta(table) + `$`))
@@ -297,9 +297,9 @@ func deletePublicationRetryMigration(mig *v1beta1.Migration) {
 	}, 5*time.Minute, 2*time.Second).Should(BeTrue())
 }
 
-func expectPublicationRetryAttempt(name string) *batchv1.Job {
+func expectPublicationRetryAttempt(name string, exempt int32) *batchv1.Job {
 	GinkgoHelper()
-	waitGatePassed(name, 2)
+	waitGatePassedWithExempt(name, 2, exempt)
 	m := waitPhase(name, nsE2E, migrationTimeout, v1beta1.PhaseStreaming, v1beta1.PhaseCutoverPending)
 	Expect(m.Status.Attempts).To(Equal(int32(2)))
 	Expect(m.Spec.Cutover.Approved).To(BeFalse())
