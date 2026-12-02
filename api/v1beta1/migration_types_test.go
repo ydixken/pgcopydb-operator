@@ -101,7 +101,9 @@ func fullMigration() *Migration {
 					IncludeOnlyExtensions: []string{"citext"},
 					ExcludeExtensions:     []string{"postgis"},
 				},
-				OwnerAfterRestore: "app_owner",
+				OwnerAfterRestore:        "app_owner",
+				StartOver:                StartOverManual,
+				StartOverApprovedAttempt: 3,
 			},
 			Follow: &FollowOptions{
 				Enabled: true, Plugin: "wal2json", SlotName: "slot_1",
@@ -113,6 +115,7 @@ func fullMigration() *Migration {
 				HighTrafficTables:           []string{"public.hot"},
 				AllowMissingReplicaIdentity: []string{"public.log"},
 				MaxCatchupLag:               &lag,
+				HoldSnapshot:                true,
 			},
 			Cutover:      CutoverSpec{Mode: CutoverAutomatic, Approved: true},
 			Verification: &VerificationOptions{Schema: true, Data: true, Rehearsal: true},
@@ -152,6 +155,10 @@ func fullMigration() *Migration {
 			RetryGate: &RetryGateStatus{
 				FailedAttempt: 2, FailedAt: now, Failure: "exit 1",
 				Exemption: RetryGateExempt, CloneDoneSeen: true,
+			},
+			SnapshotHolder: &SnapshotHolderStatus{
+				JobName: "full-snapshot-1", Attempt: 1, PodName: "full-snapshot-1-x", NodeName: "node-a",
+				Snapshot: "000005E3-00000007-1", Lost: true, Released: true,
 			},
 			Progress: &CloneProgress{
 				TablesTotal: 10, TablesDone: 5, IndexesTotal: 4, IndexesDone: 1,
@@ -205,7 +212,7 @@ func TestDeepCopy_EqualAndUnaliased(t *testing.T) {
 		&m.Spec.Source, m.Spec.Source.TLS, &m.Spec.Clone, m.Spec.Clone.Filters,
 		m.Spec.Follow, &m.Spec.Cutover, m.Spec.Verification,
 		&m.Spec.WorkVolume, &m.Spec.Runner,
-		m.Status.Progress, m.Status.Replication, &m.Status.Replication.Workers[0], m.Status.RetryGate, m.Status.VerificationRehearsal,
+		m.Status.Progress, m.Status.Replication, &m.Status.Replication.Workers[0], m.Status.RetryGate, m.Status.SnapshotHolder, m.Status.VerificationRehearsal,
 		&m.Status.Verification[0], &m.Status.VerificationProgress[0], &m.Status.VerificationProgress[0].InFlight[0],
 	}
 	for _, obj := range objs {
@@ -249,6 +256,7 @@ func TestDeepCopy_EqualAndUnaliased(t *testing.T) {
 	*c.Status.Replication.Workers[0].LagBytes = 9
 	c.Status.RetryGate.Failure = mutated
 	c.Status.RetryGate.FailedAt.Time = time.Unix(1, 0)
+	c.Status.SnapshotHolder.Snapshot = mutated
 	c.Status.Verification[0].CompletedAt.Time = time.Unix(1, 0)
 	c.Status.VerificationRehearsal.StartedAt.Time = time.Unix(1, 0)
 	c.Status.VerificationProgress[0].Elapsed.Duration = time.Hour

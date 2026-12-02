@@ -718,6 +718,49 @@ var _ = Describe("Migration CRD validation", func() {
 		followModeEntries(v1alpha1.GroupVersion),
 	)
 
+	const h1 = "holdSnapshot requires follow.enabled, no publication, walWorkers unset or 1, and no unloggedTables or insertOnlyTables"
+	const h2 = "follow.holdSnapshot cannot be combined with table or schema filters"
+	holdSnapshotEntries := func(gv schema.GroupVersion) []TableEntry {
+		type fo = v1beta1.FollowOptions
+		type fl = v1beta1.Filters
+		entry := func(desc, name string, f fo, filters *fl, wantErr string) TableEntry {
+			return Entry(gv.Version+": "+desc, gv, "cel-hs-"+name+"-"+gv.Version, f, filters, wantErr)
+		}
+		return []TableEntry{
+			entry("a live migration", "live", fo{Enabled: true, HoldSnapshot: true}, nil, ""),
+			entry("performance mode", "perf", fo{Enabled: true, Mode: v1beta1.FollowModePerformance, HoldSnapshot: true}, nil, ""),
+			entry("extension filters", "ext", fo{Enabled: true, HoldSnapshot: true}, &fl{ExcludeExtensions: []string{"hypopg"}}, ""),
+			entry("table filters without holdSnapshot", "no-hold", fo{Enabled: true}, &fl{ExcludeTables: []string{"public.t"}}, ""),
+			entry("follow disabled", "disabled", fo{HoldSnapshot: true}, nil, h1),
+			entry("a publication", "pub", fo{Enabled: true, HoldSnapshot: true, Publication: "external_pub"}, nil, h1),
+			entry("two WAL workers", "two", fo{Enabled: true, HoldSnapshot: true, WalWorkers: 2}, nil, h1),
+			entry("table filters", "tables", fo{Enabled: true, HoldSnapshot: true}, &fl{ExcludeTables: []string{"public.t"}}, h2),
+			entry("schema filters", "schemas", fo{Enabled: true, HoldSnapshot: true}, &fl{IncludeOnlySchemas: []string{"public"}}, h2),
+		}
+	}
+	// The filter rule spans spec.clone and spec.follow, so the whole spec goes through admission.
+	DescribeTable("follow.holdSnapshot rules",
+		func(gv schema.GroupVersion, name string, f v1beta1.FollowOptions, filters *v1beta1.Filters, wantErr string) {
+			m := validMigration(name)
+			m.Spec.Follow = &f
+			m.Spec.Clone.Filters = filters
+			obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(m)
+			Expect(err).NotTo(HaveOccurred())
+			u := &unstructured.Unstructured{Object: obj}
+			u.SetGroupVersionKind(gv.WithKind("Migration"))
+			err = k8sClient.Create(ctx, u)
+			if wantErr == "" {
+				Expect(err).NotTo(HaveOccurred())
+				Expect(k8sClient.Delete(ctx, u)).To(Succeed())
+				return
+			}
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid, got: %v", err)
+			Expect(err).To(MatchError(ContainSubstring(wantErr)))
+		},
+		holdSnapshotEntries(v1beta1.GroupVersion),
+		holdSnapshotEntries(v1alpha1.GroupVersion),
+	)
+
 	walWorkersAllDatabasesEntries := func(gv schema.GroupVersion) []TableEntry {
 		entry := func(desc, name string, workers int32, wantErr bool) TableEntry {
 			return Entry(gv.Version+": "+desc, gv, "cel-ww-alldb-"+name+"-"+gv.Version, workers, wantErr)

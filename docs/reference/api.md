@@ -38,6 +38,8 @@ _Appears in:_
 | `splitMaxParts` _integer_ | splitMaxParts caps the number of parts per table (--split-max-parts).<br />Unset defaults to 8, so a very large table cannot fan out into hundreds<br />of parts and catalog rows. |  | Minimum: 0 <br />Optional: \{\} <br /> |
 | `estimateTableSizes` _boolean_ | estimateTableSizes bases split decisions on pg_class page-count estimates<br />instead of exact size queries (--estimate-table-sizes). To refresh those,<br />pgcopydb first runs vacuumdb --analyze-only (with tableJobs workers) on<br />the SOURCE; add "analyze" to skip to leave the source untouched. |  | Optional: \{\} <br /> |
 | `dropIfExists` _boolean_ | dropIfExists issues pg_restore --clean --if-exists on the target. A live<br />migration needs it to start over after pgcopydb refuses to resume its copy;<br />without it, the Migration fails terminally as SnapshotLost. |  | Optional: \{\} <br /> |
+| `startOver` _string_ | startOver selects what happens when a live migration's copy snapshot is<br />lost and dropIfExists lets the next attempt start the copy over. Automatic,<br />the default when unset, starts over at once. Manual holds the next attempt<br />(RetryHeld, reason StartOverApprovalRequired) until startOverApprovedAttempt<br />names it, so a person decides between a start-over and deleting the Migration. |  | Enum: [Automatic Manual] <br />Optional: \{\} <br /> |
+| `startOverApprovedAttempt` _integer_ | startOverApprovedAttempt approves one start-over under startOver Manual: the<br />attempt with this number may start the copy over. The RetryHeld message names<br />the number to set. Other attempts stay held. |  | Minimum: 1 <br />Optional: \{\} <br /> |
 | `roles` _boolean_ | roles copies roles before the clone (--roles). Needs superuser on the<br />source unless noRolePasswords is also set. |  | Optional: \{\} <br /> |
 | `noRolePasswords` _boolean_ | noRolePasswords dumps roles without passwords (--no-role-passwords),<br />avoiding the superuser requirement of roles, but not of allDatabases. |  | Optional: \{\} <br /> |
 | `noOwner` _boolean_ | noOwner skips ALTER OWNER on restore (--no-owner). |  | Optional: \{\} <br /> |
@@ -200,6 +202,7 @@ _Appears in:_
 | `replayNoOpUpdates` _boolean_ | replayNoOpUpdates replays UPDATEs that change no columns<br />(--replay-no-op-updates), needed when target triggers must fire. |  | Optional: \{\} <br /> |
 | `applyGroupTransactions` _integer_ | applyGroupTransactions caps how many source transactions apply commits<br />in one target transaction (PGCOPYDB_APPLY_GROUP_TXNS). Unset leaves<br />pgcopydb's default of 100; 1 commits every source transaction on its own. |  | Minimum: 1 <br />Optional: \{\} <br /> |
 | `mode` _string_ | mode selects how pgcopydb follows changes (PGCOPYDB_FOLLOW_MODE). Unset or<br />sqlite keeps the SQLite spool, and one slot per worker above one worker.<br />performance spools pgoutput as received and applies it on one slot. |  | Enum: [sqlite performance] <br />Optional: \{\} <br /> |
+| `holdSnapshot` _boolean_ | holdSnapshot keeps the copy snapshot open in a separate holder Job<br />(pgcopydb snapshot --follow) until the base copy is done. The holder<br />creates the replication slot and its publication, and every worker<br />attempt reads under that snapshot. A suspended or failed worker then<br />resumes the copy (--resume without --not-consistent) instead of starting<br />over. While the holder runs, VACUUM on the source cannot remove rows that<br />the snapshot can still see, also while the Migration is suspended. The<br />holder and the worker share the work volume, so the worker runs on the<br />holder's node. The holder creates the publication without the clone<br />filters, so table and schema filters are not allowed with it. Immutable<br />with follow. See docs/operations/live-migration.md. |  | Optional: \{\} <br /> |
 | `walWorkers` _integer_ | walWorkers is the number of parallel CDC streams pgcopydb runs, each with<br />its own replication slot and target replication origin. Unset or 1 keeps<br />the single stream. It reaches pgcopydb as PGCOPYDB_WAL_WORKERS. |  | Maximum: 16 <br />Minimum: 1 <br />Optional: \{\} <br /> |
 | `highTrafficTables` _string array_ | highTrafficTables lists schema-qualified tables that each get a WAL<br />worker of their own and never share one with each other. |  | MaxItems: 16 <br />items:Pattern: `^[a-z_][a-z0-9_]\{0,62\}\.[a-z_][a-z0-9_]\{0,62\}$` <br />Optional: \{\} <br /> |
 | `allowMissingReplicaIdentity` _string array_ | allowMissingReplicaIdentity acknowledges tables the preflight replica-identity audit<br />would otherwise fail on, as schema-qualified names exactly as the preflight prints them<br />("*" covers every offender). UPDATE or DELETE on an acknowledged table still fails on the<br />source at write time, so acknowledge only read-only or insert-only ones. Immutable with follow. |  | Optional: \{\} <br /> |
@@ -323,8 +326,9 @@ _Appears in:_
 | `phase` _[MigrationPhase](#migrationphase)_ | phase summarizes conditions and worker progress after the controller's<br />initial Pending observation. |  | Enum: [Pending Validating Cloning Finalizing Streaming CutoverPending CuttingOver Verifying Completed Failed Suspended] <br />Optional: \{\} <br /> |
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.36/#condition-v1-meta) array_ | conditions represent the current state of the Migration. |  | Optional: \{\} <br /> |
 | `attempts` _integer_ | attempts is the number of worker Jobs created so far. |  | Optional: \{\} <br /> |
-| `exemptAttempts` _integer_ | exemptAttempts counts failed attempts that do not count against backoffLimit:<br />the retry gate found their sessions waiting for synchronous replication. |  | Optional: \{\} <br /> |
+| `exemptAttempts` _integer_ | exemptAttempts counts attempts that do not count against backoffLimit:<br />the retry gate found their sessions waiting for synchronous replication,<br />or spec.suspend stopped their worker. |  | Optional: \{\} <br /> |
 | `retryGate` _[RetryGateStatus](#retrygatestatus)_ | retryGate records a failed attempt while the retry gate decides about the next. |  | Optional: \{\} <br /> |
+| `snapshotHolder` _[SnapshotHolderStatus](#snapshotholderstatus)_ | snapshotHolder records the holder Job of spec.follow.holdSnapshot. |  | Optional: \{\} <br /> |
 | `progress` _[CloneProgress](#cloneprogress)_ | progress reports base-copy progress. |  | Optional: \{\} <br /> |
 | `replication` _[ReplicationStatus](#replicationstatus)_ | replication reports streaming state while following. |  | Optional: \{\} <br /> |
 | `verification` _[VerificationResult](#verificationresult) array_ | verification reports each requested compare check separately, because<br />the Verified condition collapses them and its reason names only the<br />first mismatch. Re-derived from the compare Jobs every reconcile. |  | Optional: \{\} <br /> |
@@ -478,6 +482,30 @@ _Validation:_
 _Appears in:_
 - [CloneOptions](#cloneoptions)
 
+
+
+#### SnapshotHolderStatus
+
+
+
+SnapshotHolderStatus records the Job that holds the copy snapshot of
+spec.follow.holdSnapshot. A new holder starts with the first attempt and with
+every start-over; resumed attempts read under the snapshot it holds.
+
+
+
+_Appears in:_
+- [MigrationStatus](#migrationstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `jobName` _string_ | jobName is the holder Job. |  |  |
+| `attempt` _integer_ | attempt is the first worker attempt that copies under this snapshot. |  |  |
+| `podName` _string_ | podName is the holder pod that exported the snapshot. Only this pod holds<br />it: a replacement pod cannot hold the same snapshot. |  | Optional: \{\} <br /> |
+| `nodeName` _string_ | nodeName is the node of the holder pod. The worker runs there, because<br />both mount the ReadWriteOnce work volume. |  | Optional: \{\} <br /> |
+| `snapshot` _string_ | snapshot is the exported snapshot identifier, empty until the holder printed it. |  | Optional: \{\} <br /> |
+| `lost` _boolean_ | lost is true once the holder ended before the base copy was done. The<br />next attempt cannot resume the copy and starts over. |  | Optional: \{\} <br /> |
+| `released` _boolean_ | released is true once the base copy was done and the operator stopped the<br />holder. Later attempts resume without the snapshot, as without holdSnapshot. |  | Optional: \{\} <br /> |
 
 
 #### TLSSecretRefs

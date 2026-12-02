@@ -262,6 +262,25 @@ spec:
                       falls back to ctid ranges. See docs/operations/performance.md.
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
+                  startOver:
+                    description: |-
+                      startOver selects what happens when a live migration's copy snapshot is
+                      lost and dropIfExists lets the next attempt start the copy over. Automatic,
+                      the default when unset, starts over at once. Manual holds the next attempt
+                      (RetryHeld, reason StartOverApprovalRequired) until startOverApprovedAttempt
+                      names it, so a person decides between a start-over and deleting the Migration.
+                    enum:
+                    - Automatic
+                    - Manual
+                    type: string
+                  startOverApprovedAttempt:
+                    description: |-
+                      startOverApprovedAttempt approves one start-over under startOver Manual: the
+                      attempt with this number may start the copy over. The RetryHeld message names
+                      the number to set. Other attempts stay held.
+                    format: int32
+                    minimum: 1
+                    type: integer
                   tableJobs:
                     description: |-
                       tableJobs is the number of concurrent table COPY workers (pgcopydb
@@ -373,6 +392,20 @@ spec:
                     maxItems: 16
                     type: array
                     x-kubernetes-list-type: set
+                  holdSnapshot:
+                    description: |-
+                      holdSnapshot keeps the copy snapshot open in a separate holder Job
+                      (pgcopydb snapshot --follow) until the base copy is done. The holder
+                      creates the replication slot and its publication, and every worker
+                      attempt reads under that snapshot. A suspended or failed worker then
+                      resumes the copy (--resume without --not-consistent) instead of starting
+                      over. While the holder runs, VACUUM on the source cannot remove rows that
+                      the snapshot can still see, also while the Migration is suspended. The
+                      holder and the worker share the work volume, so the worker runs on the
+                      holder's node. The holder creates the publication without the clone
+                      filters, so table and schema filters are not allowed with it. Immutable
+                      with follow. See docs/operations/live-migration.md.
+                    type: boolean
                   insertOnlyTables:
                     description: |-
                       insertOnlyTables copies the initial rows and follows INSERTs only.
@@ -528,6 +561,13 @@ spec:
                 - message: slotName must not end in _w<digits> or _t<digits>, which
                     WAL workers use for their slots and publications
                   rule: '!has(self.slotName) || !self.slotName.matches(''_[wt][0-9]+$'')'
+                - message: holdSnapshot requires follow.enabled, no publication, walWorkers
+                    unset or 1, and no unloggedTables or insertOnlyTables
+                  rule: '!has(self.holdSnapshot) || !self.holdSnapshot || (has(self.enabled)
+                    && self.enabled && !has(self.publication) && (!has(self.walWorkers)
+                    || self.walWorkers <= 1) && (!has(self.unloggedTables) || size(self.unloggedTables)
+                    == 0) && (!has(self.insertOnlyTables) || size(self.insertOnlyTables)
+                    == 0))'
               preflight:
                 description: preflight tunes optional preflight gates.
                 properties:
@@ -2281,6 +2321,14 @@ spec:
                 == 0 || ((has(self.clone) && has(self.clone.filters)) == (has(oldSelf.clone)
                 && has(oldSelf.clone.filters)) && (!(has(self.clone) && has(self.clone.filters))
                 || self.clone.filters == oldSelf.clone.filters))'
+            - message: 'follow.holdSnapshot cannot be combined with table or schema
+                filters: the snapshot holder creates the publication without them'
+              rule: '!(has(self.follow) && has(self.follow.holdSnapshot) && self.follow.holdSnapshot
+                && has(self.clone) && has(self.clone.filters)) || ((!has(self.clone.filters.includeOnlyTables)
+                || size(self.clone.filters.includeOnlyTables) == 0) && (!has(self.clone.filters.excludeTables)
+                || size(self.clone.filters.excludeTables) == 0) && (!has(self.clone.filters.includeOnlySchemas)
+                || size(self.clone.filters.includeOnlySchemas) == 0) && (!has(self.clone.filters.excludeSchemas)
+                || size(self.clone.filters.excludeSchemas) == 0))'
           status:
             description: status reports progress. Conditions are authoritative; phase
               summarizes them.
@@ -2354,8 +2402,9 @@ spec:
                 x-kubernetes-list-type: map
               exemptAttempts:
                 description: |-
-                  exemptAttempts counts failed attempts that do not count against backoffLimit:
-                  the retry gate found their sessions waiting for synchronous replication.
+                  exemptAttempts counts attempts that do not count against backoffLimit:
+                  the retry gate found their sessions waiting for synchronous replication,
+                  or spec.suspend stopped their worker.
                 format: int32
                 type: integer
               jobName:
@@ -2503,6 +2552,45 @@ spec:
                 required:
                 - failedAt
                 - failedAttempt
+                type: object
+              snapshotHolder:
+                description: snapshotHolder records the holder Job of spec.follow.holdSnapshot.
+                properties:
+                  attempt:
+                    description: attempt is the first worker attempt that copies under
+                      this snapshot.
+                    format: int32
+                    type: integer
+                  jobName:
+                    description: jobName is the holder Job.
+                    type: string
+                  lost:
+                    description: |-
+                      lost is true once the holder ended before the base copy was done. The
+                      next attempt cannot resume the copy and starts over.
+                    type: boolean
+                  nodeName:
+                    description: |-
+                      nodeName is the node of the holder pod. The worker runs there, because
+                      both mount the ReadWriteOnce work volume.
+                    type: string
+                  podName:
+                    description: |-
+                      podName is the holder pod that exported the snapshot. Only this pod holds
+                      it: a replacement pod cannot hold the same snapshot.
+                    type: string
+                  released:
+                    description: |-
+                      released is true once the base copy was done and the operator stopped the
+                      holder. Later attempts resume without the snapshot, as without holdSnapshot.
+                    type: boolean
+                  snapshot:
+                    description: snapshot is the exported snapshot identifier, empty
+                      until the holder printed it.
+                    type: string
+                required:
+                - attempt
+                - jobName
                 type: object
               startedAt:
                 format: date-time
@@ -2973,6 +3061,25 @@ spec:
                       falls back to ctid ranges. See docs/operations/performance.md.
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
+                  startOver:
+                    description: |-
+                      startOver selects what happens when a live migration's copy snapshot is
+                      lost and dropIfExists lets the next attempt start the copy over. Automatic,
+                      the default when unset, starts over at once. Manual holds the next attempt
+                      (RetryHeld, reason StartOverApprovalRequired) until startOverApprovedAttempt
+                      names it, so a person decides between a start-over and deleting the Migration.
+                    enum:
+                    - Automatic
+                    - Manual
+                    type: string
+                  startOverApprovedAttempt:
+                    description: |-
+                      startOverApprovedAttempt approves one start-over under startOver Manual: the
+                      attempt with this number may start the copy over. The RetryHeld message names
+                      the number to set. Other attempts stay held.
+                    format: int32
+                    minimum: 1
+                    type: integer
                   tableJobs:
                     description: |-
                       tableJobs is the number of concurrent table COPY workers (pgcopydb
@@ -3084,6 +3191,20 @@ spec:
                     maxItems: 16
                     type: array
                     x-kubernetes-list-type: set
+                  holdSnapshot:
+                    description: |-
+                      holdSnapshot keeps the copy snapshot open in a separate holder Job
+                      (pgcopydb snapshot --follow) until the base copy is done. The holder
+                      creates the replication slot and its publication, and every worker
+                      attempt reads under that snapshot. A suspended or failed worker then
+                      resumes the copy (--resume without --not-consistent) instead of starting
+                      over. While the holder runs, VACUUM on the source cannot remove rows that
+                      the snapshot can still see, also while the Migration is suspended. The
+                      holder and the worker share the work volume, so the worker runs on the
+                      holder's node. The holder creates the publication without the clone
+                      filters, so table and schema filters are not allowed with it. Immutable
+                      with follow. See docs/operations/live-migration.md.
+                    type: boolean
                   insertOnlyTables:
                     description: |-
                       insertOnlyTables copies the initial rows and follows INSERTs only.
@@ -3239,6 +3360,13 @@ spec:
                 - message: slotName must not end in _w<digits> or _t<digits>, which
                     WAL workers use for their slots and publications
                   rule: '!has(self.slotName) || !self.slotName.matches(''_[wt][0-9]+$'')'
+                - message: holdSnapshot requires follow.enabled, no publication, walWorkers
+                    unset or 1, and no unloggedTables or insertOnlyTables
+                  rule: '!has(self.holdSnapshot) || !self.holdSnapshot || (has(self.enabled)
+                    && self.enabled && !has(self.publication) && (!has(self.walWorkers)
+                    || self.walWorkers <= 1) && (!has(self.unloggedTables) || size(self.unloggedTables)
+                    == 0) && (!has(self.insertOnlyTables) || size(self.insertOnlyTables)
+                    == 0))'
               preflight:
                 description: preflight tunes optional preflight gates.
                 properties:
@@ -4992,6 +5120,14 @@ spec:
                 == 0 || ((has(self.clone) && has(self.clone.filters)) == (has(oldSelf.clone)
                 && has(oldSelf.clone.filters)) && (!(has(self.clone) && has(self.clone.filters))
                 || self.clone.filters == oldSelf.clone.filters))'
+            - message: 'follow.holdSnapshot cannot be combined with table or schema
+                filters: the snapshot holder creates the publication without them'
+              rule: '!(has(self.follow) && has(self.follow.holdSnapshot) && self.follow.holdSnapshot
+                && has(self.clone) && has(self.clone.filters)) || ((!has(self.clone.filters.includeOnlyTables)
+                || size(self.clone.filters.includeOnlyTables) == 0) && (!has(self.clone.filters.excludeTables)
+                || size(self.clone.filters.excludeTables) == 0) && (!has(self.clone.filters.includeOnlySchemas)
+                || size(self.clone.filters.includeOnlySchemas) == 0) && (!has(self.clone.filters.excludeSchemas)
+                || size(self.clone.filters.excludeSchemas) == 0))'
           status:
             description: status reports progress. Conditions are authoritative; phase
               summarizes them.
@@ -5065,8 +5201,9 @@ spec:
                 x-kubernetes-list-type: map
               exemptAttempts:
                 description: |-
-                  exemptAttempts counts failed attempts that do not count against backoffLimit:
-                  the retry gate found their sessions waiting for synchronous replication.
+                  exemptAttempts counts attempts that do not count against backoffLimit:
+                  the retry gate found their sessions waiting for synchronous replication,
+                  or spec.suspend stopped their worker.
                 format: int32
                 type: integer
               jobName:
@@ -5214,6 +5351,45 @@ spec:
                 required:
                 - failedAt
                 - failedAttempt
+                type: object
+              snapshotHolder:
+                description: snapshotHolder records the holder Job of spec.follow.holdSnapshot.
+                properties:
+                  attempt:
+                    description: attempt is the first worker attempt that copies under
+                      this snapshot.
+                    format: int32
+                    type: integer
+                  jobName:
+                    description: jobName is the holder Job.
+                    type: string
+                  lost:
+                    description: |-
+                      lost is true once the holder ended before the base copy was done. The
+                      next attempt cannot resume the copy and starts over.
+                    type: boolean
+                  nodeName:
+                    description: |-
+                      nodeName is the node of the holder pod. The worker runs there, because
+                      both mount the ReadWriteOnce work volume.
+                    type: string
+                  podName:
+                    description: |-
+                      podName is the holder pod that exported the snapshot. Only this pod holds
+                      it: a replacement pod cannot hold the same snapshot.
+                    type: string
+                  released:
+                    description: |-
+                      released is true once the base copy was done and the operator stopped the
+                      holder. Later attempts resume without the snapshot, as without holdSnapshot.
+                    type: boolean
+                  snapshot:
+                    description: snapshot is the exported snapshot identifier, empty
+                      until the holder printed it.
+                    type: string
+                required:
+                - attempt
+                - jobName
                 type: object
               startedAt:
                 format: date-time
