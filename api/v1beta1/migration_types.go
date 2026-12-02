@@ -238,6 +238,22 @@ type CloneOptions struct {
 	// +optional
 	DropIfExists bool `json:"dropIfExists,omitempty"`
 
+	// startOver selects what happens when a live migration's copy snapshot is
+	// lost and dropIfExists lets the next attempt start the copy over. Automatic,
+	// the default when unset, starts over at once. Manual holds the next attempt
+	// (RetryHeld, reason StartOverApprovalRequired) until startOverApprovedAttempt
+	// names it, so a person decides between a start-over and deleting the Migration.
+	// +kubebuilder:validation:Enum=Automatic;Manual
+	// +optional
+	StartOver string `json:"startOver,omitempty"`
+
+	// startOverApprovedAttempt approves one start-over under startOver Manual: the
+	// attempt with this number may start the copy over. The RetryHeld message names
+	// the number to set. Other attempts stay held.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	StartOverApprovedAttempt int32 `json:"startOverApprovedAttempt,omitempty"`
+
 	// roles copies roles before the clone (--roles). Needs superuser on the
 	// source unless noRolePasswords is also set.
 	// +optional
@@ -385,6 +401,7 @@ const PluginWal2json = "wal2json"
 // +kubebuilder:validation:XValidation:rule="!has(self.mode) || self.mode != 'performance' || (has(self.enabled) && self.enabled && (!has(self.plugin) || self.plugin == 'pgoutput') && !has(self.publication) && (!has(self.unloggedTables) || size(self.unloggedTables) == 0) && (!has(self.highTrafficTables) || size(self.highTrafficTables) == 0))",message="mode performance requires follow.enabled, plugin pgoutput, no publication, and no unloggedTables or highTrafficTables"
 // +kubebuilder:validation:XValidation:rule="!has(self.mode) || self.mode != 'performance' || !has(self.walWorkers) || self.walWorkers <= 1",message="mode performance requires walWorkers unset or 1; use mode sqlite for more than one WAL worker"
 // +kubebuilder:validation:XValidation:rule="!has(self.slotName) || !self.slotName.matches('_[wt][0-9]+$')",message="slotName must not end in _w<digits> or _t<digits>, which WAL workers use for their slots and publications"
+// +kubebuilder:validation:XValidation:rule="!has(self.holdSnapshot) || !self.holdSnapshot || (has(self.enabled) && self.enabled && !has(self.publication) && (!has(self.walWorkers) || self.walWorkers <= 1) && (!has(self.unloggedTables) || size(self.unloggedTables) == 0) && (!has(self.insertOnlyTables) || size(self.insertOnlyTables) == 0))",message="holdSnapshot requires follow.enabled, no publication, walWorkers unset or 1, and no unloggedTables or insertOnlyTables"
 type FollowOptions struct {
 	// enabled turns the migration into a live one.
 	// +optional
@@ -435,6 +452,20 @@ type FollowOptions struct {
 	// +kubebuilder:validation:Enum=sqlite;performance
 	// +optional
 	Mode string `json:"mode,omitempty"`
+
+	// holdSnapshot keeps the copy snapshot open in a separate holder Job
+	// (pgcopydb snapshot --follow) until the base copy is done. The holder
+	// creates the replication slot and its publication, and every worker
+	// attempt reads under that snapshot. A suspended or failed worker then
+	// resumes the copy (--resume without --not-consistent) instead of starting
+	// over. While the holder runs, VACUUM on the source cannot remove rows that
+	// the snapshot can still see, also while the Migration is suspended. The
+	// holder and the worker share the work volume, so the worker runs on the
+	// holder's node. The holder creates the publication without the clone
+	// filters, so table and schema filters are not allowed with it. Immutable
+	// with follow. See docs/operations/live-migration.md.
+	// +optional
+	HoldSnapshot bool `json:"holdSnapshot,omitempty"`
 
 	// walWorkers is the number of parallel CDC streams pgcopydb runs, each with
 	// its own replication slot and target replication origin. Unset or 1 keeps
@@ -771,6 +802,7 @@ const (
 // +kubebuilder:validation:XValidation:rule="(has(self.engine) ? self.engine : 'pgcopydb') == (has(oldSelf.engine) ? oldSelf.engine : 'pgcopydb')",message="engine is immutable: create a separate Migration"
 // +kubebuilder:validation:XValidation:rule="!has(self.follow) || !has(self.follow.unloggedTables) || size(self.follow.unloggedTables) == 0 || ((has(self.clone) && has(self.clone.filters)) == (has(oldSelf.clone) && has(oldSelf.clone.filters)) && (!(has(self.clone) && has(self.clone.filters)) || self.clone.filters == oldSelf.clone.filters))",message="clone.filters is immutable with unloggedTables"
 // +kubebuilder:validation:XValidation:rule="!has(self.follow) || !has(self.follow.insertOnlyTables) || size(self.follow.insertOnlyTables) == 0 || ((has(self.clone) && has(self.clone.filters)) == (has(oldSelf.clone) && has(oldSelf.clone.filters)) && (!(has(self.clone) && has(self.clone.filters)) || self.clone.filters == oldSelf.clone.filters))",message="clone.filters is immutable with insertOnlyTables"
+// +kubebuilder:validation:XValidation:rule="!(has(self.follow) && has(self.follow.holdSnapshot) && self.follow.holdSnapshot && has(self.clone) && has(self.clone.filters)) || ((!has(self.clone.filters.includeOnlyTables) || size(self.clone.filters.includeOnlyTables) == 0) && (!has(self.clone.filters.excludeTables) || size(self.clone.filters.excludeTables) == 0) && (!has(self.clone.filters.includeOnlySchemas) || size(self.clone.filters.includeOnlySchemas) == 0) && (!has(self.clone.filters.excludeSchemas) || size(self.clone.filters.excludeSchemas) == 0))",message="follow.holdSnapshot cannot be combined with table or schema filters: the snapshot holder creates the publication without them"
 type MigrationSpec struct {
 	// engine defaults to pgcopydb; rpgmigrate requires explicit selection.
 	// The effective engine is immutable, including for existing Migrations that omit it.
@@ -945,6 +977,41 @@ const (
 	RetryGateCounted = "Counted"
 )
 
+// The spec.clone.startOver policies. An empty value is Automatic.
+const (
+	StartOverAutomatic = "Automatic"
+	StartOverManual    = "Manual"
+)
+
+// SnapshotHolderStatus records the Job that holds the copy snapshot of
+// spec.follow.holdSnapshot. A new holder starts with the first attempt and with
+// every start-over; resumed attempts read under the snapshot it holds.
+type SnapshotHolderStatus struct {
+	// jobName is the holder Job.
+	JobName string `json:"jobName"`
+	// attempt is the first worker attempt that copies under this snapshot.
+	Attempt int32 `json:"attempt"`
+	// podName is the holder pod that exported the snapshot. Only this pod holds
+	// it: a replacement pod cannot hold the same snapshot.
+	// +optional
+	PodName string `json:"podName,omitempty"`
+	// nodeName is the node of the holder pod. The worker runs there, because
+	// both mount the ReadWriteOnce work volume.
+	// +optional
+	NodeName string `json:"nodeName,omitempty"`
+	// snapshot is the exported snapshot identifier, empty until the holder printed it.
+	// +optional
+	Snapshot string `json:"snapshot,omitempty"`
+	// lost is true once the holder ended before the base copy was done. The
+	// next attempt cannot resume the copy and starts over.
+	// +optional
+	Lost bool `json:"lost,omitempty"`
+	// released is true once the base copy was done and the operator stopped the
+	// holder. Later attempts resume without the snapshot, as without holdSnapshot.
+	// +optional
+	Released bool `json:"released,omitempty"`
+}
+
 // MigrationStatus is the observed state of a Migration.
 type MigrationStatus struct {
 	// observedGeneration is the .metadata.generation last reconciled.
@@ -966,14 +1033,19 @@ type MigrationStatus struct {
 	// +optional
 	Attempts int32 `json:"attempts,omitempty"`
 
-	// exemptAttempts counts failed attempts that do not count against backoffLimit:
-	// the retry gate found their sessions waiting for synchronous replication.
+	// exemptAttempts counts attempts that do not count against backoffLimit:
+	// the retry gate found their sessions waiting for synchronous replication,
+	// or spec.suspend stopped their worker.
 	// +optional
 	ExemptAttempts int32 `json:"exemptAttempts,omitempty"`
 
 	// retryGate records a failed attempt while the retry gate decides about the next.
 	// +optional
 	RetryGate *RetryGateStatus `json:"retryGate,omitempty"`
+
+	// snapshotHolder records the holder Job of spec.follow.holdSnapshot.
+	// +optional
+	SnapshotHolder *SnapshotHolderStatus `json:"snapshotHolder,omitempty"`
 
 	// progress reports base-copy progress.
 	// +optional

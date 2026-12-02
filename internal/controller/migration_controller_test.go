@@ -682,6 +682,8 @@ var _ = Describe("Migration Controller", func() {
 		m = reconcileAndGet(ctx, newReconciler(), name)
 		Expect(m.Status.Phase).To(Equal(v1beta1.PhaseSuspended))
 		Expect(m.Status.JobName).To(BeEmpty())
+		// The stopped attempt did not fail, so it does not spend the budget.
+		Expect(m.Status.ExemptAttempts).To(Equal(int32(1)))
 		// Foreground deletion in envtest leaves the object with a deletion
 		// timestamp (no GC runs); that is the observable "being deleted".
 		job := &batchv1.Job{}

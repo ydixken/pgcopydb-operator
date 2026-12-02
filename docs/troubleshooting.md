@@ -561,6 +561,28 @@ Restore a synchronous standby.
 After that, the gate passes when a probe also finds no sessions left.
 A cancelled test commit still commits locally, and it only created a temporary table that its own commit dropped.
 
+`SnapshotHolderStarting` means that the attempt waits for the snapshot holder of `spec.follow.holdSnapshot`.
+The holder creates the replication slot, and slot creation waits until the transactions that run on the source end.
+So a long transaction on the source keeps this reason.
+`kubectl logs job/<name>-snapshot-<n>` shows what the holder does.
+When the holder pod cannot start, the message carries the kubelet reason.
+
+`SnapshotHolderFailed` means that the holder Job ended before the worker started.
+The message carries its last error, for example a slot of the same name that still exists.
+The operator deletes the Job after 30 seconds and starts a new holder.
+No copy uses the snapshot of the failed holder, so no data is lost.
+
+`StartOverApprovalRequired` means that the copy snapshot is lost and that `spec.clone.startOver` is `Manual`.
+The next attempt can only start the copy over: it drops the slot and copies every table again.
+To approve, set `spec.clone.startOverApprovedAttempt` to the attempt number in the message:
+
+```sh
+kubectl patch pgm <name> --type=merge -p '{"spec":{"clone":{"startOverApprovedAttempt":<n>}}}'
+```
+
+To abort, delete the Migration.
+The deletion drops the slot.
+
 `ProbeFailed` means that a test gave no result, because of one of these:
 
 - a failed connection
@@ -1031,6 +1053,14 @@ In the other order, that slot and origin would then belong to the new Migration.
 With `dropIfExists: true`, the operator starts over on its own and emits a `SnapshotLost` warning event.
 That attempt runs `pgcopydb stream cleanup` to drop the slot, the automatic publication, and the target origin.
 Then it runs `pgcopydb clone --follow --restart --drop-if-exists`.
+With `spec.clone.startOver: Manual`, the operator holds the start-over until you approve it.
+See [`RetryHeld` is True](#retryheld-is-true).
+
+With `spec.follow.holdSnapshot`, the same failure means that the snapshot holder pod ended before the base copy ended.
+The worker that ran then could not import the snapshot, or a resume found no holder.
+A start-over starts a new holder, which drops the slot, the publication, and the target origin, and empties the work directory.
+Then the worker runs `pgcopydb clone --follow --drop-if-exists --snapshot <id>`.
+Find out why the holder pod ended, for example an eviction or a node drain, before the next attempt depends on a new holder.
 
 ### Phase `Failed` with reason `WorkDirLayoutRefused`
 

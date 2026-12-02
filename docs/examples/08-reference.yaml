@@ -59,6 +59,8 @@ spec:
     estimateTableSizes: true    # plan splits from estimates, skip exact sizing
     # Target preparation and restore shaping.
     dropIfExists: true          # re-runnable onto a populated target
+    # startOver: Manual         # Automatic (default) | Manual: hold a start-over after a lost copy snapshot
+    # startOverApprovedAttempt: 5  # with Manual: the attempt that may start over
     roles: true                 # copy roles first (pg_dumpall --roles-only)
     noRolePasswords: true       # omits role passwords; allDatabases still needs superuser
     noOwner: true               # skip ALTER OWNER; restore as the connecting role
@@ -94,6 +96,7 @@ spec:
     # mode: performance        # sqlite (default) | performance: pgoutput only, no publication, walWorkers 1
     # walWorkers: 4             # parallel CDC streams, 1 to 16; needs pgoutput, no publication
     # highTrafficTables: ["public.orders"]  # each listed table gets a worker of its own
+    # holdSnapshot: true        # resume the copy on one held snapshot; no publication, table or schema filters
     allowMissingReplicaIdentity: ["public.audit_log"]  # read-only tables only, or "*"
     maxCatchupLag: 16Mi         # lag under which CaughtUp goes True
   cutover:

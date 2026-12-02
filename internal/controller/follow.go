@@ -512,8 +512,9 @@ func (r *MigrationReconciler) reconcileDeletion(ctx context.Context, m *v1beta1.
 		metrics.Forget(m.Namespace, m.Name)
 		return ctrl.Result{}, nil
 	}
-	// Nothing ever ran: no slot exists, nothing to clean.
-	if m.Status.Attempts > 0 {
+	// Nothing ever ran: no slot exists, nothing to clean. A snapshot holder creates
+	// the slot before the first worker, so its record counts as a run.
+	if m.Status.Attempts > 0 || m.Status.SnapshotHolder != nil {
 		// Stop the worker first so cleanup does not race a live stream.
 		worker := &batchv1.Job{}
 		if m.Status.JobName != "" {
@@ -523,6 +524,16 @@ func (r *MigrationReconciler) reconcileDeletion(ctx context.Context, m *v1beta1.
 				if err := r.Delete(ctx, worker, &client.DeleteOptions{PropagationPolicy: &policy}); err != nil && !apierrors.IsNotFound(err) {
 					return ctrl.Result{}, err
 				}
+				return ctrl.Result{RequeueAfter: pollInterval}, nil
+			}
+		}
+		// The holder's pod mounts the work volume that the cleanup Job reads.
+		if m.Status.SnapshotHolder != nil {
+			gone, err := r.stopSnapshotHolders(ctx, m, "")
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if !gone {
 				return ctrl.Result{RequeueAfter: pollInterval}, nil
 			}
 		}
