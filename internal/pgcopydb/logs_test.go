@@ -864,3 +864,49 @@ func TestOriginBusyIsNotTerminal(t *testing.T) {
 		}
 	}
 }
+
+func TestSnapshotID(t *testing.T) {
+	const created = `{"error_severity":"INFO","message":"Created logical replication slot \"s\" with plugin \"pgoutput\" at 16536/CEA2D370 and exported snapshot 000005E3-00000007-1"}`
+	cases := []struct {
+		name, raw, want string
+	}{
+		{"the printed identifier counts", created + "\n000005E3-00000007-1\n", "000005E3-00000007-1"},
+		{"the identifier inside a log message does not count", created + "\n", ""},
+		{"nothing before the export", "", ""},
+		{"lower case is not PostgreSQL's format", "000005e3-00000007-1\n", ""},
+		{"the last identifier wins", "00000001-00000002-1\n000005E3-00000007-1\n", "000005E3-00000007-1"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := SnapshotID([]byte(c.raw)); got != c.want {
+				t.Fatalf("SnapshotID = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+func TestHeldSnapshotLostLine(t *testing.T) {
+	// JSON-escaped as the runner logs them.
+	const fatal = `Failed to use given --snapshot \"000005E3-00000007-1\"`
+	const server = `[SOURCE 4242] ERROR:  invalid snapshot identifier: \"000005E3-00000007-1\"`
+	cases := []struct {
+		name, raw, want string
+	}{
+		{"pgcopydb's FATAL classifies", `{"error_severity":"FATAL","message":"` + fatal + `"}`,
+			`Failed to use given --snapshot "000005E3-00000007-1"`},
+		{"the server error classifies", `{"error_severity":"ERROR","message":"` + server + `"}`,
+			`[SOURCE 4242] ERROR:  invalid snapshot identifier: "000005E3-00000007-1"`},
+		{"a mild line does not classify", `{"error_severity":"INFO","message":"` + fatal + `"}`, ""},
+		{"an unrelated error does not classify", `{"error_severity":"ERROR","message":"connection refused"}`, ""},
+		{"a line outside the terminal window does not classify",
+			`{"error_severity":"FATAL","message":"` + fatal + `"}` + "\n" +
+				strings.Repeat(`{"error_severity":"INFO","message":"COPY progress"}`+"\n", permissionWindow), ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := HeldSnapshotLostLine([]byte(c.raw)); got != c.want {
+				t.Fatalf("HeldSnapshotLostLine = %q, want %q", got, c.want)
+			}
+		})
+	}
+}

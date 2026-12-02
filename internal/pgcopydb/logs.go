@@ -184,6 +184,34 @@ func SnapshotLostLine(raw []byte) string {
 	})
 }
 
+// HeldSnapshotLostLine returns the error of a worker that was given --snapshot
+// for a snapshot the source no longer has, or "". With spec.follow.holdSnapshot
+// this means the holder ended, so no later attempt can read under it either.
+// PostgreSQL rejects SET TRANSACTION SNAPSHOT with "invalid snapshot identifier",
+// and pgcopydb follows it with its own FATAL.
+func HeldSnapshotLostLine(raw []byte) string {
+	return recentSevereLine(raw, func(msg string) bool {
+		return strings.HasPrefix(msg, "Failed to use given --snapshot") ||
+			strings.Contains(msg, "invalid snapshot identifier")
+	})
+}
+
+// snapshotIDLine is an exported snapshot identifier as PostgreSQL formats it
+// (%08X-%08X-%d), which pgcopydb snapshot prints alone on stdout.
+var snapshotIDLine = regexp.MustCompile(`^[0-9A-F]{8}-[0-9A-F]{8}-[0-9]+$`)
+
+// SnapshotID returns the last snapshot identifier in a snapshot holder's log,
+// or "" while the holder has not exported one yet.
+func SnapshotID(raw []byte) string {
+	var id string
+	for line := range strings.Lines(string(raw)) {
+		if s := strings.TrimSpace(line); snapshotIDLine.MatchString(s) {
+			id = s
+		}
+	}
+	return id
+}
+
 // LayoutRefusedPrefix is the prefix of the fork's refusal to receive or apply in
 // a work directory that records the other follow mode (copydb_check_cdc_layout).
 // The runner canary asserts the bundled pgcopydb still prints it.

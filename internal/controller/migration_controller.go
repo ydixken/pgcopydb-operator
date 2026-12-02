@@ -195,7 +195,7 @@ func (r *MigrationReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	return res, err
 }
 
-func (r *MigrationReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *MigrationReconciler) reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, retErr error) {
 	reconcileStart := r.currentTime()
 	// Only a pass that observes a running worker keeps its sampler: deletion,
 	// suspend, a finished or missing Job and a terminal state all stop it.
@@ -216,6 +216,16 @@ func (r *MigrationReconciler) reconcile(ctx context.Context, req ctrl.Request) (
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	// A pass that ends the Migration also stops its snapshot holder: no later pass
+	// is due, and a running holder keeps VACUUM on the source from removing rows.
+	defer func() {
+		if retErr != nil || m.Status.SnapshotHolder == nil || !migrationEnded(m) {
+			return
+		}
+		if _, err := r.stopSnapshotHolders(ctx, m, ""); err != nil {
+			retErr = err
+		}
+	}()
 	// base is the object as fetched; every status write patches against it.
 	base := m.DeepCopy()
 	// Dispatch before lifecycle handling so an unavailable engine cannot reach legacy effects.
@@ -263,6 +273,11 @@ func (r *MigrationReconciler) reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{RequeueAfter: time.Nanosecond}, nil
 	}
 
+	// Before the suspend: a Migration suspended after its copy must not keep the
+	// snapshot. Recorded with the status write of whichever path this pass takes.
+	if err := r.releaseSnapshotHolder(ctx, m); err != nil {
+		return ctrl.Result{}, err
+	}
 	if m.Spec.Suspend {
 		return r.reconcileSuspended(ctx, m, base)
 	}
@@ -611,6 +626,9 @@ func (r *MigrationReconciler) observeRunningJob(
 	}
 	// A pass working from a stale cache can rewrite the conditions after this worker started.
 	r.endHold(m, reasonGatePassed, fmt.Sprintf("Attempt %d runs as Job %s", m.Status.Attempts, job.Name))
+	if err := r.checkSnapshotHolder(ctx, m); err != nil {
+		logf.FromContext(ctx).V(1).Info("snapshot holder check failed", "error", err)
+	}
 	started = r.currentTime()
 	if err := r.updateStatus(ctx, m, base); err != nil {
 		record("status_patch", started)
@@ -918,6 +936,9 @@ func (r *MigrationReconciler) reconcileSuspended(ctx context.Context, m, base *v
 		job := &batchv1.Job{}
 		err := r.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: m.Status.JobName}, job)
 		if err == nil {
+			// An attempt that suspend stops did not fail, so it does not spend the
+			// retry budget. It counts once: the same patch clears jobName.
+			stopped, _ := jobFinished(job)
 			// Foreground: pods are gone before the Job object is, so the
 			// pgcopydb process is stopped (SIGTERM, clean shutdown) first.
 			policy := metav1.DeletePropagationForeground
@@ -925,9 +946,19 @@ func (r *MigrationReconciler) reconcileSuspended(ctx context.Context, m, base *v
 				return ctrl.Result{}, err
 			}
 			r.Recorder.Eventf(m, nil, corev1.EventTypeNormal, "Suspended", "Suspend", "worker Job deleted, work volume kept")
+			if !stopped {
+				m.Status.ExemptAttempts++
+				r.Recorder.Eventf(m, nil, corev1.EventTypeNormal, "Suspended", "Suspend",
+					"attempt %d was stopped by spec.suspend and does not count against backoffLimit", m.Status.Attempts)
+			}
 			if followEnabled(m) {
 				r.Recorder.Eventf(m, nil, corev1.EventTypeWarning, "SlotRetained", "Suspend",
 					"the replication slot stays open while suspended and retains WAL on the source")
+			}
+			if heldSnapshot(m) != "" {
+				r.Recorder.Eventf(m, nil, corev1.EventTypeWarning, "SnapshotRetained", "Suspend",
+					"snapshot holder Job %s keeps the copy snapshot open while suspended, so the copy can resume;"+
+						" VACUUM on the source cannot remove rows the snapshot can still see", m.Status.SnapshotHolder.JobName)
 			}
 		} else if !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, err
@@ -1037,6 +1068,35 @@ func (r *MigrationReconciler) startAttempt(ctx context.Context, m, base *v1beta1
 		r.failBudget(m)
 		return ctrl.Result{}, r.updateStatus(ctx, m, base)
 	}
+	// A resume under holdSnapshot needs the holder that still holds the copy snapshot.
+	if failed, err := r.resumeUnderHolder(ctx, m, attempt); err != nil || failed {
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, r.updateStatus(ctx, m, base)
+	}
+	if r.startOverHeld(m, attempt) {
+		return ctrl.Result{}, r.updateStatus(ctx, m, base)
+	}
+	if needsNewHolder(m, attempt) {
+		// The previous worker may still stream from the slot the new holder drops.
+		if attempt > 1 {
+			pod, err := r.previousWorkerPod(ctx, m, attempt)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if pod != nil {
+				r.setHold(m, reasonWorkerPodRemains, fmt.Sprintf(
+					"Pod %s of attempt %d is %s on node %s; the snapshot holder of attempt %d waits until it has ended",
+					pod.Name, attempt-1, podState(pod), podNode(pod), attempt))
+				return ctrl.Result{RequeueAfter: retryGateInterval}, r.updateStatus(ctx, m, base)
+			}
+		}
+		res, ready, err := r.ensureSnapshotHolder(ctx, m, base, attempt)
+		if err != nil || !ready {
+			return res, err
+		}
+	}
 	if attempt > 1 {
 		res, passed, err := r.retryGate(ctx, m, base, attempt)
 		if err != nil || !passed {
@@ -1045,6 +1105,12 @@ func (r *MigrationReconciler) startAttempt(ctx context.Context, m, base *v1beta1
 		if failed, err := r.settleBudget(ctx, m, base); err != nil || failed {
 			return ctrl.Result{}, err
 		}
+	}
+	// Without the held snapshot, the worker would copy under --restart and drop
+	// the slot the holder created.
+	if holdSnapshot(m) && !holderReleased(m) && heldSnapshot(m) == "" &&
+		!meta.IsStatusConditionTrue(m.Status.Conditions, v1beta1.ConditionCloneCompleted) {
+		return ctrl.Result{}, fmt.Errorf("attempt %d has no held copy snapshot to start under", attempt)
 	}
 
 	job, err := buildJob(m, r.RunnerImage, attempt)
@@ -1096,6 +1162,9 @@ func (r *MigrationReconciler) recordAttempt(ctx context.Context, m, base *v1beta
 		m.Status.RetryGate = nil
 		r.setCondition(m, v1beta1.ConditionRetryHeld, metav1.ConditionFalse, reasonGatePassed,
 			fmt.Sprintf("Attempt %d runs as Job %s", attempt, job.Name))
+	} else {
+		// The first attempt passes no gate, but may have waited for its snapshot holder.
+		r.endHold(m, reasonGatePassed, fmt.Sprintf("Attempt %d runs as Job %s", attempt, job.Name))
 	}
 	if announce {
 		r.Recorder.Eventf(m, nil, corev1.EventTypeNormal, "AttemptStarted", "StartAttempt", "%s", note)
@@ -1178,6 +1247,14 @@ func (r *MigrationReconciler) handleFailedJob(ctx context.Context, m, base *v1be
 		remedy = "; starting over needs spec.clone.dropIfExists because the target holds the earlier attempts' objects:" +
 			" create a new Migration with spec.clone.dropIfExists: true, or one against an empty target"
 	}
+	// Under holdSnapshot, a worker that cannot import the held snapshot means the
+	// holder ended: no later attempt can resume under it either.
+	if line == "" && heldSnapshot(m) != "" {
+		if line = pgcopydb.HeldSnapshotLostLine([]byte(tail)); line != "" {
+			terminal, what = reasonSnapshotLost, "a lost copy snapshot"
+			r.markHolderLost(m, "the worker could not import the held snapshot")
+		}
+	}
 	startOver := line != "" && terminal == reasonSnapshotLost && m.Spec.Clone.DropIfExists
 	if line != "" && !startOver {
 		r.setCondition(m, v1beta1.ConditionCloneCompleted, metav1.ConditionFalse, "CloneFailed", reason)
@@ -1192,9 +1269,13 @@ func (r *MigrationReconciler) handleFailedJob(ctx context.Context, m, base *v1be
 		// buildJob reads the latch; startAttempt replaces it once the next Job exists.
 		r.setCondition(m, v1beta1.ConditionCloneCompleted, metav1.ConditionFalse, reasonSnapshotLost,
 			fmt.Sprintf("attempt %d failed (%s); the next attempt starts over", m.Status.Attempts, reason))
+		how := "it drops the slot and runs --restart --drop-if-exists"
+		if holdSnapshot(m) {
+			how = "a new snapshot holder drops the slot, and the worker copies every table again with --drop-if-exists"
+		}
 		r.Recorder.Eventf(m, nil, corev1.EventTypeWarning, reasonSnapshotLost, "Retry",
-			"attempt %d failed (%s); a retry waits for the retry gate and starts over: it drops the slot and runs --restart --drop-if-exists",
-			m.Status.Attempts, reason)
+			"attempt %d failed (%s); a retry waits for the retry gate and starts over: %s",
+			m.Status.Attempts, reason, how)
 	} else {
 		r.Recorder.Eventf(m, nil, corev1.EventTypeWarning, "AttemptFailed", "Retry",
 			"attempt %d failed (%s); a retry with --resume waits for the retry gate", m.Status.Attempts, reason)

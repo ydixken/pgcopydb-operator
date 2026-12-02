@@ -25,6 +25,65 @@ If a worker dies after the replication slot exists and before its table copy end
 The next attempt then cannot resume that copy.
 Without `spec.clone.dropIfExists`, the Migration fails as [`SnapshotLost`](../troubleshooting.md#phase-failed-with-reason-snapshotlost).
 With `spec.clone.dropIfExists`, the operator starts the clone again from the beginning, and the failure costs two attempts ([Retries and resume](lifecycle.md#retries-and-resume)).
+A suspend in that window has the same result.
+To keep the snapshot across a suspend or a failed worker, use a [resumable copy](#resumable-copy).
+
+## Resumable copy
+
+Set `spec.follow.holdSnapshot: true` to make a suspend or a failed worker resume the table copy instead of starting it again.
+
+```yaml
+spec:
+  clone:
+    dropIfExists: true
+    startOver: Manual          # optional: you approve each start-over
+  follow:
+    enabled: true
+    holdSnapshot: true
+```
+
+The operator then starts a snapshot holder Job, `<name>-snapshot-<n>`, before the first worker.
+The holder runs `pgcopydb snapshot --follow`.
+It creates the replication slot and its publication, and it keeps the snapshot of the slot open.
+Every worker attempt reads the tables under that snapshot.
+A resumed attempt runs with `--resume --snapshot <id>`, without `--not-consistent`.
+It skips the tables that the work-directory catalogs record as done, and it copies the other tables again under the same snapshot.
+The slot replays only the changes after that snapshot, so no row arrives twice.
+When the base copy ends, the operator stops the holder.
+`status.snapshotHolder` shows the holder Job, its pod, its node, and the snapshot.
+
+These rules apply:
+
+- The holder and the worker mount the same work volume.
+  So the operator adds the node of the holder as a required node affinity of the worker.
+  The holder takes at most 100m CPU and 256Mi memory from `spec.runner.resources`.
+- `pgcopydb snapshot` creates the publication without the clone filters.
+  So admission rejects `holdSnapshot` with `includeOnlyTables`, `excludeTables`, `includeOnlySchemas`, or `excludeSchemas`.
+  You can use extension, index, and table-data filters.
+- `spec.follow.publication`, `unloggedTables`, and `insertOnlyTables` MUST be empty.
+  `walWorkers` MUST be unset or 1.
+- `holdSnapshot` is part of `spec.follow`, so it is immutable.
+
+> [!warning]
+> While the holder runs, `VACUUM` on the source cannot delete the old row versions that the snapshot can still see.
+> This is also true during a suspend, and the slot retains WAL during that time.
+> Monitor the dead rows, the table bloat, and the WAL volume of the source.
+> To release the snapshot before the copy ends, delete the Migration.
+
+Only the holder pod that exported the snapshot holds it.
+When that pod ends before the base copy ends, the operator emits a `SnapshotHolderLost` event.
+The running worker continues, because its sessions already hold the snapshot.
+But after that, a suspend or a failed worker cannot resume the copy, and the next attempt starts over.
+A start-over starts a new holder.
+The new holder drops the slot, the publication, and the target origin, and it empties the work directory.
+Then the worker copies every table again with `--drop-if-exists`.
+
+With `spec.clone.startOver: Manual`, the operator does not start over on its own.
+`RetryHeld` is then True with reason `StartOverApprovalRequired`, and the message names the next attempt.
+Set `spec.clone.startOverApprovedAttempt` to that number to approve the start-over.
+To abort, delete the Migration.
+The approval applies to that attempt only.
+`startOver` also applies without `holdSnapshot`.
 
 ## Preflight
 

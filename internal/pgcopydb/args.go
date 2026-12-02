@@ -286,3 +286,18 @@ func FollowArgs(spec *v1beta1.MigrationSpec, namespace, name string) []string {
 	}
 	return args
 }
+
+// SnapshotArgs renders the argv of the spec.follow.holdSnapshot holder:
+// pgcopydb snapshot --follow creates the replication slot and its publication,
+// exports the slot's snapshot into the work directory, and keeps it open until
+// it is stopped. The slot name and plugin are the ones FollowArgs gives the
+// worker, which then re-uses the slot. The follow mode reaches it through
+// PGCOPYDB_FOLLOW_MODE, as it reaches the worker.
+func SnapshotArgs(spec *v1beta1.MigrationSpec, namespace, name string) []string {
+	args := []string{"snapshot", "--follow", flagDir, WorkDir,
+		"--slot-name", EffectiveSlotName(spec, namespace, name)}
+	if f := spec.Follow; f != nil && f.Plugin != "" {
+		args = append(args, "--plugin", f.Plugin)
+	}
+	return args
+}

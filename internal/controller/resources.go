@@ -138,6 +138,9 @@ func buildJob(m *v1beta1.Migration, runnerImage string, attempt int32) (*batchv1
 	if err := validateWalWorkers(m); err != nil {
 		return nil, err
 	}
+	if err := validateHoldSnapshot(m); err != nil {
+		return nil, err
+	}
 	// Older CRDs may lack CEL rules; Reconcile persists builder errors as terminal InvalidSpec.
 	if m.Spec.Clone.AllDatabases {
 		switch {
@@ -153,10 +156,25 @@ func buildJob(m *v1beta1.Migration, runnerImage string, attempt int32) (*batchv1
 	// with --not-consistent, as the failed attempt's snapshot died with it.
 	// A retry after a refused resume starts over if dropIfExists is still set.
 	fresh := attempt == 1 || (snapshotLost(m) && m.Spec.Clone.DropIfExists)
-	args := pgcopydb.CloneArgs(&m.Spec, fresh, !fresh, !fresh)
+	// Under holdSnapshot the holder emptied the work dir and created the slot,
+	// and --restart would drop both: a fresh copy and every resume read under the
+	// held snapshot, which --resume alone keeps consistent.
+	held := heldSnapshot(m)
+	var args []string
+	switch {
+	case held != "" && fresh:
+		args = pgcopydb.CloneArgs(&m.Spec, false, false, false)
+	case held != "":
+		args = pgcopydb.CloneArgs(&m.Spec, false, true, false)
+	default:
+		args = pgcopydb.CloneArgs(&m.Spec, fresh, !fresh, !fresh)
+	}
+	if held != "" {
+		args = append(args, "--snapshot", held)
+	}
 	args = append(args, pgcopydb.FollowArgs(&m.Spec, m.Namespace, m.Name)...)
 	setup := publicationDropGuard(m, attempt) + managedPublicationSetup(m, fresh)
-	if fresh && attempt > 1 {
+	if fresh && attempt > 1 && held == "" {
 		// --restart wipes the catalog that records whether the publication is
 		// ours, so the old slot, publication and origin go before it runs.
 		guard := ""
@@ -174,6 +192,9 @@ func buildJob(m *v1beta1.Migration, runnerImage string, attempt int32) (*batchv1
 	// Jobs, and a cleanup left Pending on a busy cluster leaks a source slot.
 	job.Spec.Template.Spec.Containers[0].Resources =
 		pgcopydb.EffectiveRunnerResources(m.Spec.Runner.Resources)
+	if held != "" && m.Status.SnapshotHolder.NodeName != "" {
+		job.Spec.Template.Spec.Affinity = requireNode(job.Spec.Template.Spec.Affinity, m.Status.SnapshotHolder.NodeName)
+	}
 	// pgcopydb reads the apply group size from the environment only.
 	if followEnabled(m) && m.Spec.Follow.ApplyGroupTransactions > 0 {
 		c := &job.Spec.Template.Spec.Containers[0]

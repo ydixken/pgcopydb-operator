@@ -257,9 +257,14 @@ func buildGateJob(m *v1beta1.Migration, runnerImage string, attempt int32) (*bat
 // ResourceQuota or LimitRange may require. It copies first: jobSkeleton passes the Migration's own
 // maps, and a builder must not change the Migration it is given.
 func capProbeResources(r corev1.ResourceRequirements) corev1.ResourceRequirements {
+	return capResources(r, gateProbeCaps)
+}
+
+// capResources lowers each resource in caps to its ceiling but keeps every key, on a copy.
+func capResources(r corev1.ResourceRequirements, caps corev1.ResourceList) corev1.ResourceRequirements {
 	out := *r.DeepCopy()
 	for _, list := range []corev1.ResourceList{out.Requests, out.Limits} {
-		for name, ceiling := range gateProbeCaps {
+		for name, ceiling := range caps {
 			if q, ok := list[name]; ok && q.Cmp(ceiling) > 0 {
 				list[name] = ceiling.DeepCopy()
 			}

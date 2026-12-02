@@ -70,18 +70,22 @@ In that case, the suspend deletes the probe Job of the gate instead, because its
 The phase becomes `Suspended`.
 Set `spec.suspend` back to false to start the next attempt.
 That attempt waits for the retry gate, then resumes from the work-dir catalogs.
-Each resume consumes one attempt from the `backoffLimit` budget.
-A live migration that you suspend after its replication slot exists and before its table copy ends cannot resume that copy.
+An attempt that a suspend stops did not fail, so it does not count against `backoffLimit`.
+`status.exemptAttempts` counts it, and a `Suspended` event says so.
+A live migration that you suspend after its replication slot exists and before its table copy ends cannot resume that copy, unless `spec.follow.holdSnapshot` is true.
+See [Resumable copy](live-migration.md#resumable-copy).
 A live migration whose worker dies in that window cannot resume it either.
 See [Retries and resume](#retries-and-resume).
-With `spec.clone.dropIfExists: true`, the resume fails, and the start-over takes a second attempt.
-So budget two attempts for each such suspend.
+With `spec.clone.dropIfExists: true`, the resumed attempt fails, and the start-over takes one more attempt.
+Both of these attempts count.
 Without `dropIfExists`, the refused resume ends the Migration as `SnapshotLost`.
 
 > [!warning]
 > A suspend does NOT drop the replication slot of a live migration.
 > The slot continues to retain WAL on the source for the full time of the suspend, without a limit.
 > The operator emits a `SlotRetained` warning event about this.
+> With `spec.follow.holdSnapshot`, the snapshot holder also stays, and `VACUUM` on the source cannot delete the old row versions that its snapshot can still see.
+> The operator emits a `SnapshotRetained` warning event about this.
 > Monitor the source disk.
 > Do not keep live migrations suspended for days.
 > Deletion of the Migration drops the slot.
@@ -97,7 +101,9 @@ The operator owns the retry policy, so the Migration holds the attempt counts an
 
 - Attempt 1 runs with `--restart`, which deletes any state on the work volume.
   A new Migration has no earlier state of its own, so any such state is foreign.
+  With `spec.follow.holdSnapshot`, the snapshot holder empties the work volume instead, and attempt 1 runs with `--snapshot`.
 - Retries run with `--resume --not-consistent`.
+  With `spec.follow.holdSnapshot`, retries run with `--resume --snapshot` until the base copy ends.
   The retry skips the tables and indexes that the pgcopydb catalogs record as done.
   It restarts interrupted copies.
   When earlier attempts copied only some parts of a split table, the retry copies every part again.
@@ -145,6 +151,9 @@ The operator owns the retry policy, so the Migration holds the attempt counts an
   So a failure between the creation of the slot and the end of the table copy costs two attempts.
   Size `spec.backoffLimit` for that.
   The default of 3 survives one such failure, but not two.
+  `spec.follow.holdSnapshot` prevents the start-over while its snapshot holder runs.
+  `spec.clone.startOver: Manual` holds a start-over until you approve it.
+  See [Resumable copy](live-migration.md#resumable-copy).
   Runners older than `0.18.104.g362a559` do not have the refusal.
   See [client tool versions](../reference/prerequisites.md#client-tool-versions).
   A runner without it resumes the copy anyway, and the apply can then fail on a duplicate key or leave the target diverged.
@@ -238,10 +247,11 @@ Such a wait started while the worker still ran, and it lasted longer than the wo
 That is what a proxy cut during a standby outage leaves behind.
 A catch-up wait that started just before an unrelated failure does not qualify.
 Neither does any wait when the target URI sets `application_name`, because the census then cannot tell the pgcopydb sessions from other sessions.
-Only a failed attempt can be exempt.
-An attempt whose Job disappeared, or that a suspend stopped, always counts.
+Only a failed attempt can get this exemption from the census.
+An attempt whose Job disappeared always counts.
+An attempt that a suspend stopped did not fail, and it does not count either.
 
-`status.exemptAttempts` counts the exempt attempts.
+`status.exemptAttempts` counts both kinds of exempt attempts.
 `kubectl get pgm -o wide` shows it in the `EXEMPT` column.
 So `ATTEMPTS` can exceed `backoffLimit + 1`.
 The `AttemptStarted` event of the next attempt says that the failed attempt did not count.
