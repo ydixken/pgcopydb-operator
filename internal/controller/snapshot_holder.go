@@ -32,6 +32,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1beta1 "github.com/ydixken/pgcopydb-operator/api/v1beta1"
 	"github.com/ydixken/pgcopydb-operator/internal/pgcopydb"
@@ -449,19 +450,32 @@ func (r *MigrationReconciler) startOverHeld(m *v1beta1.Migration, attempt int32)
 // releaseSnapshotHolder stops the holder once the base copy is done: from then on
 // no attempt reads under the snapshot, and VACUUM on the source can remove the
 // rows it kept. The record stays, so later attempts resume as without holdSnapshot.
-func (r *MigrationReconciler) releaseSnapshotHolder(ctx context.Context, m *v1beta1.Migration) error {
+// A failed delete leaves released false, so the next pass tries again.
+func (r *MigrationReconciler) releaseSnapshotHolder(ctx context.Context, m *v1beta1.Migration) {
 	h := m.Status.SnapshotHolder
 	if !holdSnapshot(m) || h == nil || h.Released ||
 		!meta.IsStatusConditionTrue(m.Status.Conditions, v1beta1.ConditionCloneCompleted) {
-		return nil
+		return
 	}
 	if _, err := r.stopSnapshotHolders(ctx, m, ""); err != nil {
-		return err
+		logf.FromContext(ctx).Info("snapshot holder release failed, retrying next pass", "error", err)
+		return
 	}
 	h.Released = true
 	r.Recorder.Eventf(m, nil, corev1.EventTypeNormal, "SnapshotReleased", "Observe",
 		"the base copy is done; snapshot holder Job %s stopped, so VACUUM on the source can remove the rows the snapshot kept", h.JobName)
-	return nil
+}
+
+// stopEndedHolders stops the holders of a Migration that this pass ended: no later
+// pass is due, and a running holder keeps VACUUM on the source from removing rows.
+// A failed stop becomes the pass's error, so the pass is retried.
+func (r *MigrationReconciler) stopEndedHolders(ctx context.Context, m *v1beta1.Migration, retErr *error) {
+	if *retErr != nil || m.Status.SnapshotHolder == nil || !migrationEnded(m) {
+		return
+	}
+	if _, err := r.stopSnapshotHolders(ctx, m, ""); err != nil {
+		*retErr = err
+	}
 }
 
 // stopSnapshotHolders deletes every holder Job of m except keep. gone reports

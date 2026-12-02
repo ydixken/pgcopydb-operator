@@ -898,7 +898,7 @@ func TestHeldSnapshotLostLine(t *testing.T) {
 			`[SOURCE 4242] ERROR:  invalid snapshot identifier: "000005E3-00000007-1"`},
 		{"a mild line does not classify", `{"error_severity":"INFO","message":"` + fatal + `"}`, ""},
 		{"an unrelated error does not classify", `{"error_severity":"ERROR","message":"connection refused"}`, ""},
-		{"a line outside the terminal window does not classify",
+		{"the FATAL before the terminal window does not classify",
 			`{"error_severity":"FATAL","message":"` + fatal + `"}` + "\n" +
 				strings.Repeat(`{"error_severity":"INFO","message":"COPY progress"}`+"\n", permissionWindow), ""},
 	}

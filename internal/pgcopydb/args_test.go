@@ -230,9 +230,9 @@ func TestWorkerSlots(t *testing.T) {
 // The holder creates the slot the worker re-uses, so it must name the same slot
 // and plugin that FollowArgs gives the worker, and work in the worker's directory.
 func TestSnapshotArgs(t *testing.T) {
-	spec := &v1beta1.MigrationSpec{Follow: &v1beta1.FollowOptions{Enabled: true, Plugin: "pgoutput", HoldSnapshot: true}}
+	spec := &v1beta1.MigrationSpec{Follow: &v1beta1.FollowOptions{Enabled: true, Plugin: v1beta1.PluginPGOutput, HoldSnapshot: true}}
 	slot := EffectiveSlotName(spec, "ns", "mig")
-	want := []string{"snapshot", "--follow", "--dir", WorkDir, "--slot-name", slot, "--plugin", "pgoutput"}
+	want := []string{"snapshot", "--follow", "--dir", WorkDir, "--slot-name", slot, "--plugin", v1beta1.PluginPGOutput}
 	if got := SnapshotArgs(spec, "ns", "mig"); !slices.Equal(got, want) {
 		t.Fatalf("SnapshotArgs = %v, want %v", got, want)
 	}

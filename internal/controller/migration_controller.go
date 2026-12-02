@@ -216,16 +216,8 @@ func (r *MigrationReconciler) reconcile(ctx context.Context, req ctrl.Request) (
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	// A pass that ends the Migration also stops its snapshot holder: no later pass
-	// is due, and a running holder keeps VACUUM on the source from removing rows.
-	defer func() {
-		if retErr != nil || m.Status.SnapshotHolder == nil || !migrationEnded(m) {
-			return
-		}
-		if _, err := r.stopSnapshotHolders(ctx, m, ""); err != nil {
-			retErr = err
-		}
-	}()
+	// A pass that ends the Migration also stops its snapshot holder.
+	defer r.stopEndedHolders(ctx, m, &retErr)
 	// base is the object as fetched; every status write patches against it.
 	base := m.DeepCopy()
 	// Dispatch before lifecycle handling so an unavailable engine cannot reach legacy effects.
@@ -275,9 +267,7 @@ func (r *MigrationReconciler) reconcile(ctx context.Context, req ctrl.Request) (
 
 	// Before the suspend: a Migration suspended after its copy must not keep the
 	// snapshot. Recorded with the status write of whichever path this pass takes.
-	if err := r.releaseSnapshotHolder(ctx, m); err != nil {
-		return ctrl.Result{}, err
-	}
+	r.releaseSnapshotHolder(ctx, m)
 	if m.Spec.Suspend {
 		return r.reconcileSuspended(ctx, m, base)
 	}

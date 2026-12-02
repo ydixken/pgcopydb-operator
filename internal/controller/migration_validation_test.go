@@ -730,12 +730,12 @@ var _ = Describe("Migration CRD validation", func() {
 			entry("a live migration", "live", fo{Enabled: true, HoldSnapshot: true}, nil, ""),
 			entry("performance mode", "perf", fo{Enabled: true, Mode: v1beta1.FollowModePerformance, HoldSnapshot: true}, nil, ""),
 			entry("extension filters", "ext", fo{Enabled: true, HoldSnapshot: true}, &fl{ExcludeExtensions: []string{"hypopg"}}, ""),
-			entry("table filters without holdSnapshot", "no-hold", fo{Enabled: true}, &fl{ExcludeTables: []string{"public.t"}}, ""),
+			entry("table filters without holdSnapshot", "no-hold", fo{Enabled: true}, &fl{ExcludeTables: []string{heldTable}}, ""),
 			entry("follow disabled", "disabled", fo{HoldSnapshot: true}, nil, h1),
-			entry("a publication", "pub", fo{Enabled: true, HoldSnapshot: true, Publication: "external_pub"}, nil, h1),
+			entry("a publication", "pub", fo{Enabled: true, HoldSnapshot: true, Publication: "held_pub"}, nil, h1),
 			entry("two WAL workers", "two", fo{Enabled: true, HoldSnapshot: true, WalWorkers: 2}, nil, h1),
-			entry("table filters", "tables", fo{Enabled: true, HoldSnapshot: true}, &fl{ExcludeTables: []string{"public.t"}}, h2),
-			entry("schema filters", "schemas", fo{Enabled: true, HoldSnapshot: true}, &fl{IncludeOnlySchemas: []string{"public"}}, h2),
+			entry("table filters", "tables", fo{Enabled: true, HoldSnapshot: true}, &fl{ExcludeTables: []string{heldTable}}, h2),
+			entry("schema filters", "schemas", fo{Enabled: true, HoldSnapshot: true}, &fl{IncludeOnlySchemas: []string{publicSchema}}, h2),
 		}
 	}
 	// The filter rule spans spec.clone and spec.follow, so the whole spec goes through admission.

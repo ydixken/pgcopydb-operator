@@ -42,6 +42,7 @@ import (
 const (
 	heldSnapshotID = "000005E3-00000007-1"
 	heldNode       = "node-a"
+	heldTable      = "public.held"
 )
 
 func holdSnapshotMigration(name string) *v1beta1.Migration {
@@ -301,10 +302,10 @@ func TestValidateHoldSnapshot(t *testing.T) {
 			m.Spec.Clone.Filters = &v1beta1.Filters{ExcludeExtensions: []string{"hypopg"}}
 		}, true},
 		{"table filters", func(m *v1beta1.Migration) {
-			m.Spec.Clone.Filters = &v1beta1.Filters{ExcludeTables: []string{"public.t"}}
+			m.Spec.Clone.Filters = &v1beta1.Filters{ExcludeTables: []string{heldTable}}
 		}, false},
 		{"schema filters", func(m *v1beta1.Migration) {
-			m.Spec.Clone.Filters = &v1beta1.Filters{IncludeOnlySchemas: []string{"public"}}
+			m.Spec.Clone.Filters = &v1beta1.Filters{IncludeOnlySchemas: []string{publicSchema}}
 		}, false},
 		{"a publication", func(m *v1beta1.Migration) { m.Spec.Follow.Publication = "pub" }, false},
 		{"WAL workers", func(m *v1beta1.Migration) { m.Spec.Follow.WalWorkers = 2 }, false},
