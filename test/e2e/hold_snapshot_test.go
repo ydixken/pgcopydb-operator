@@ -82,15 +82,17 @@ var _ = Describe("Migration", func() {
 			if !CurrentSpecReport().Failed() {
 				return
 			}
+			AddReportEntry("worker pod diagnostics",
+				holdWorkerDiagnostics(ctx, k8sClient, mig.Namespace, mig.Name+"-run-1"),
+				ReportEntryVisibilityFailureOrVerbose)
 			m := &v1beta1.Migration{}
 			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(mig), m); err != nil {
-				AddReportEntry("attempt logs", "Migration unavailable: "+err.Error(), ReportEntryVisibilityFailureOrVerbose)
+				AddReportEntry("snapshot holder", "Migration unavailable (get failed)", ReportEntryVisibilityFailureOrVerbose)
 				return
 			}
-			reportFailedAttempt(m)
-			if h := m.Status.SnapshotHolder; h != nil {
-				AddReportEntry(h.JobName+" log tail", jobLogs(h.JobName, attemptLogTail), ReportEntryVisibilityFailureOrVerbose)
-			}
+			h := m.Status.SnapshotHolder
+			AddReportEntry("snapshot holder", fmt.Sprintf("recorded=%t snapshot-exported=%t",
+				h != nil, h != nil && h.Snapshot != ""), ReportEntryVisibilityFailureOrVerbose)
 		})
 
 		// Finalizing still counts as the copy: a sample between two COPY statements can report it.
