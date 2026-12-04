@@ -380,8 +380,13 @@ It does one of two things:
 - It creates the foreign key `NOT VALID`.
   The foreign key is then on the target and it applies to new writes.
   The rows that are already there stay unchecked.
-- It does not create the foreign key, when PostgreSQL refuses `NOT VALID` for it (a partitioned table before PostgreSQL 18).
+  The run continues and it can still succeed.
+- It does not create the foreign key, when PostgreSQL refuses `NOT VALID` for it.
+  PostgreSQL 13 to 17 refuse the statement for a partitioned table, and PostgreSQL 18 accepts it.
   The target then has no such foreign key, and nothing holds the data together.
+  pgcopydb finishes the rest of its work and then exits with an error.
+  The attempt fails for good with the reason `ForeignKeyNotCreated`, and it spends no retry.
+  A retry reads the same report file and ends the same way.
 
 pgcopydb writes one line for each of them to `/work/pgcopydb/schema/fkeys-violated.json` on the work volume.
 The operator reads the summary from the worker log and reports three things:
@@ -414,6 +419,9 @@ Fix the target in this order:
 
 1. Create each foreign key that is not on the target from the definition on the source.
    `pg_dump --schema-only --section=post-data` on the source prints it.
+1. Create a new Migration when the run failed with `ForeignKeyNotCreated`.
+   The data is on the target, but the foreign keys of the failed attempt are not.
+   A target on PostgreSQL 18 or later takes the foreign key `NOT VALID`, and the run then succeeds.
 
 [`spec.clone.failOnForeignKeyViolation`](../configuration.md#foreign-keys-that-the-target-violates) makes the run fail on such a foreign key instead.
 pgcopydb then names the rows in its own error.

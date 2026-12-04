@@ -48,7 +48,7 @@ This page maps every `pgcopydb clone` and `pgcopydb follow` option (pgcopydb 0.1
 | `PGCOPYDB_FOLLOW_MODE` | `spec.follow.mode` | An environment variable, not a flag. The worker Job sets it only for `performance`. Fork-only. Preflight checks the runner. |
 | `PGCOPYDB_WAL_WORKERS` | `spec.follow.walWorkers` | An environment variable, not a flag. The worker Job sets it only above 1. Fork-only. Preflight checks the runner. |
 | `PGCOPYDB_WAL_HIGH_TRAFFIC_TABLES` | `spec.follow.highTrafficTables` | An environment variable, not a flag. The worker Job sets it, comma-separated, only when the list has entries. Fork-only. |
-| `PGCOPYDB_FAIL_ON_FK_VIOLATION` | `spec.clone.failOnForeignKeyViolation` | An environment variable, not a flag. The worker Job sets it only when you set the field. Fork-only: without it, pgcopydb creates a foreign key that rows of the target violate `NOT VALID`, or does not create it. |
+| `PGCOPYDB_FAIL_ON_FK_VIOLATION` | `spec.clone.failOnForeignKeyViolation` | An environment variable, not a flag. The worker Job sets it only when you set the field. Fork-only. Without it, pgcopydb creates such a foreign key `NOT VALID`. Where PostgreSQL refuses that, pgcopydb leaves the foreign key off the target and fails the attempt. |
 | `--slot-name` | `spec.follow.slotName` | Empty generates a unique per-Migration name. A set name is pattern-restricted to PostgreSQL's slot charset. |
 | `--create-slot` | not exposed | `clone --follow` creates the slot during setup. There is nothing to configure. |
 | `--origin` | operator-managed | Always the same generated per-Migration name as the slot. The name is unique, so fan-in stays safe. |

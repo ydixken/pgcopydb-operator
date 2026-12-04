@@ -756,6 +756,24 @@ Do not use the target as a complete copy.
 Read `status.progress` and the worker log.
 Then run a fresh Migration.
 
+### Phase `Failed` with reason `ForeignKeyNotCreated`
+
+Phase `Failed` with reason `ForeignKeyNotCreated` means that rows already on the target violate a foreign key of the source, and PostgreSQL refused `NOT VALID` for that foreign key.
+PostgreSQL 13 to 17 refuse the statement for a partitioned table, and PostgreSQL 18 accepts it.
+pgcopydb finished the rest of its work and then exited with an error.
+The data is on the target, and that foreign key is not.
+
+A retry cannot change the result: pgcopydb reads its report file again and ends the same way.
+Thus the operator keeps the retry budget and fails the Migration.
+Read the report file on the work volume, then the condition message, which carries the same line:
+
+```sh
+kubectl logs -n <namespace> job/<migration>-run-<attempt> -c pgcopydb | grep "Foreign key not created"
+```
+
+[Foreign keys that the target violates](operations/live-migration.md#foreign-keys-that-the-target-violates) has the fix.
+A target on PostgreSQL 18 or later takes the foreign key `NOT VALID`, and a fresh Migration then succeeds.
+
 ## Cutover and verification
 
 ### `CutoverStalled` is True

@@ -54,9 +54,10 @@ See [Client tool versions](reference/prerequisites.md#client-tool-versions).
 
 ### Foreign keys that the target violates
 
-pgcopydb does not stop when rows that are already on the target violate a foreign key of the source.
-It creates the foreign key `NOT VALID`, or it does not create the foreign key when PostgreSQL refuses `NOT VALID`, and the run still succeeds.
-Set `spec.clone.failOnForeignKeyViolation: true` to make the run fail instead:
+pgcopydb does not stop at the first foreign key that rows of the target violate.
+It creates the foreign key `NOT VALID` and the run can still succeed.
+When PostgreSQL refuses `NOT VALID` for the foreign key, pgcopydb leaves the foreign key off the target and the attempt fails for good with the reason `ForeignKeyNotCreated`.
+Set `spec.clone.failOnForeignKeyViolation: true` to make the run fail at the first such foreign key instead:
 
 ```yaml
 spec:
@@ -379,8 +380,9 @@ Thus, a table that gets more writes later stays on its worker.
 With `walWorkers` above 1, the target has no foreign keys while the workers stream.
 pgcopydb creates the foreign keys after every worker reaches the cutover LSN.
 This step also checks the rows against each foreign key.
-Rows of the target that violate a foreign key do not fail that step.
-pgcopydb creates the foreign key `NOT VALID`, or it does not create the foreign key, and the operator sets the `ForeignKeysViolated` condition.
+Rows of the target that violate a foreign key do not stop that step.
+pgcopydb creates the foreign key `NOT VALID`, or it leaves the foreign key off the target and the attempt then fails for good.
+The operator sets the `ForeignKeysViolated` condition in both cases.
 [Foreign keys that the target violates](operations/live-migration.md#foreign-keys-that-the-target-violates) gives the fix.
 [Cutover with WAL workers](operations/live-migration.md#cutover-with-wal-workers) describes the effect on the cutover window.
 [Prerequisites](reference/prerequisites.md#wal-workers) lists the source and target capacity that the workers need.

@@ -57,7 +57,7 @@ A table's vacuum cannot start until that table's own copy finishes, and the larg
 Without `clone.deferIndexes`, a clone therefore routinely ends with one `VACUUM ANALYZE` still running while every other worker is idle.
 With it, no vacuum starts before every table copy finishes.
 The vacuum of each table follows the index builds and constraints of that table.
-Post-data creates the foreign keys, and rows of the target that violate one do not fail the run: the `ForeignKeysViolated` condition reports them.
+Post-data creates the foreign keys, and the `ForeignKeysViolated` condition reports the ones that rows of the target violate.
 [The VACUUM tail](../operations/performance.md#the-vacuum-tail) has the measurement.
 
 > [!important]
@@ -94,7 +94,7 @@ Five are abnormal-true: True reports a problem.
 | `Failed` | abnormal-true | The migration failed for good. Terminal and absorbing. |
 | `CommitsBlocked` | abnormal-true | Two progress samples in a row found a target session of the migration role whose commit waits for a synchronous standby. That wait is 30 seconds or more. The condition is present from the first sample on. |
 | `RetryHeld` | abnormal-true | The [retry gate](../operations/lifecycle.md#the-retry-gate) holds the next attempt. The condition is present from the first retry or resume on. |
-| `ForeignKeysViolated` | abnormal-true | Rows of the target violate a foreign key of the source, so pgcopydb created that foreign key `NOT VALID` or did not create it. True stays, because a later attempt reports nothing about a foreign key that is already on the target. |
+| `ForeignKeysViolated` | abnormal-true | Rows of the target violate a foreign key of the source. pgcopydb created that foreign key `NOT VALID`, and the run can still succeed. Or PostgreSQL refused `NOT VALID` for it, and then the attempt fails with `ForeignKeyNotCreated`. True stays, because a later attempt reports nothing about a foreign key that is already on the target. |
 
 ## Reasons
 
@@ -164,6 +164,7 @@ This table lists every reason that the controller sets, spelled exactly as it ap
 | `Failed` | `True` | `SchemaDrift` | The apply hit a change that names a column that the target lacks (SQLSTATE 42703). This is usually because DDL ran on the source. The controller classifies it like `PermissionDenied`. The message carries the matched log line and the remedy. Other schema errors retry. |
 | `Failed` | `True` | `SnapshotLost` | pgcopydb refused to resume a live migration's copy without the replication slot's snapshot, or the snapshot holder of `spec.follow.holdSnapshot` ended before the base copy ended. In both cases, `spec.clone.dropIfExists` is false. Thus the attempt cannot start from the beginning on a target that holds the objects of the earlier attempts. The message carries the refusal and the remedy. |
 | `Failed` | `True` | `WorkDirLayoutRefused` | pgcopydb refused the work volume, because the volume records the other follow mode. The message carries the refusal and the remedy. `spec.follow` is immutable, so every attempt sends the same mode to the same volume, and the remaining retry budget stays unspent. |
+| `Failed` | `True` | `ForeignKeyNotCreated` | Rows of the target violate a foreign key, and PostgreSQL refuses `NOT VALID` for it (a partitioned table before PostgreSQL 18). pgcopydb finished its work and then exited with an error. The report file outlives the attempt, so a retry reads it and fails alike, and the remaining retry budget stays unspent. The message carries the report line and the remedy. See [Phase `Failed` with reason `ForeignKeyNotCreated`](../troubleshooting.md#phase-failed-with-reason-foreignkeynotcreated). |
 | `Failed` | `True` | `CloneIncomplete` | A clone-only worker exited 0 while pgcopydb's catalog counted tables that were not done. Do not use the target as a complete copy. |
 | `Failed` | `True` | `DrainIncomplete` | Cutover drain verification refuted completeness. |
 | `Failed` | `True` | `OwnershipFailed` | The ownership handover failed. The data is on the target. |
