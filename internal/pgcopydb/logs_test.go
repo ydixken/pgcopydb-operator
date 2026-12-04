@@ -993,6 +993,10 @@ func TestViolatedForeignKeys(t *testing.T) {
 			name: "a count that does not fit the field reports nothing",
 			raw:  `Foreign keys violated by rows of the target: 12345678901234567890 created NOT VALID, 1 not created, see "` + fkReport + `"; fix those rows`,
 		},
+		{
+			name: "a second count that does not fit the field reports nothing",
+			raw:  `Foreign keys violated by rows of the target: 1 created NOT VALID, 12345678901234567890 not created, see "` + fkReport + `"; fix those rows`,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1059,5 +1063,32 @@ func TestLastErrorLine_StrictForeignKeyFailure(t *testing.T) {
 	if !strings.Contains(got, `violates foreign key constraint \"child_parent_fk\"`) &&
 		!strings.Contains(got, `violates foreign key constraint "child_parent_fk"`) {
 		t.Fatalf("LastErrorLine() = %q, want the constraint named", got)
+	}
+}
+
+// TestScanWorkerLogs_FindsForeignKeySummary: the follow path sees the summary
+// in the stream, so the exit-0 pass does not have to read the log again.
+func TestScanWorkerLogs_FindsForeignKeySummary(t *testing.T) {
+	raw := fkStamp + `{"error_severity":"INFO","message":"reported write_lsn 0/5000"}` + "\n" +
+		fkStamp + fkSummaryJSON + "\n"
+
+	scan, err := ScanWorkerLogs(strings.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scan.ForeignKeys == nil {
+		t.Fatal("the scan missed the foreign-key summary")
+	}
+	want := ForeignKeysViolated{NotValid: 2, NotCreated: 1, Report: fkReport}
+	if *scan.ForeignKeys != want {
+		t.Fatalf("scan.ForeignKeys = %+v, want %+v", *scan.ForeignKeys, want)
+	}
+
+	scan, err = ScanWorkerLogs(strings.NewReader(rawSpoolTail))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scan.ForeignKeys != nil {
+		t.Fatalf("scan.ForeignKeys = %+v, want none", *scan.ForeignKeys)
 	}
 }

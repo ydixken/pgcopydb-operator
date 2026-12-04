@@ -148,6 +148,27 @@ var _ = Describe("Migration Controller foreign keys the target violates", func()
 		Expect(m.Status.Phase).To(Equal(v1beta1.PhaseCompleted))
 	})
 
+	It("reports no violation when the summary counts none", func() {
+		const name = "mig-fk-zero"
+		defer removeMigration(ctx, name)
+		Expect(k8sClient.Create(ctx, validMigration(name))).To(Succeed())
+		logs := &fakeLogs{byJob: map[string]string{name + "-run-1": fkSummaryTail(0, 0)}}
+		r, rec := fkReconciler(logs)
+		passGate(ctx, r, name)
+		finishJob(ctx, name+"-run-1", true)
+		drainEvents(rec)
+
+		// pgcopydb logs the summary only when it tolerated something, so this
+		// shape is not expected. The parser stays honest and the controller
+		// decides: zero counts describe no violated foreign key.
+		m := reconcileAndGet(ctx, r, name)
+		c := fkCondition(m)
+		Expect(c.Status).To(Equal(metav1.ConditionFalse))
+		Expect(c.Reason).To(Equal(reasonNoViolationReported))
+		Expect(m.Status.ForeignKeysViolated).To(BeNil())
+		Expect(fkNotes(rec)).To(BeEmpty())
+	})
+
 	It("leaves the condition absent when the worker log is unreadable", func() {
 		const name = "mig-fk-unreadable"
 		defer removeMigration(ctx, name)
