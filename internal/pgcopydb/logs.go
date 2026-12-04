@@ -279,9 +279,32 @@ type ForeignKeysViolated struct {
 var violatedForeignKeysLine = regexp.MustCompile(
 	`Foreign keys violated by rows of the target: (\d+) created NOT VALID, (\d+) not created, see "(.*)"; fix those rows`)
 
-// violatedForeignKeys reads that summary off one log line, raw or JSON, with
-// or without a kubelet timestamp in front of it.
-func violatedForeignKeys(line string) (ForeignKeysViolated, bool) {
+// ForeignKeysUnvalidated is one run's summary of the foreign keys pgcopydb
+// left without validating the rows already on the target, because
+// spec.clone.skip asked for it.
+type ForeignKeysUnvalidated struct {
+	// NotValid stand on the target NOT VALID, enforcing new writes. A resume
+	// counts the ones an earlier run left as well as its own.
+	NotValid int32
+	// Validated this run created and validated anyway, because PostgreSQL
+	// refuses NOT VALID for them.
+	Validated int32
+	// Report is the file in the work directory that lists every one of them.
+	Report string
+}
+
+// unvalidatedForeignKeysLine is the fork's summary under --skip-fk-validation,
+// logged once per run that created or found such a key, so a resume logs it
+// again. This literal is the whole coupling with the fork: other wording there
+// reports nothing here.
+// Unanchored, like the violated pattern: the runner's plain form puts a
+// timestamp, a pid, the level and the source file in front of the message.
+var unvalidatedForeignKeysLine = regexp.MustCompile(
+	`Foreign keys created without validation: (\d+) created NOT VALID, (\d+) validated because PostgreSQL refuses NOT VALID, see "(.*)"`)
+
+// foreignKeyCounts reads one two-count summary off a log line, raw or JSON,
+// with or without a kubelet timestamp in front of it.
+func foreignKeyCounts(line string, pattern *regexp.Regexp) (int32, int32, string, bool) {
 	line = strings.TrimSpace(line)
 	if stamp, rest, ok := strings.Cut(line, " "); ok {
 		if _, err := time.Parse(time.RFC3339Nano, stamp); err == nil {
@@ -293,23 +316,41 @@ func violatedForeignKeys(line string) (ForeignKeysViolated, bool) {
 		// never run against the envelope.
 		e, ok := parseLogLine(line)
 		if !ok {
-			return ForeignKeysViolated{}, false
+			return 0, 0, "", false
 		}
 		line = e.Message
 	}
-	mg := violatedForeignKeysLine.FindStringSubmatch(line)
+	mg := pattern.FindStringSubmatch(line)
 	if mg == nil {
-		return ForeignKeysViolated{}, false
+		return 0, 0, "", false
 	}
-	notValid, err := strconv.ParseInt(mg[1], 10, 32)
+	first, err := strconv.ParseInt(mg[1], 10, 32)
 	if err != nil {
-		return ForeignKeysViolated{}, false
+		return 0, 0, "", false
 	}
-	notCreated, err := strconv.ParseInt(mg[2], 10, 32)
+	second, err := strconv.ParseInt(mg[2], 10, 32)
 	if err != nil {
+		return 0, 0, "", false
+	}
+	return int32(first), int32(second), mg[3], true
+}
+
+// violatedForeignKeys reads that summary off one log line.
+func violatedForeignKeys(line string) (ForeignKeysViolated, bool) {
+	notValid, notCreated, report, ok := foreignKeyCounts(line, violatedForeignKeysLine)
+	if !ok {
 		return ForeignKeysViolated{}, false
 	}
-	return ForeignKeysViolated{NotValid: int32(notValid), NotCreated: int32(notCreated), Report: mg[3]}, true
+	return ForeignKeysViolated{NotValid: notValid, NotCreated: notCreated, Report: report}, true
+}
+
+// unvalidatedForeignKeys reads the skip summary off one log line.
+func unvalidatedForeignKeys(line string) (ForeignKeysUnvalidated, bool) {
+	notValid, validated, report, ok := foreignKeyCounts(line, unvalidatedForeignKeysLine)
+	if !ok {
+		return ForeignKeysUnvalidated{}, false
+	}
+	return ForeignKeysUnvalidated{NotValid: notValid, Validated: validated, Report: report}, true
 }
 
 // ViolatedForeignKeys returns the last such summary in a log tail, or false.
@@ -320,6 +361,20 @@ func ViolatedForeignKeys(raw []byte) (ForeignKeysViolated, bool) {
 	var found bool
 	for line := range strings.Lines(string(raw)) {
 		if fk, ok := violatedForeignKeys(line); ok {
+			last, found = fk, true
+		}
+	}
+	return last, found
+}
+
+// UnvalidatedForeignKeys returns the last skip summary in a log tail, or false.
+// The last one wins, as with ViolatedForeignKeys, and the counts are reported
+// as logged, zeros included.
+func UnvalidatedForeignKeys(raw []byte) (ForeignKeysUnvalidated, bool) {
+	var last ForeignKeysUnvalidated
+	var found bool
+	for line := range strings.Lines(string(raw)) {
+		if fk, ok := unvalidatedForeignKeys(line); ok {
 			last, found = fk, true
 		}
 	}
@@ -390,6 +445,7 @@ type WorkerLogScan struct {
 	FollowDoneAt      *time.Time
 	AllWorkersDoneAt  *time.Time
 	ForeignKeys       *ForeignKeysViolated
+	UnvalidatedKeys   *ForeignKeysUnvalidated
 }
 
 // ScanWorkerLogs scans timestamped pod logs and returns the markers and newest
@@ -410,6 +466,9 @@ func ScanWorkerLogs(raw io.Reader) (WorkerLogScan, error) {
 			// Outside the timestamp branch below: the summary needs none.
 			if fk, ok := violatedForeignKeys(line); ok {
 				scan.ForeignKeys = &fk
+			}
+			if fk, ok := unvalidatedForeignKeys(line); ok {
+				scan.UnvalidatedKeys = &fk
 			}
 			if stamp, _, ok := strings.Cut(line, " "); ok {
 				if timestamp, parseErr := time.Parse(time.RFC3339Nano, stamp); parseErr == nil {

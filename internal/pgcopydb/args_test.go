@@ -17,6 +17,8 @@ limitations under the License.
 package pgcopydb
 
 import (
+	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -245,4 +247,65 @@ func TestSnapshotArgs(t *testing.T) {
 	if got := SnapshotArgs(spec, "ns", "mig"); slices.Contains(got, "--plugin") {
 		t.Fatalf("SnapshotArgs without a plugin = %v, want pgcopydb's default", got)
 	}
+}
+
+// TestCloneArgs_SkipForeignKeyValidation pins the flag and its sorted place.
+// The entry skips no section, so it changes nothing else in the argv.
+func TestCloneArgs_SkipForeignKeyValidation(t *testing.T) {
+	const minimal = "clone --dir /work/pgcopydb --table-jobs 4 --split-tables-larger-than 536870912 --split-max-parts 8 --use-copy-binary"
+	spec := &v1beta1.MigrationSpec{Clone: v1beta1.CloneOptions{
+		Skip: []v1beta1.SkipOption{v1beta1.SkipForeignKeyValidation},
+	}}
+	assertArgs(t, CloneArgs(spec, false, false, false), minimal+" "+SkipFKValidationFlag)
+	// Sorted: extensions, foreignKeyValidation, vacuum.
+	spec.Clone.Skip = []v1beta1.SkipOption{"vacuum", v1beta1.SkipForeignKeyValidation, "extensions"}
+	assertArgs(t, CloneArgs(spec, false, false, false),
+		minimal+" --skip-extensions "+SkipFKValidationFlag+" --skip-vacuum")
+}
+
+// TestSkipFlagCoversEveryEnumValue walks the kubebuilder enum itself, so a new
+// SkipOption cannot reach users as a silent no-op: every value the CRD serves
+// must map to a flag, and every flag must belong to a value it serves.
+func TestSkipFlagCoversEveryEnumValue(t *testing.T) {
+	values := skipEnumValues(t)
+	for _, value := range values {
+		if _, ok := skipFlag[value]; !ok {
+			t.Errorf("%q builds no argv entry: add its pgcopydb flag to skipFlag", value)
+		}
+	}
+	// The reverse direction: a flag for a value the CRD does not serve is dead
+	// code, and a renamed enum value would leave one behind.
+	for value := range skipFlag {
+		if !slices.Contains(values, value) {
+			t.Errorf("skipFlag has %q, which the enum does not serve", value)
+		}
+	}
+	if len(skipFlag) != len(values) {
+		t.Errorf("skipFlag has %d entries for %d enum values", len(skipFlag), len(values))
+	}
+}
+
+// skipEnumMarker pulls the enum off the marker that generates the CRD, so the
+// test reads the same source of truth the apiserver does.
+var skipEnumMarker = regexp.MustCompile(`\+kubebuilder:validation:Enum=([^\n]+)\ntype SkipOption string`)
+
+func skipEnumValues(t *testing.T) []v1beta1.SkipOption {
+	t.Helper()
+	raw, err := os.ReadFile("../../api/v1beta1/migration_types.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mg := skipEnumMarker.FindSubmatch(raw)
+	if mg == nil {
+		t.Fatal("the SkipOption enum marker is gone; this test guards nothing until it is found again")
+	}
+	marker := string(mg[1])
+	values := make([]v1beta1.SkipOption, 0, strings.Count(marker, ";")+1)
+	for value := range strings.SplitSeq(marker, ";") {
+		values = append(values, v1beta1.SkipOption(value))
+	}
+	if len(values) < 2 {
+		t.Fatalf("parsed %d enum values from %q, want the whole list", len(values), mg[1])
+	}
+	return values
 }

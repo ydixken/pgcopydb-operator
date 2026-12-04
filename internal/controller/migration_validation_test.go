@@ -964,4 +964,66 @@ var _ = Describe("Migration CRD validation", func() {
 		deferIndexesEntries(v1beta1.GroupVersion),
 		deferIndexesEntries(v1alpha1.GroupVersion),
 	)
+
+	// The two fields ask for opposite things, and the one that loses is the
+	// strict one: in skip mode the scan it reacts to never runs, so a run over
+	// violating rows would succeed. Unstructured again, so one table covers
+	// both served versions.
+	fkSkipStrictEntries := func(gv schema.GroupVersion) []TableEntry {
+		const (
+			entryName   = "foreignKeyValidation"
+			strictField = "failOnForeignKeyViolation"
+			otherSkip   = "vacuum"
+			skipField   = "skip"
+		)
+		entry := func(desc, name string, clone map[string]any, wantErr bool) TableEntry {
+			return Entry(gv.Version+": "+desc, gv, "cel-fkskip-"+name+"-"+gv.Version, clone, wantErr)
+		}
+		return []TableEntry{
+			entry("the entry with the strict field", "both", map[string]any{
+				skipField: []any{entryName}, strictField: true,
+			}, true),
+			entry("the entry beside other skips and the strict field", "both-many", map[string]any{
+				skipField: []any{otherSkip, entryName}, strictField: true,
+			}, true),
+			entry("the entry alone", "skip-only", map[string]any{skipField: []any{entryName}}, false),
+			entry("the strict field alone", "strict-only", map[string]any{
+				strictField: true,
+			}, false),
+			// false is the default and omitempty drops it, but a manifest can
+			// write it out, and then the rule must still accept the entry.
+			entry("the entry with the strict field off", "strict-off", map[string]any{
+				skipField: []any{entryName}, strictField: false,
+			}, false),
+			entry("another skip with the strict field", "other-skip", map[string]any{
+				skipField: []any{otherSkip}, strictField: true,
+			}, false),
+			entry("neither", "none", map[string]any{}, false),
+		}
+	}
+	DescribeTable("refuses the foreignKeyValidation skip beside failOnForeignKeyViolation",
+		func(gv schema.GroupVersion, name string, clone map[string]any, wantErr bool) {
+			obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(validMigration(name))
+			Expect(err).NotTo(HaveOccurred())
+			u := &unstructured.Unstructured{Object: obj}
+			u.SetGroupVersionKind(gv.WithKind("Migration"))
+			unstructured.RemoveNestedField(u.Object, "spec", "clone")
+			Expect(unstructured.SetNestedMap(u.Object, clone, "spec", "clone")).To(Succeed())
+
+			err = k8sClient.Create(ctx, u)
+			if !wantErr {
+				Expect(err).NotTo(HaveOccurred())
+				DeferCleanup(func() { _ = k8sClient.Delete(ctx, u) })
+				return
+			}
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid, got: %v", err)
+			// The message must carry the reason, not only the incompatibility:
+			// it is the only thing the user sees.
+			Expect(err).To(MatchError(ContainSubstring(
+				"failOnForeignKeyViolation cannot be combined with the foreignKeyValidation skip entry:" +
+					" the entry refuses the scan that finds a violated foreign key")))
+		},
+		fkSkipStrictEntries(v1beta1.GroupVersion),
+		fkSkipStrictEntries(v1alpha1.GroupVersion),
+	)
 })

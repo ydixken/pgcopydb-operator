@@ -23,7 +23,9 @@ The `Verified` condition and the `pgcopydb_migration_verified` metric combine th
 This verdict names only the first mismatch.
 The condition reason is `SchemaMismatch` or `DataMismatch`.
 `pgcopydb compare schema` does not read foreign keys, so `Verified` `True` says nothing about them.
+Its catalog binds a constraint to an index through `pg_depend`, which `PRIMARY KEY`, `UNIQUE` and `EXCLUDE` have and a foreign key has not.
 Only the [`ForeignKeysViolated`](../reference/conditions.md#condition-types) condition reports a foreign key that the target does not have, or that holds for new writes alone.
+With `spec.clone.skip: [foreignKeyValidation]`, [`ForeignKeysUnvalidated`](../reference/conditions.md#condition-types) is the same kind of signal: every foreign key is `NOT VALID`, every compare passes, and the condition is what says so.
 
 The metric for each of the two compares carries the opt-out, so `-1` and an absent series mean different things:
 

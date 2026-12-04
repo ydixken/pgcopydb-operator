@@ -44,6 +44,8 @@ func validateNativeConfig(m *v1beta1.Migration, capabilities []native.Capability
 	}
 	largeObjects := true
 	for _, skip := range c.Skip {
+		// Nothing to add here: every other SkipOption fails closed, and
+		// foreignKeyValidation asks for a pgcopydb flag this engine has not got.
 		if skip != "largeObjects" {
 			return errors.New("unsupported native clone skip")
 		}

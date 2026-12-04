@@ -164,9 +164,18 @@ type TLSSecretRefs struct {
 // SkipOption names a section of the base copy to skip. Maps to pgcopydb
 // --skip-* flags; CDC (follow) is unaffected by these. extensionComments
 // (--skip-ext-comments) is already implied by extensions; list it alone to
-// install extensions but drop their COMMENT statements.
-// +kubebuilder:validation:Enum=largeObjects;extensions;extensionComments;collations;vacuum;analyze;dbProperties;ctidSplit
+// install extensions but drop their COMMENT statements. foreignKeyValidation
+// (--skip-fk-validation) skips no section: post-data creates every foreign key
+// NOT VALID, so PostgreSQL never scans the rows the copy just wrote, and the
+// target enforces new writes alone. Preflight probes the runner for that flag,
+// and admission rejects the entry beside failOnForeignKeyViolation, which
+// reacts to the scan the entry refuses. See docs/operations/performance.md.
+// +kubebuilder:validation:Enum=largeObjects;extensions;extensionComments;collations;vacuum;analyze;dbProperties;ctidSplit;foreignKeyValidation
 type SkipOption string
+
+// SkipForeignKeyValidation is the entry the ForeignKeysUnvalidated condition
+// reports on, and the one skip value that leaves its section copied.
+const SkipForeignKeyValidation SkipOption = "foreignKeyValidation"
 
 // CloneOptions maps the pgcopydb clone surface. All fields are optional; a zero
 // value means the operator decides, which for most fields is pgcopydb's own default.
@@ -176,6 +185,7 @@ type SkipOption string
 // +kubebuilder:validation:XValidation:rule="!(has(self.ownerAfterRestore) && !(has(self.noOwner) && self.noOwner))",message="ownerAfterRestore requires noOwner: true, or pg_restore assigns the source owners and the handover covers only part of the schema"
 // +kubebuilder:validation:XValidation:rule="!(has(self.ownerAfterRestore) && has(self.allDatabases) && self.allDatabases)",message="ownerAfterRestore cannot be combined with allDatabases: the handover runs in the target connection's database only"
 // +kubebuilder:validation:XValidation:rule="has(self.ownerAfterRestore) == has(oldSelf.ownerAfterRestore) && (!has(self.ownerAfterRestore) || self.ownerAfterRestore == oldSelf.ownerAfterRestore)",message="ownerAfterRestore is immutable: the preflight probes the target role before the first attempt, and the handover Job is built once"
+// +kubebuilder:validation:XValidation:rule="!(has(self.failOnForeignKeyViolation) && self.failOnForeignKeyViolation && has(self.skip) && 'foreignKeyValidation' in self.skip)",message="failOnForeignKeyViolation cannot be combined with the foreignKeyValidation skip entry: the entry refuses the scan that finds a violated foreign key, so the field would have nothing to fail on and the run would succeed over violating rows"
 type CloneOptions struct {
 	// allDatabases clones the whole instance, including postgres, and creates missing target databases; roles are implied.
 	// Both connections must name a maintenance database and use superuser roles.
@@ -322,7 +332,8 @@ type CloneOptions struct {
 	// the key. Either way the operator sets the ForeignKeysViolated condition.
 	// Set this before the first attempt: a resume after a tolerated run passes
 	// anyway, because pgcopydb skips a constraint that already exists.
-	// See docs/operations/live-migration.md.
+	// Admission rejects it beside the foreignKeyValidation skip entry, which
+	// refuses the scan this field reacts to. See docs/operations/live-migration.md.
 	// +optional
 	FailOnForeignKeyViolation bool `json:"failOnForeignKeyViolation,omitempty"`
 
@@ -945,6 +956,14 @@ const (
 	// keys it could not create normally. Once True it stays True: a later
 	// quiet attempt is no repair (see ForeignKeysViolatedStatus).
 	ConditionForeignKeysViolated = "ForeignKeysViolated"
+	// ConditionForeignKeysUnvalidated is True once an attempt reported foreign
+	// keys left NOT VALID because spec.clone.skip asked for it. Once True it
+	// stays True: validating them is the operator's business in no attempt, so
+	// no attempt can clear it (see ForeignKeysUnvalidatedStatus). The condition
+	// is absent unless the spec carries the entry, so its absence reads as "not
+	// requested". It is independent of ConditionForeignKeysViolated, and one run
+	// can set both.
+	ConditionForeignKeysUnvalidated = "ForeignKeysUnvalidated"
 )
 
 // CloneProgress carries how far the base copy has got. While the copy runs
@@ -1061,6 +1080,40 @@ type ForeignKeysViolatedStatus struct {
 	ObservedAt *metav1.Time `json:"observedAt,omitempty"`
 }
 
+// ForeignKeysUnvalidatedStatus reports one attempt's summary under
+// spec.clone.skip: [foreignKeyValidation]. The two counts answer for different
+// things, so read them apart: see notValid and validated. Either way this is a
+// log read, and a run on a fresh work directory knows no earlier run. Only the
+// target is binding:
+//
+//	select conrelid::regclass, conname from pg_constraint
+//	where contype = 'f' and not convalidated;
+type ForeignKeysUnvalidatedStatus struct {
+	// notValid is how many foreign keys stand on the target NOT VALID after the
+	// attempt: they enforce new writes, not the rows already there. A resumed
+	// attempt counts the ones an earlier attempt left as well as its own, so
+	// this count describes the target rather than the work that attempt did.
+	// +optional
+	NotValid int32 `json:"notValid,omitempty"`
+	// validated is how many this attempt created and validated anyway, because
+	// PostgreSQL refuses NOT VALID for them (a partitioned table before
+	// PostgreSQL 18, so normally none from 18 on). Each one is on the target and
+	// valid, and each paid the scan the skip exists to avoid: this count is why
+	// a run that asked to be quick still took long. Unlike notValid it counts
+	// this attempt's work alone, so a resume reports zero for work it inherited.
+	// +optional
+	Validated int32 `json:"validated,omitempty"`
+	// attempt is the worker attempt whose log reported these counts.
+	// +optional
+	Attempt int32 `json:"attempt,omitempty"`
+	// report is the file in the work volume where pgcopydb lists each of them.
+	// +optional
+	Report string `json:"report,omitempty"`
+	// observedAt is when the operator read that attempt's summary.
+	// +optional
+	ObservedAt *metav1.Time `json:"observedAt,omitempty"`
+}
+
 // MigrationStatus is the observed state of a Migration.
 type MigrationStatus struct {
 	// observedGeneration is the .metadata.generation last reconciled.
@@ -1101,6 +1154,12 @@ type MigrationStatus struct {
 	// nothing while the constraints stay as that attempt left them.
 	// +optional
 	ForeignKeysViolated *ForeignKeysViolatedStatus `json:"foreignKeysViolated,omitempty"`
+
+	// foreignKeysUnvalidated records the foreign keys an attempt left NOT VALID
+	// because spec.clone.skip asked for it. The operator never clears it: the
+	// constraints stay as the attempts left them, and only the target says so.
+	// +optional
+	ForeignKeysUnvalidated *ForeignKeysUnvalidatedStatus `json:"foreignKeysUnvalidated,omitempty"`
 
 	// progress reports base-copy progress.
 	// +optional

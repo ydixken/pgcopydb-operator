@@ -67,7 +67,53 @@ spec:
 
 The field is not immutable, but set it before the first attempt.
 A resume after a tolerated run passes again, because pgcopydb does not create a constraint that is already on the target.
+Admission rejects the field beside [`clone.skip: [foreignKeyValidation]`](#foreign-keys-without-the-validation-scan), which refuses the scan the field reacts to.
 [Foreign keys that the target violates](operations/live-migration.md#foreign-keys-that-the-target-violates) gives what the operator reports and how to fix the target.
+
+### Foreign keys without the validation scan
+
+Post-data creates the foreign keys at the end of the clone.
+PostgreSQL then reads every row of each table that has a foreign key, to prove that the rows hold.
+On a large database this scan is the last hours of the migration, and it copies nothing.
+Put `foreignKeyValidation` in the skip list to drop it:
+
+```yaml
+spec:
+  clone:
+    skip: [foreignKeyValidation]   # create every foreign key NOT VALID
+```
+
+The entry passes `--skip-fk-validation`, and pgcopydb then creates every foreign key `NOT VALID`.
+The target enforces new writes from that moment, and it does not read the copied rows.
+Where PostgreSQL refuses `NOT VALID`, pgcopydb creates the foreign key with its scan.
+That one pays the scan, and it is on the target and valid.
+`status.foreignKeysUnvalidated.validated` counts those, and that count is why a run that asked to be quick still took long.
+Only a partitioned table on PostgreSQL 13 to 17 gets there.
+From PostgreSQL 18 on, a partitioned table takes `NOT VALID` like any other, so the count is normally zero.
+
+This mode leaves no foreign key off the target, and it writes no `fkeys-violated.json`.
+The two reports do not mix, with one exception.
+Take a partitioned table on PostgreSQL 13 to 17 whose rows really violate its foreign key.
+That key cannot be created at all, with or without the scan.
+The run then ends in the [`ForeignKeyNotCreated`](reference/conditions.md#reasons) failure, and the key goes into `fkeys-violated.json`.
+Then both conditions are True, each with its own counts and its own report.
+
+Admission rejects the entry beside `clone.failOnForeignKeyViolation: true`.
+The two ask for opposite things: the entry refuses the scan, and the field reacts to what that scan finds.
+A non-partitioned table whose rows really violate a foreign key shows why the combination is not merely useless.
+The `NOT VALID` statement succeeds, SQLSTATE 23503 never happens, the key stands on the target, and the run ends with 0.
+Whoever set the field would believe they have a gate and would have none.
+Choose one: the scan, or the speed.
+
+> [!important]
+> The target keeps the `NOT VALID` foreign keys until the validation runs.
+> Run `ALTER TABLE ... VALIDATE CONSTRAINT` for each one after the migration, when the load permits it.
+> [Skipping foreign key validation](operations/performance.md#skipping-foreign-key-validation) lists what to weigh, and [Unvalidated foreign keys on the target](troubleshooting.md#unvalidated-foreign-keys-on-the-target) gives the query that lists them.
+
+Preflight probes the runner image before the first attempt.
+When the `pgcopydb clone --help` of the image does not list `--skip-fk-validation`, preflight fails and names the image.
+This is why a pinned older image reports the gap instead of running the scan the entry asked it to drop.
+Drop the `spec.runner.image` pin, or create the Migration without the entry.
 
 ### Extension comments and skips
 

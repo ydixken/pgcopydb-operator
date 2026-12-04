@@ -127,7 +127,8 @@ spec:
                       the key. Either way the operator sets the ForeignKeysViolated condition.
                       Set this before the first attempt: a resume after a tolerated run passes
                       anyway, because pgcopydb skips a constraint that already exists.
-                      See docs/operations/live-migration.md.
+                      Admission rejects it beside the foreignKeyValidation skip entry, which
+                      refuses the scan this field reacts to. See docs/operations/live-migration.md.
                     type: boolean
                   filters:
                     description: filters is rendered to the pgcopydb --filters INI
@@ -240,7 +241,12 @@ spec:
                         SkipOption names a section of the base copy to skip. Maps to pgcopydb
                         --skip-* flags; CDC (follow) is unaffected by these. extensionComments
                         (--skip-ext-comments) is already implied by extensions; list it alone to
-                        install extensions but drop their COMMENT statements.
+                        install extensions but drop their COMMENT statements. foreignKeyValidation
+                        (--skip-fk-validation) skips no section: post-data creates every foreign key
+                        NOT VALID, so PostgreSQL never scans the rows the copy just wrote, and the
+                        target enforces new writes alone. Preflight probes the runner for that flag,
+                        and admission rejects the entry beside failOnForeignKeyViolation, which
+                        reacts to the scan the entry refuses. See docs/operations/performance.md.
                       enum:
                       - largeObjects
                       - extensions
@@ -250,6 +256,7 @@ spec:
                       - analyze
                       - dbProperties
                       - ctidSplit
+                      - foreignKeyValidation
                       type: string
                     type: array
                     x-kubernetes-list-type: set
@@ -329,6 +336,12 @@ spec:
                   rule: has(self.ownerAfterRestore) == has(oldSelf.ownerAfterRestore)
                     && (!has(self.ownerAfterRestore) || self.ownerAfterRestore ==
                     oldSelf.ownerAfterRestore)
+                - message: 'failOnForeignKeyViolation cannot be combined with the
+                    foreignKeyValidation skip entry: the entry refuses the scan that
+                    finds a violated foreign key, so the field would have nothing
+                    to fail on and the run would succeed over violating rows'
+                  rule: '!(has(self.failOnForeignKeyViolation) && self.failOnForeignKeyViolation
+                    && has(self.skip) && ''foreignKeyValidation'' in self.skip)'
               cutover:
                 description: cutover controls how a live migration ends; ignored without
                   follow.
@@ -2417,6 +2430,45 @@ spec:
                   or spec.suspend stopped their worker.
                 format: int32
                 type: integer
+              foreignKeysUnvalidated:
+                description: |-
+                  foreignKeysUnvalidated records the foreign keys an attempt left NOT VALID
+                  because spec.clone.skip asked for it. The operator never clears it: the
+                  constraints stay as the attempts left them, and only the target says so.
+                properties:
+                  attempt:
+                    description: attempt is the worker attempt whose log reported
+                      these counts.
+                    format: int32
+                    type: integer
+                  notValid:
+                    description: |-
+                      notValid is how many foreign keys stand on the target NOT VALID after the
+                      attempt: they enforce new writes, not the rows already there. A resumed
+                      attempt counts the ones an earlier attempt left as well as its own, so
+                      this count describes the target rather than the work that attempt did.
+                    format: int32
+                    type: integer
+                  observedAt:
+                    description: observedAt is when the operator read that attempt's
+                      summary.
+                    format: date-time
+                    type: string
+                  report:
+                    description: report is the file in the work volume where pgcopydb
+                      lists each of them.
+                    type: string
+                  validated:
+                    description: |-
+                      validated is how many this attempt created and validated anyway, because
+                      PostgreSQL refuses NOT VALID for them (a partitioned table before
+                      PostgreSQL 18, so normally none from 18 on). Each one is on the target and
+                      valid, and each paid the scan the skip exists to avoid: this count is why
+                      a run that asked to be quick still took long. Unlike notValid it counts
+                      this attempt's work alone, so a resume reports zero for work it inherited.
+                    format: int32
+                    type: integer
+                type: object
               foreignKeysViolated:
                 description: |-
                   foreignKeysViolated records the foreign keys an attempt could not create
@@ -2975,7 +3027,8 @@ spec:
                       the key. Either way the operator sets the ForeignKeysViolated condition.
                       Set this before the first attempt: a resume after a tolerated run passes
                       anyway, because pgcopydb skips a constraint that already exists.
-                      See docs/operations/live-migration.md.
+                      Admission rejects it beside the foreignKeyValidation skip entry, which
+                      refuses the scan this field reacts to. See docs/operations/live-migration.md.
                     type: boolean
                   filters:
                     description: filters is rendered to the pgcopydb --filters INI
@@ -3088,7 +3141,12 @@ spec:
                         SkipOption names a section of the base copy to skip. Maps to pgcopydb
                         --skip-* flags; CDC (follow) is unaffected by these. extensionComments
                         (--skip-ext-comments) is already implied by extensions; list it alone to
-                        install extensions but drop their COMMENT statements.
+                        install extensions but drop their COMMENT statements. foreignKeyValidation
+                        (--skip-fk-validation) skips no section: post-data creates every foreign key
+                        NOT VALID, so PostgreSQL never scans the rows the copy just wrote, and the
+                        target enforces new writes alone. Preflight probes the runner for that flag,
+                        and admission rejects the entry beside failOnForeignKeyViolation, which
+                        reacts to the scan the entry refuses. See docs/operations/performance.md.
                       enum:
                       - largeObjects
                       - extensions
@@ -3098,6 +3156,7 @@ spec:
                       - analyze
                       - dbProperties
                       - ctidSplit
+                      - foreignKeyValidation
                       type: string
                     type: array
                     x-kubernetes-list-type: set
@@ -3177,6 +3236,12 @@ spec:
                   rule: has(self.ownerAfterRestore) == has(oldSelf.ownerAfterRestore)
                     && (!has(self.ownerAfterRestore) || self.ownerAfterRestore ==
                     oldSelf.ownerAfterRestore)
+                - message: 'failOnForeignKeyViolation cannot be combined with the
+                    foreignKeyValidation skip entry: the entry refuses the scan that
+                    finds a violated foreign key, so the field would have nothing
+                    to fail on and the run would succeed over violating rows'
+                  rule: '!(has(self.failOnForeignKeyViolation) && self.failOnForeignKeyViolation
+                    && has(self.skip) && ''foreignKeyValidation'' in self.skip)'
               cutover:
                 description: cutover controls how a live migration ends; ignored without
                   follow.
@@ -5265,6 +5330,45 @@ spec:
                   or spec.suspend stopped their worker.
                 format: int32
                 type: integer
+              foreignKeysUnvalidated:
+                description: |-
+                  foreignKeysUnvalidated records the foreign keys an attempt left NOT VALID
+                  because spec.clone.skip asked for it. The operator never clears it: the
+                  constraints stay as the attempts left them, and only the target says so.
+                properties:
+                  attempt:
+                    description: attempt is the worker attempt whose log reported
+                      these counts.
+                    format: int32
+                    type: integer
+                  notValid:
+                    description: |-
+                      notValid is how many foreign keys stand on the target NOT VALID after the
+                      attempt: they enforce new writes, not the rows already there. A resumed
+                      attempt counts the ones an earlier attempt left as well as its own, so
+                      this count describes the target rather than the work that attempt did.
+                    format: int32
+                    type: integer
+                  observedAt:
+                    description: observedAt is when the operator read that attempt's
+                      summary.
+                    format: date-time
+                    type: string
+                  report:
+                    description: report is the file in the work volume where pgcopydb
+                      lists each of them.
+                    type: string
+                  validated:
+                    description: |-
+                      validated is how many this attempt created and validated anyway, because
+                      PostgreSQL refuses NOT VALID for them (a partitioned table before
+                      PostgreSQL 18, so normally none from 18 on). Each one is on the target and
+                      valid, and each paid the scan the skip exists to avoid: this count is why
+                      a run that asked to be quick still took long. Unlike notValid it counts
+                      this attempt's work alone, so a resume reports zero for work it inherited.
+                    format: int32
+                    type: integer
+                type: object
               foreignKeysViolated:
                 description: |-
                   foreignKeysViolated records the foreign keys an attempt could not create

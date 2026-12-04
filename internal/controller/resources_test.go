@@ -4334,3 +4334,96 @@ func TestJobs_FailOnForeignKeyViolationOnlyOnWorker(t *testing.T) {
 		}
 	}
 }
+
+// TestPreflightScriptFor_SkipFKValidation pins the opt-in probe on every path:
+// after the target connectivity check, before the pg_restore gate, and nothing
+// else. Without the probe a pinned old runner refuses the argv mid-run.
+func TestPreflightScriptFor_SkipFKValidation(t *testing.T) {
+	for _, all := range []bool{false, true} {
+		for _, dry := range []bool{false, true} {
+			m := passwordMigration()
+			m.Spec.Clone.AllDatabases = all
+			m.Spec.DryRun = dry
+			off := preflightScriptFor(m)
+			if strings.Contains(off, pgcopydb.SkipFKValidationFlag) {
+				t.Fatalf("allDatabases=%v dryRun=%v: the probe needs the entry:\n%s", all, dry, off)
+			}
+			// Another entry alone must not pull the probe in.
+			m.Spec.Clone.Skip = []v1beta1.SkipOption{"dbProperties"}
+			if other := preflightScriptFor(m); strings.Contains(other, pgcopydb.SkipFKValidationFlag) {
+				t.Fatalf("allDatabases=%v dryRun=%v: another skip entry pulled the probe in:\n%s", all, dry, other)
+			}
+			m.Spec.Clone.Skip = []v1beta1.SkipOption{v1beta1.SkipForeignKeyValidation}
+			on := preflightScriptFor(m)
+			if !strings.Contains(on, skipFKValidationBlock) {
+				t.Fatalf("allDatabases=%v dryRun=%v: probe missing:\n%s", all, dry, on)
+			}
+			mustPrecede(t, on, "echo \"ok: connectivity target\"", pgcopydb.SkipFKValidationFlag)
+			mustPrecede(t, on, pgcopydb.SkipFKValidationFlag, restoreMajorOK)
+			if strings.Replace(on, skipFKValidationBlock, "", 1) != off {
+				t.Fatalf("allDatabases=%v dryRun=%v: the probe must be the only difference", all, dry)
+			}
+		}
+	}
+}
+
+// TestPreflightScript_SkipFKValidation runs the probe against the help a
+// runner's pgcopydb prints. The flag name alone decides: the help sentence is
+// prose and would make every reword block every run.
+func TestPreflightScript_SkipFKValidation(t *testing.T) {
+	run := followPreflightHarness(t)
+	m := passwordMigration()
+	m.Spec.Clone.Skip = []v1beta1.SkipOption{v1beta1.SkipForeignKeyValidation}
+	script := preflightScriptFor(m)
+	// The extension probe stops on an earlier note; without it the script runs
+	// to the footer, which prints the note again.
+	m.Spec.Clone.Skip = []v1beta1.SkipOption{v1beta1.SkipForeignKeyValidation, "extensions"}
+	toFooter := preflightScriptFor(m)
+	const (
+		accepted  = "ok: runner pgcopydb accepts " + pgcopydb.SkipFKValidationFlag
+		restoreOK = restoreMajorOK + "16 support source major 16 and target major 16"
+		before    = "  --skip-db-properties          Skip copying ALTER DATABASE SET properties\n"
+		after     = "  --requirements <filename>     List extensions requirements\n"
+		forkHelp  = "  --skip-fk-validation          Create foreign keys NOT VALID, copied rows stay unchecked\n"
+		failure   = "preflight: spec.clone.skip foreignKeyValidation needs foreign key validation skip support," +
+			" and the pgcopydb in runner image img:pinned lacks it (pgcopydb clone --help does not list" +
+			" --skip-fk-validation); remove the spec.runner.image pin, or recreate the Migration without" +
+			" the foreignKeyValidation skip entry"
+	)
+	t.Run("the fork's help line passes", func(t *testing.T) {
+		for _, s := range []string{script, toFooter} {
+			out, code, _ := run(t, s, "", "PGCOPYDB_STUB_HELP="+before+forkHelp+after)
+			if code != 0 || !strings.Contains(out, accepted) || !strings.Contains(out, restoreOK) ||
+				!strings.Contains(out, preflightAllChecksPassed) {
+				t.Fatalf("code=%d out:\n%s", code, out)
+			}
+		}
+	})
+	t.Run("another wording of the same flag still passes", func(t *testing.T) {
+		help := before + "  --skip-fk-validation          Add foreign keys NOT VALID\n" + after
+		out, code, _ := run(t, script, "", "PGCOPYDB_STUB_HELP="+help)
+		if code != 0 || !strings.Contains(out, accepted) {
+			t.Fatalf("code=%d out:\n%s", code, out)
+		}
+	})
+	for _, tc := range []struct{ name, help, exit string }{
+		{"a runner that does not list the flag fails", before + after, "0"},
+		// A shorter flag of a similar name must not read as this one.
+		{"a flag that only starts alike fails", before + "  --skip-fk-valid               Something else\n" + after, "0"},
+		{"a runner with no pgcopydb at all fails", "", "127"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := []string{"PGCOPYDB_STUB_HELP=" + tc.help, "PGCOPYDB_STUB_EXIT=" + tc.exit, "PREFLIGHT_RUNNER_IMAGE=img:pinned"}
+			out, code, _ := run(t, script, "", env...)
+			if code != 1 || !strings.Contains(out, failure) || strings.Contains(out, accepted) ||
+				!strings.Contains(out, restoreOK) || !strings.Contains(out, extensionAvailableOK) {
+				t.Fatalf("code=%d out:\n%s", code, out)
+			}
+			out, code, _ = run(t, toFooter, "", env...)
+			if code != 1 || !strings.Contains(out, "preflight failed:\n"+failure) || strings.Contains(out, accepted) ||
+				!strings.Contains(out, restoreOK) {
+				t.Fatalf("code=%d out:\n%s", code, out)
+			}
+		})
+	}
+}

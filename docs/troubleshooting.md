@@ -777,6 +777,34 @@ kubectl logs -n <namespace> job/<migration>-run-<attempt> -c pgcopydb | grep "Fo
 Two of them keep the data that is already on the target: fix the rows there and create the constraint by hand.
 The third fixes the rows on the source, or migrates to a target on PostgreSQL 18 or later, which accepts the foreign key `NOT VALID`.
 
+### Unvalidated foreign keys on the target
+
+With `spec.clone.skip: [foreignKeyValidation]`, pgcopydb creates every foreign key `NOT VALID`.
+The target enforces new writes and it does not prove the copied rows.
+The `ForeignKeysUnvalidated` condition reports what one attempt logged, and `status.foreignKeysUnvalidated` keeps its counts.
+`notValid` counts what stands on the target, the keys an earlier attempt left included.
+`validated` counts one attempt's own work alone.
+Neither is the catalog, and a run on a fresh work directory knows nothing of an earlier one.
+
+Ask the target, which is the only honest answer:
+
+```sh
+kubectl exec -n <namespace> <target-pod> -- psql -At -c \
+  "select conrelid::regclass, conname from pg_constraint where contype = 'f' and not convalidated"
+```
+
+An empty result means no foreign key waits.
+A row means that foreign key holds for new writes alone.
+Finish each one when the load permits it:
+
+```sql
+ALTER TABLE public.child VALIDATE CONSTRAINT child_parent_fk;
+```
+
+The statement takes `SHARE UPDATE EXCLUSIVE` on the table and `ROW SHARE` on the referenced table, so reads and writes go on while it runs.
+When it fails, rows of the target do not hold the foreign key.
+[Foreign keys that the target violates](operations/live-migration.md#foreign-keys-that-the-target-violates) has the routes out, and they are the same ones.
+
 ## Cutover and verification
 
 ### `CutoverStalled` is True
