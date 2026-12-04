@@ -57,6 +57,7 @@ A table's vacuum cannot start until that table's own copy finishes, and the larg
 Without `clone.deferIndexes`, a clone therefore routinely ends with one `VACUUM ANALYZE` still running while every other worker is idle.
 With it, no vacuum starts before every table copy finishes.
 The vacuum of each table follows the index builds and constraints of that table.
+Post-data creates the foreign keys, and rows of the target that violate one do not fail the run: the `ForeignKeysViolated` condition reports them.
 [The VACUUM tail](../operations/performance.md#the-vacuum-tail) has the measurement.
 
 > [!important]
@@ -74,9 +75,10 @@ Zero on both counts is the unknown answer, not the tail, so the phase stays wher
 
 We named each type for what `True` means.
 Eight are normal-true: True is the desired state.
-Four are abnormal-true: True reports a problem.
+Five are abnormal-true: True reports a problem.
 `Failed` means the migration ended in failure.
 `CommitsBlocked`, `RetryHeld`, and `CutoverStalled` report a wait that clears once its cause is gone.
+`ForeignKeysViolated` reports a target that stays as it is until you fix it.
 
 | Type | Polarity | True means |
 |---|---|---|
@@ -92,6 +94,7 @@ Four are abnormal-true: True reports a problem.
 | `Failed` | abnormal-true | The migration failed for good. Terminal and absorbing. |
 | `CommitsBlocked` | abnormal-true | Two progress samples in a row found a target session of the migration role whose commit waits for a synchronous standby. That wait is 30 seconds or more. The condition is present from the first sample on. |
 | `RetryHeld` | abnormal-true | The [retry gate](../operations/lifecycle.md#the-retry-gate) holds the next attempt. The condition is present from the first retry or resume on. |
+| `ForeignKeysViolated` | abnormal-true | Rows of the target violate a foreign key of the source, so pgcopydb created that foreign key `NOT VALID` or did not create it. True stays, because a later attempt reports nothing about a foreign key that is already on the target. |
 
 ## Reasons
 
@@ -151,6 +154,8 @@ This table lists every reason that the controller sets, spelled exactly as it ap
 | `RetryHeld` | `False` | `GatePassed` | The probe passed, and the next attempt's worker Job exists. |
 | `RetryHeld` | `False` | `Suspended` | `spec.suspend` stopped the hold. The resume runs the gate again. |
 | `RetryHeld` | `False` | `MigrationFailed` | The Migration failed instead of retrying. |
+| `ForeignKeysViolated` | `True` | `TargetRowsViolate` | An attempt reported foreign keys that rows of the target violate. The message gives the counts, the report file on the work volume, and the fix for each outcome. `status.foreignKeysViolated` keeps the attempt that reported the counts. The reason stays. See [Foreign keys that the target violates](../operations/live-migration.md#foreign-keys-that-the-target-violates). |
+| `ForeignKeysViolated` | `False` | `NoViolationReported` | The attempt's log holds no such summary. This reports the log, not the target: an attempt that finds such a foreign key already on the target logs nothing. |
 | `Failed` | `True` | `InvalidSpec` | Spec validation failed. A retry cannot help (source and target are immutable, except `target.synchronousCommit`). |
 | `Failed` | `True` | `PreflightFailed` | The preflight failed before any data moved. |
 | `Failed` | `True` | `BackoffLimitExceeded` | The Migration has no retry budget left: `backoffLimit` + 1 counted attempts. Attempts that the retry gate exempted (`status.exemptAttempts`) do not count. The message reads `retry budget exhausted after N attempts (M exempt)`, followed by the last failed attempt's error when the gate recorded one. |

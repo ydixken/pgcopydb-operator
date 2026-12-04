@@ -52,6 +52,22 @@ When the `pgcopydb clone --help` of the image does not list the `--defer-indexes
 A custom runner image needs pgcopydb `0.18.136.gb42f560` or later.
 See [Client tool versions](reference/prerequisites.md#client-tool-versions).
 
+### Foreign keys that the target violates
+
+pgcopydb does not stop when rows that are already on the target violate a foreign key of the source.
+It creates the foreign key `NOT VALID`, or it does not create the foreign key when PostgreSQL refuses `NOT VALID`, and the run still succeeds.
+Set `spec.clone.failOnForeignKeyViolation: true` to make the run fail instead:
+
+```yaml
+spec:
+  clone:
+    failOnForeignKeyViolation: true   # fail instead of a NOT VALID foreign key
+```
+
+The field is not immutable, but set it before the first attempt.
+A resume after a tolerated run passes again, because pgcopydb does not create a constraint that is already on the target.
+[Foreign keys that the target violates](operations/live-migration.md#foreign-keys-that-the-target-violates) gives what the operator reports and how to fix the target.
+
 ### Extension comments and skips
 
 `clone.skip: [extensionComments]` suppresses only extension comments.
@@ -363,6 +379,9 @@ Thus, a table that gets more writes later stays on its worker.
 With `walWorkers` above 1, the target has no foreign keys while the workers stream.
 pgcopydb creates the foreign keys after every worker reaches the cutover LSN.
 This step also checks the rows against each foreign key.
+Rows of the target that violate a foreign key do not fail that step.
+pgcopydb creates the foreign key `NOT VALID`, or it does not create the foreign key, and the operator sets the `ForeignKeysViolated` condition.
+[Foreign keys that the target violates](operations/live-migration.md#foreign-keys-that-the-target-violates) gives the fix.
 [Cutover with WAL workers](operations/live-migration.md#cutover-with-wal-workers) describes the effect on the cutover window.
 [Prerequisites](reference/prerequisites.md#wal-workers) lists the source and target capacity that the workers need.
 

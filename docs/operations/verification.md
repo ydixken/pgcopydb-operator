@@ -22,6 +22,8 @@ Both also report in the `pgcopydb_migration_verification_check` metric.
 The `Verified` condition and the `pgcopydb_migration_verified` metric combine the two compares into one verdict.
 This verdict names only the first mismatch.
 The condition reason is `SchemaMismatch` or `DataMismatch`.
+`pgcopydb compare schema` does not read foreign keys, so `Verified` `True` says nothing about them.
+Only the [`ForeignKeysViolated`](../reference/conditions.md#condition-types) condition reports a foreign key that the target does not have, or that holds for new writes alone.
 
 The metric for each of the two compares carries the opt-out, so `-1` and an absent series mean different things:
 
