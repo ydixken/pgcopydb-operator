@@ -12,9 +12,9 @@ See [client tool versions](../../docs/reference/prerequisites.md#client-tool-ver
 ## Why pgcopydb comes from a fork
 
 Stock pgcopydb 0.18 cannot report progress: `pgcopydb list progress` always fails on a broken SQL query ([dimitri/pgcopydb#1036](https://github.com/dimitri/pgcopydb/issues/1036)) and corrupts the stored filtering of a filtered catalog along the way ([#1038](https://github.com/dimitri/pgcopydb/issues/1038)), which kills concurrent or resumed `clone --filters` runs.
-The operator needs that command, so this image `COPY --from`s the binary out of [images/pgcopydb-builder](../pgcopydb-builder/README.md), which compiles it from [ydixken/pgcopydb](https://github.com/ydixken/pgcopydb) branch `v0.18-fixes`, pinned to commit [`7e510383d9785b949eccad737109ea997eb0ed7c`](https://github.com/ydixken/pgcopydb/commit/7e510383d9785b949eccad737109ea997eb0ed7c).
-The version string is `0.18.363.g7e51038`, derived from `git describe` (`v0.18-363-g7e51038`) by removing the leading `v` and replacing dashes with dots; the build canary and release smoke test both assert it.
-The Git distance from upstream v0.18 is three hundred and sixty-three commits, including merge commits.
+The operator needs that command, so this image `COPY --from`s the binary out of [images/pgcopydb-builder](../pgcopydb-builder/README.md), which compiles it from [ydixken/pgcopydb](https://github.com/ydixken/pgcopydb) branch `v0.18-fixes`, pinned to commit [`85d487d1cc0720b8a0acb59dcff36129e3881e58`](https://github.com/ydixken/pgcopydb/commit/85d487d1cc0720b8a0acb59dcff36129e3881e58).
+The version string is `0.18.379.g85d487d`, derived from `git describe` (`v0.18-379-g85d487d`) by removing the leading `v` and replacing dashes with dots; the build canary and release smoke test both assert it.
+The Git distance from upstream v0.18 is three hundred and seventy-nine commits, including merge commits.
 The runner pins the builder's multi-platform index `sha256:dba8f7fc83d3ec3954395bd76c351ba662154ab5382fefa7d3055051e431c8c9`, published by [builder run `46112747285`](https://github.com/ydixken/pgcopydb-operator/actions/runs/46112747285).
 
 The five patches inherited from `e37d2bd` are:
@@ -230,11 +230,14 @@ A work directory records the mode that started it, and a run with the other mode
 The build canary fails when `pgcopydb clone --help` does not list `--follow-mode`, and when the binary does not hold the refusal prefix that the operator matches.
 The pin also carries [#48](https://github.com/ydixken/pgcopydb/pull/48), [#49](https://github.com/ydixken/pgcopydb/pull/49), [#50](https://github.com/ydixken/pgcopydb/pull/50) and [#54](https://github.com/ydixken/pgcopydb/pull/54), which landed on `v0.18-fixes` after `e8eec0f`.
 [#57](https://github.com/ydixken/pgcopydb/pull/57) creates a foreign key that rows of the target violate `NOT VALID`, or leaves it out where Postgres refuses that, and reports it in `schema/fkeys-violated.json` instead of failing post-data; the build canary fails when the binary does not hold that file name.
-The pinned head `7e51038` has not passed the pgcopydb Run Tests yet, because that workflow only runs on pull requests to `main`; the new `fk-violation` test was run against Postgres 14 locally.
+[#58](https://github.com/ydixken/pgcopydb/pull/58) finishes that handling: only `42809` falls through to "not created", every other SQLSTATE fails the run, `--all-databases` reads its per-database reports, a constraint created by hand clears the report because the verdict reads `pg_constraint` rather than the report, a key the target holds `NOT VALID` no longer counts as present, and a key no pass created exits 122 after logging `Foreign key not created: `.
+The build canary fails when the binary does not hold that prefix, which the operator matches to fail the run.
+The pinned head `85d487d` has not passed the pgcopydb Nightly Tests yet; #58 also fixed the CI trigger that had left pull requests to a release branch untested, so the matrix runs on it from now on.
 
-The manager and chart allow `0.18.363.g7e51038`, `0.18.357.gbed9234`, `0.18.168.ge8eec0f`, `0.18.159.g9d8b660`, `0.18.157.g5fa0950`, `0.18.144.g86bf908`, `0.18.136.gb42f560`, `0.18.132.gd4a2db1`, `0.18.129.gd7547b5`, `0.18.112.g4c61e97`, `0.18.109.gbec4ebb`, `0.18.104.g362a559`, `0.18.98.g944abcc`, `0.18.94.gbaa94ee`, `0.18.76.gf9b328b`, `0.18.74.gc682dce`, `0.18.72.g2aa91e7`, `0.18.70.gbb8dbfc`, `0.18.39.g93eda1d`, `0.18.36.g972e221`, `0.18.34.g7fddd6f`, `0.18.22.g22e29c3`, `0.18.15.gea2dc96`, `0.18.13.g4873c18`, `0.18.10.gaadc4bf`, and `0.18.5.ge37d2bd` to run the catalog progress poll.
-We keep all twenty-five older versions so upgrading the operator does not suppress counters for existing workers.
+The manager and chart allow `0.18.379.g85d487d`, `0.18.363.g7e51038`, `0.18.357.gbed9234`, `0.18.168.ge8eec0f`, `0.18.159.g9d8b660`, `0.18.157.g5fa0950`, `0.18.144.g86bf908`, `0.18.136.gb42f560`, `0.18.132.gd4a2db1`, `0.18.129.gd7547b5`, `0.18.112.g4c61e97`, `0.18.109.gbec4ebb`, `0.18.104.g362a559`, `0.18.98.g944abcc`, `0.18.94.gbaa94ee`, `0.18.76.gf9b328b`, `0.18.74.gc682dce`, `0.18.72.g2aa91e7`, `0.18.70.gbb8dbfc`, `0.18.39.g93eda1d`, `0.18.36.g972e221`, `0.18.34.g7fddd6f`, `0.18.22.g22e29c3`, `0.18.15.gea2dc96`, `0.18.13.g4873c18`, `0.18.10.gaadc4bf`, and `0.18.5.ge37d2bd` to run the catalog progress poll.
+We keep all twenty-six older versions so upgrading the operator does not suppress counters for existing workers.
 Version `0.18.168.ge8eec0f` has the #47 apply statement cache but not the #51 follow modes.
+Version `0.18.363.g7e51038` has the #57 foreign key handling but not the #58 hardening of it.
 Version `0.18.357.gbed9234` has the #51 follow modes but fails post-data on a foreign key that rows of the target violate.
 Version `0.18.159.g9d8b660` has the #45 publication skip but not the #47 apply statement cache.
 Version `0.18.157.g5fa0950` has the #43 statement cache and the #44 WAL workers but not the #45 publication skip.
