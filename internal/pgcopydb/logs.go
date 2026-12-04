@@ -246,6 +246,21 @@ func LayoutRefusedLine(raw []byte) string {
 	})
 }
 
+// ForeignKeyNotCreatedPrefix is the prefix of the fork's report of one foreign
+// key it could not put on the target at all, logged at ERROR before the run
+// exits 122. The rest of the line is the pg_restore list name (schema, table,
+// constraint and owner, space separated) and the report path. The runner canary
+// asserts the bundled pgcopydb still prints it.
+const ForeignKeyNotCreatedPrefix = "Foreign key not created: "
+
+// ForeignKeyNotCreatedLine returns that report, or "". No retry clears it: a
+// later attempt reads the report file, prints the same line and exits alike.
+func ForeignKeyNotCreatedLine(raw []byte) string {
+	return recentSevereLine(raw, func(msg string) bool {
+		return strings.HasPrefix(msg, ForeignKeyNotCreatedPrefix)
+	})
+}
+
 // ForeignKeysViolated is one run's summary of the foreign keys pgcopydb could
 // not create normally, because rows already on the target violate them.
 type ForeignKeysViolated struct {

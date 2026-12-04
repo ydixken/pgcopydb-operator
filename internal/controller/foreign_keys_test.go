@@ -45,6 +45,12 @@ func fkSummaryTail(notValid, notCreated int) string {
 			notValid, notCreated, fkReportPath) + "\n"
 }
 
+// fkNotCreatedLogLine is the fork's ERROR report of one foreign key it left
+// off the target, in the runner's JSON form. The list name is pg_restore's:
+// schema, table, constraint and owner, space separated.
+var fkNotCreatedLogLine = `{"error_severity":"ERROR","message":"` + pgcopydb.ForeignKeyNotCreatedPrefix +
+	`fkv pt pt_parent_fk postgres, see \"` + fkReportPath + `\""}` + "\n"
+
 // fkStreamTail is the same summary in the timestamped stream the follow path
 // scans, behind the marker that ends the base copy.
 func fkStreamTail(notValid, notCreated int) string {
@@ -231,6 +237,38 @@ var _ = Describe("Migration Controller foreign keys the target violates", func()
 		Expect(logs.calls).To(Equal(reads))
 		Expect(fkCondition(m).Status).To(Equal(metav1.ConditionTrue))
 		Expect(fkNotes(rec)).To(BeEmpty())
+	})
+
+	It("fails for good when pgcopydb could not create a foreign key", func() {
+		const name = "mig-fk-not-created"
+		defer removeMigration(ctx, name)
+		mig := validMigration(name)
+		mig.Spec.BackoffLimit = 2
+		Expect(k8sClient.Create(ctx, mig)).To(Succeed())
+		logs := &fakeLogs{byJob: map[string]string{
+			name + "-run-1": fkSummaryTail(0, 1) + fkNotCreatedLogLine,
+		}}
+		r, rec := fkReconciler(logs)
+		passGate(ctx, r, name)
+		finishJob(ctx, name+"-run-1", false)
+		drainEvents(rec)
+
+		// pgcopydb did all its work and then exited 122. A resume reads the
+		// same report file and ends the same way, so the budget buys nothing.
+		m := reconcileAndGet(ctx, r, name)
+		Expect(m.Status.Phase).To(Equal(v1beta1.PhaseFailed))
+		failed := meta.FindStatusCondition(m.Status.Conditions, v1beta1.ConditionFailed)
+		Expect(failed).NotTo(BeNil())
+		Expect(failed.Status).To(Equal(metav1.ConditionTrue))
+		Expect(failed.Reason).To(Equal(reasonForeignKeyNotCreated))
+		Expect(failed.Message).To(ContainSubstring("pt_parent_fk"))
+		Expect(failed.Message).To(ContainSubstring("PostgreSQL 18"))
+		Expect(m.Status.RetryGate).To(BeNil(), "a terminal cause never reaches the retry gate")
+		Expect(m.Status.Attempts).To(Equal(int32(1)))
+
+		// The observation still runs: the counts and the condition are there.
+		Expect(fkCondition(m).Status).To(Equal(metav1.ConditionTrue))
+		Expect(m.Status.ForeignKeysViolated.NotCreated).To(Equal(int32(1)))
 	})
 
 	It("keeps a failed attempt's violation while a later attempt reports none", func() {

@@ -1092,3 +1092,70 @@ func TestScanWorkerLogs_FindsForeignKeySummary(t *testing.T) {
 		t.Fatalf("scan.ForeignKeys = %+v, want none", *scan.ForeignKeys)
 	}
 }
+
+// fkNotCreated is the fork's report of one foreign key it left off the target,
+// with the pg_restore list name as it prints it: schema, table, constraint and
+// owner, space separated and unquoted. fkNotCreatedLog is the runner's JSON
+// line for it, whose envelope escapes the quotes around the report path.
+const (
+	fkNotCreated = ForeignKeyNotCreatedPrefix +
+		`fkv pt pt_parent_fk postgres, see "` + fkReport + `"`
+	fkNotCreatedLog = `{"error_severity":"ERROR","message":"` + ForeignKeyNotCreatedPrefix +
+		`fkv pt pt_parent_fk postgres, see \"` + fkReport + `\""}`
+)
+
+func TestForeignKeyNotCreatedLine(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			// Only the prefix is the fork's contract; the rest may be reworded.
+			name: "the report classifies at ERROR",
+			raw:  fkNotCreatedLog,
+			want: fkNotCreated,
+		},
+		{
+			name: "a mild line quoting the report does not classify",
+			raw:  strings.Replace(fkNotCreatedLog, `"ERROR"`, `"INFO"`, 1),
+			want: "",
+		},
+		{
+			name: "the prefix behind other text does not classify",
+			raw:  strings.Replace(fkNotCreatedLog, `"message":"`, `"message":"Failed to restore: `, 1),
+			want: "",
+		},
+		{
+			name: "the tolerated summary alone does not classify",
+			raw:  fkSummaryJSON,
+			want: "",
+		},
+		{
+			name: "a report outside the terminal window does not classify",
+			raw: fkNotCreatedLog + "\n" +
+				strings.Repeat(`{"error_severity":"INFO","message":"COPY progress"}`+"\n", permissionWindow),
+			want: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ForeignKeyNotCreatedLine([]byte(tc.raw)); got != tc.want {
+				t.Fatalf("ForeignKeyNotCreatedLine() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestForeignKeyNotCreatedSurvivesTheToleratedGuard: the strict report and the
+// tolerated summary arrive in the same tail, and the guard that silences the
+// pg_restore triple must leave the report as the attempt's cause.
+func TestForeignKeyNotCreatedSurvivesTheToleratedGuard(t *testing.T) {
+	raw := []byte(fkRestoreBlock + fkNotCreatedLog + "\n" + fkSummaryJSON + "\n")
+	if got := ForeignKeyNotCreatedLine(raw); got != fkNotCreated {
+		t.Fatalf("ForeignKeyNotCreatedLine() = %q, want the report", got)
+	}
+	if got := LastErrorLine(raw); got != fkNotCreated {
+		t.Fatalf("LastErrorLine() = %q, want the report", got)
+	}
+}

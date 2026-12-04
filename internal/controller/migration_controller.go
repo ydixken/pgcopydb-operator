@@ -1258,6 +1258,17 @@ func (r *MigrationReconciler) handleFailedJob(ctx context.Context, m, base *v1be
 			r.markHolderLost(m, "the worker could not import the held snapshot")
 		}
 	}
+	// Last in the chain, after the start-over rule can claim a lost snapshot:
+	// a start-over with dropIfExists replaces the target's objects, so the
+	// violating rows go with them, and that attempt can create the foreign key.
+	// Every other resume reads the report file again and fails alike.
+	if line == "" {
+		terminal, what, line = reasonForeignKeyNotCreated, "a foreign key the target's own rows refuse",
+			pgcopydb.ForeignKeyNotCreatedLine([]byte(tail))
+		remedy = "; the report names the constraint: fix the rows on the target and create it by hand," +
+			" or migrate to PostgreSQL 18 or later, where the server accepts NOT VALID on a partitioned table." +
+			" A retry reads the same report and fails alike"
+	}
 	startOver := line != "" && terminal == reasonSnapshotLost && m.Spec.Clone.DropIfExists
 	if line != "" && !startOver {
 		r.setCondition(m, v1beta1.ConditionCloneCompleted, metav1.ConditionFalse, "CloneFailed", reason)
