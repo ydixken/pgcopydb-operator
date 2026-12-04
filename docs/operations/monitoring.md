@@ -216,7 +216,7 @@ Apply backlog reads both operands from the same walsender row, so the order that
 Without `pg_read_all_stats`, both operands use the slot's `confirmed_flush_lsn` instead, and the difference reads zero.
 This zero means unknown, not caught up.
 
-The bundled runner, pgcopydb `0.18.357.gbed9234`, runs its target commits with `synchronous_commit=on` before it reports their replay progress.
+The bundled runner runs its target commits with `synchronous_commit=on` before it reports their replay progress.
 On a target with synchronous standbys, each of those commits waits for a standby, whatever [`spec.target.synchronousCommit`](../configuration.md#synchronous-commit-on-the-target) says.
 The `CommitsBlocked` condition reports a wait that lasts.
 The runner writes that progress at most one time each second.

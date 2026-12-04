@@ -27,7 +27,7 @@ The snapshot does not run pgcopydb, open the worker's catalogs, inspect SQL or r
 ## What the snapshot can distinguish
 
 The [pinned feedback path](https://github.com/ydixken/pgcopydb/blob/bed923445a3c581c1170cc77a1041cd52075569f/src/bin/pgcopydb/ld_stream.c#L1879-L1935) reports receive progress as `write_lsn` and source-visible replay feedback as `replay_lsn`.
-The bundled runner is pgcopydb `0.18.357.gbed9234`.
+The bundled runner carries that path.
 For replay and flush feedback, it certifies genuine primary keepalive positions from the current connection when all of these conditions are true:
 
 - Initialized durable apply covers every non-skipped COMMIT that receive has read.

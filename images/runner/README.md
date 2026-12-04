@@ -12,10 +12,10 @@ See [client tool versions](../../docs/reference/prerequisites.md#client-tool-ver
 ## Why pgcopydb comes from a fork
 
 Stock pgcopydb 0.18 cannot report progress: `pgcopydb list progress` always fails on a broken SQL query ([dimitri/pgcopydb#1036](https://github.com/dimitri/pgcopydb/issues/1036)) and corrupts the stored filtering of a filtered catalog along the way ([#1038](https://github.com/dimitri/pgcopydb/issues/1038)), which kills concurrent or resumed `clone --filters` runs.
-The operator needs that command, so this image `COPY --from`s the binary out of [images/pgcopydb-builder](../pgcopydb-builder/README.md), which compiles it from [ydixken/pgcopydb](https://github.com/ydixken/pgcopydb) branch `v0.18-fixes`, pinned to commit [`85d487d1cc0720b8a0acb59dcff36129e3881e58`](https://github.com/ydixken/pgcopydb/commit/85d487d1cc0720b8a0acb59dcff36129e3881e58).
-The version string is `0.18.379.g85d487d`, derived from `git describe` (`v0.18-379-g85d487d`) by removing the leading `v` and replacing dashes with dots; the build canary and release smoke test both assert it.
-The Git distance from upstream v0.18 is three hundred and seventy-nine commits, including merge commits.
-The runner pins the builder's multi-platform index `sha256:be39f753a553af8a478ce77cd5c9c59e975f974eff4c9a86b82c72489cdb3a36`, published by [builder run `47365542039`](https://github.com/ydixken/pgcopydb-operator/actions/runs/47365542039).
+The operator needs that command, so this image `COPY --from`s the binary out of [images/pgcopydb-builder](../pgcopydb-builder/README.md), which compiles it from [ydixken/pgcopydb](https://github.com/ydixken/pgcopydb) branch `v0.18-fixes`, pinned to commit [`9dce9c85bd937ec703fa1d193f53cd8a286ae5f2`](https://github.com/ydixken/pgcopydb/commit/9dce9c85bd937ec703fa1d193f53cd8a286ae5f2).
+The version string is `0.18.396.g9dce9c8`, derived from `git describe` (`v0.18-396-g9dce9c8`) by removing the leading `v` and replacing dashes with dots; the build canary and release smoke test both assert it.
+The Git distance from upstream v0.18 is three hundred and ninety-six commits, including merge commits.
+The runner pins the builder's multi-platform index `sha256:68ac4e46a5e2a3bc5badebd861d4cfd3fea5ad0502707ab76d267c00d0c718be`, published by [builder run `47429769176`](https://github.com/ydixken/pgcopydb-operator/actions/runs/47429769176).
 
 The five patches inherited from `e37d2bd` are:
 
@@ -232,11 +232,16 @@ The pin also carries [#48](https://github.com/ydixken/pgcopydb/pull/48), [#49](h
 [#57](https://github.com/ydixken/pgcopydb/pull/57) creates a foreign key that rows of the target violate `NOT VALID`, or leaves it out where Postgres refuses that, and reports it in `schema/fkeys-violated.json` instead of failing post-data; the build canary fails when the binary does not hold that file name.
 [#58](https://github.com/ydixken/pgcopydb/pull/58) finishes that handling: only `42809` falls through to "not created", every other SQLSTATE fails the run, `--all-databases` reads its per-database reports, a constraint created by hand clears the report because the verdict reads `pg_constraint` rather than the report, a key the target holds `NOT VALID` no longer counts as present, and a key no pass created exits 122 after logging `Foreign key not created: `.
 The build canary fails when the binary does not hold that prefix, which the operator matches to fail the run.
-The pinned head `85d487d` has not passed the pgcopydb Nightly Tests yet; #58 also fixed the CI trigger that had left pull requests to a release branch untested, so the matrix runs on it from now on.
+[#62](https://github.com/ydixken/pgcopydb/pull/62) adds `--skip-fk-validation`, which creates every foreign key `NOT VALID` rather than only the ones that rows of the target violate, and reports them in `schema/fkeys-unvalidated.json` with one summary line.
+Where PostgreSQL refuses `NOT VALID`, as on a partitioned table before PostgreSQL 18, the key is created with its scan.
+The build canary fails when `pgcopydb clone --help` does not list the option, and when the binary does not hold that file name.
+This pin is what [`clone.skip: [foreignKeyValidation]`](../../docs/configuration.md#foreign-keys-without-the-validation-scan) needs: preflight refuses an image whose `clone --help` lacks the flag, so an older pin reports the gap instead of running the scan the entry asked it to drop.
+#62 also adds the `fk-validation-skip` test, which covers both directions and passed on PostgreSQL 16 and 18 on the pinned head `9dce9c8`.
 
-The manager and chart allow `0.18.379.g85d487d`, `0.18.363.g7e51038`, `0.18.357.gbed9234`, `0.18.168.ge8eec0f`, `0.18.159.g9d8b660`, `0.18.157.g5fa0950`, `0.18.144.g86bf908`, `0.18.136.gb42f560`, `0.18.132.gd4a2db1`, `0.18.129.gd7547b5`, `0.18.112.g4c61e97`, `0.18.109.gbec4ebb`, `0.18.104.g362a559`, `0.18.98.g944abcc`, `0.18.94.gbaa94ee`, `0.18.76.gf9b328b`, `0.18.74.gc682dce`, `0.18.72.g2aa91e7`, `0.18.70.gbb8dbfc`, `0.18.39.g93eda1d`, `0.18.36.g972e221`, `0.18.34.g7fddd6f`, `0.18.22.g22e29c3`, `0.18.15.gea2dc96`, `0.18.13.g4873c18`, `0.18.10.gaadc4bf`, and `0.18.5.ge37d2bd` to run the catalog progress poll.
-We keep all twenty-six older versions so upgrading the operator does not suppress counters for existing workers.
+The manager and chart allow `0.18.396.g9dce9c8`, `0.18.379.g85d487d`, `0.18.363.g7e51038`, `0.18.357.gbed9234`, `0.18.168.ge8eec0f`, `0.18.159.g9d8b660`, `0.18.157.g5fa0950`, `0.18.144.g86bf908`, `0.18.136.gb42f560`, `0.18.132.gd4a2db1`, `0.18.129.gd7547b5`, `0.18.112.g4c61e97`, `0.18.109.gbec4ebb`, `0.18.104.g362a559`, `0.18.98.g944abcc`, `0.18.94.gbaa94ee`, `0.18.76.gf9b328b`, `0.18.74.gc682dce`, `0.18.72.g2aa91e7`, `0.18.70.gbb8dbfc`, `0.18.39.g93eda1d`, `0.18.36.g972e221`, `0.18.34.g7fddd6f`, `0.18.22.g22e29c3`, `0.18.15.gea2dc96`, `0.18.13.g4873c18`, `0.18.10.gaadc4bf`, and `0.18.5.ge37d2bd` to run the catalog progress poll.
+We keep all twenty-seven older versions so upgrading the operator does not suppress counters for existing workers.
 Version `0.18.168.ge8eec0f` has the #47 apply statement cache but not the #51 follow modes.
+Version `0.18.379.g85d487d` has the #58 hardening but not the #62 `--skip-fk-validation` option.
 Version `0.18.363.g7e51038` has the #57 foreign key handling but not the #58 hardening of it.
 Version `0.18.357.gbed9234` has the #51 follow modes but fails post-data on a foreign key that rows of the target violate.
 Version `0.18.159.g9d8b660` has the #45 publication skip but not the #47 apply statement cache.
