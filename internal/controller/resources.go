@@ -662,6 +662,9 @@ echo "ok: connectivity target"
 	if m.Spec.Clone.DeferIndexes {
 		s += deferIndexesBlock
 	}
+	if skipsForeignKeyValidation(m) {
+		s += skipFKValidationBlock
+	}
 	if m.Spec.Preflight != nil && m.Spec.Preflight.RequireSameMajorVersion {
 		s += majorVersionBlock + preflightStopOnFailure
 	}
@@ -1050,6 +1053,15 @@ const followModeRunnerBlock = `if pgcopydb clone --help 2>&1 | grep -qF -- '` + 
   echo "ok: runner pgcopydb accepts ` + pgcopydb.FollowModeFlag + `"
 else
   note "preflight: spec.follow.mode performance needs follow mode support, and the pgcopydb in runner image $` + runnerImageEnv + ` lacks it (pgcopydb clone --help does not list ` + pgcopydb.FollowModeFlag + `); remove the spec.runner.image pin, or recreate the Migration without spec.follow.mode"
+fi
+`
+
+// skipFKValidationBlock fails closed: a pgcopydb without the flag refuses the
+// argv, so the probe turns an unreadable run into a named preflight failure.
+const skipFKValidationBlock = `if pgcopydb clone --help 2>&1 | grep -qF -- '` + pgcopydb.SkipFKValidationFlag + `'; then
+  echo "ok: runner pgcopydb accepts ` + pgcopydb.SkipFKValidationFlag + `"
+else
+  note "preflight: spec.clone.skip foreignKeyValidation needs foreign key validation skip support, and the pgcopydb in runner image $` + runnerImageEnv + ` lacks it (pgcopydb clone --help does not list ` + pgcopydb.SkipFKValidationFlag + `); remove the spec.runner.image pin, or recreate the Migration without the foreignKeyValidation skip entry"
 fi
 `
 

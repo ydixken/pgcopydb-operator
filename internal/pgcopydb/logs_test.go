@@ -852,13 +852,7 @@ func TestOriginBusyIsNotTerminal(t *testing.T) {
 	if got := LastErrorLine(raw); !strings.Contains(got, busy) {
 		t.Fatalf("LastErrorLine() = %q, want the origin error read as the attempt's last error", got)
 	}
-	for name, classify := range map[string]func([]byte) string{
-		"PermissionDeniedLine": PermissionDeniedLine,
-		"DiskFullLine":         DiskFullLine,
-		"SchemaDriftLine":      SchemaDriftLine,
-		"SnapshotLostLine":     SnapshotLostLine,
-		"LayoutRefusedLine":    LayoutRefusedLine,
-	} {
+	for name, classify := range terminalReaders {
 		if got := classify(raw); got != "" {
 			t.Errorf("%s() = %q, want the origin error left retryable", name, got)
 		}
@@ -922,6 +916,11 @@ const (
 		`"file_name":"dump_restore.c","file_line_num":1338,"message":"Foreign keys violated by rows of the target: ` +
 		`2 created NOT VALID, 1 not created, see \"` + fkReport + `\"; fix those rows, then run ALTER TABLE ... VALIDATE CONSTRAINT"}`
 	fkStamp = "2026-12-01T09:12:44.108000000Z "
+	// fkuPlainLine is verbatim from a PG16 fork run, including the two spaces
+	// the runner leaves after the source file. Nothing may anchor the pattern.
+	fkuPlainLine = `2026-12-04 19:18:57.219 9 WARN dump_restore.c:1433  Foreign keys created without validation: ` +
+		`2 created NOT VALID, 1 validated because PostgreSQL refuses NOT VALID, ` +
+		`see "/tmp/fk-skip/schema/fkeys-unvalidated.json"`
 )
 
 func TestViolatedForeignKeys(t *testing.T) {
@@ -1017,15 +1016,30 @@ func TestViolatedForeignKeys(t *testing.T) {
 // TestViolatedForeignKeysIsNotAnError pins that no existing classifier sees
 // the summary: it is logged at WARN, and every classifier wants a severe line.
 func TestViolatedForeignKeysIsNotAnError(t *testing.T) {
-	raw := []byte(fkSummaryJSON + "\n")
-	for name, got := range map[string]string{
-		"LastErrorLine":        LastErrorLine(raw),
-		"PermissionDeniedLine": PermissionDeniedLine(raw),
-		"DiskFullLine":         DiskFullLine(raw),
-		"SchemaDriftLine":      SchemaDriftLine(raw),
-	} {
-		if got != "" {
-			t.Errorf("%s = %q, want \"\"", name, got)
+	assertNoTerminalCause(t, []byte(fkSummaryJSON+"\n"))
+}
+
+// terminalReaders are the classifiers that spend no retry and fail the
+// Migration instead, so a tolerated line must reach none of them.
+var terminalReaders = map[string]func([]byte) string{
+	"PermissionDeniedLine":     PermissionDeniedLine,
+	"DiskFullLine":             DiskFullLine,
+	"SchemaDriftLine":          SchemaDriftLine,
+	"SnapshotLostLine":         SnapshotLostLine,
+	"LayoutRefusedLine":        LayoutRefusedLine,
+	"ForeignKeyNotCreatedLine": ForeignKeyNotCreatedLine,
+}
+
+// assertNoTerminalCause also covers LastErrorLine, which is not terminal on
+// its own but names the cause every failure message carries.
+func assertNoTerminalCause(t *testing.T, raw []byte) {
+	t.Helper()
+	if got := LastErrorLine(raw); got != "" {
+		t.Errorf("LastErrorLine = %q, want no match", got)
+	}
+	for name, classify := range terminalReaders {
+		if got := classify(raw); got != "" {
+			t.Errorf("%s = %q, want no match", name, got)
 		}
 	}
 }
@@ -1157,5 +1171,180 @@ func TestForeignKeyNotCreatedSurvivesTheToleratedGuard(t *testing.T) {
 	}
 	if got := LastErrorLine(raw); got != fkNotCreated {
 		t.Fatalf("LastErrorLine() = %q, want the report", got)
+	}
+}
+
+// The fork's summary under --skip-fk-validation, in the shapes the readers
+// deliver: the runner's JSON line, and its plain line as the fork prints it.
+const (
+	fkuReport  = "/work/pgcopydb/schema/fkeys-unvalidated.json"
+	fkuSummary = `Foreign keys created without validation: 7 created NOT VALID, 2 validated because PostgreSQL refuses NOT VALID, see "` +
+		fkuReport + `"`
+	fkuSummaryJSON = `{"timestamp":"2026-12-01 09:12:44.108","pid":1,"error_level":4,"error_severity":"WARN",` +
+		`"file_name":"dump_restore.c","file_line_num":1352,"message":"Foreign keys created without validation: ` +
+		`7 created NOT VALID, 2 validated because PostgreSQL refuses NOT VALID, see \"` + fkuReport + `\""}`
+)
+
+func TestUnvalidatedForeignKeys(t *testing.T) {
+	cases := []struct {
+		name   string
+		raw    string
+		want   ForeignKeysUnvalidated
+		wantOK bool
+	}{
+		{
+			name: "a log without the summary reports nothing",
+			raw:  `{"error_severity":"INFO","message":"STEP 8: restore the post-data section to the target database"}`,
+		},
+		{
+			name:   "the plaintext summary",
+			raw:    fkuSummary,
+			want:   ForeignKeysUnvalidated{NotValid: 7, Validated: 2, Report: fkuReport},
+			wantOK: true,
+		},
+		{
+			// The real runner line of a PG16 fork run, prefix and all.
+			name:   "the fork's own plain line, with its log prefix",
+			raw:    fkuPlainLine,
+			want:   ForeignKeysUnvalidated{NotValid: 2, Validated: 1, Report: "/tmp/fk-skip/schema/fkeys-unvalidated.json"},
+			wantOK: true,
+		},
+		{
+			// The parser stays honest; the controller decides what zeros mean.
+			name:   "a summary counting nothing still parses",
+			raw:    `Foreign keys created without validation: 0 created NOT VALID, 0 validated because PostgreSQL refuses NOT VALID, see "` + fkuReport + `"`,
+			want:   ForeignKeysUnvalidated{Report: fkuReport},
+			wantOK: true,
+		},
+		{
+			name:   "the JSON line unnests, and the path keeps no backslash",
+			raw:    fkuSummaryJSON,
+			want:   ForeignKeysUnvalidated{NotValid: 7, Validated: 2, Report: fkuReport},
+			wantOK: true,
+		},
+		{
+			name:   "the stream's timestamp in front of the JSON line",
+			raw:    fkStamp + fkuSummaryJSON,
+			want:   ForeignKeysUnvalidated{NotValid: 7, Validated: 2, Report: fkuReport},
+			wantOK: true,
+		},
+		{
+			name:   "the stream's timestamp in front of a plaintext line",
+			raw:    fkStamp + fkuSummary,
+			want:   ForeignKeysUnvalidated{NotValid: 7, Validated: 2, Report: fkuReport},
+			wantOK: true,
+		},
+		{
+			name: "a line clipped before the anchor reports nothing",
+			raw:  `Foreign keys created without validation: 7 created NOT VALID, 2 validated because PostgreSQL refuses NOT VALID, see "/work/pgcopydb/sch`,
+		},
+		{
+			name: "a JSON line that does not unmarshal reports nothing",
+			raw:  `{"error_severity":"WARN","message":"` + fkuSummary + `"`,
+		},
+		{
+			name: "a summary whose wording drifted reports nothing",
+			raw:  `Foreign keys created without validation: 7 NOT VALID, 2 validated, see "` + fkuReport + `"`,
+		},
+		{
+			name:   "a report path that contains a quote reads whole",
+			raw:    `Foreign keys created without validation: 1 created NOT VALID, 0 validated because PostgreSQL refuses NOT VALID, see "/work/pg"copydb/f.json"`,
+			want:   ForeignKeysUnvalidated{NotValid: 1, Report: `/work/pg"copydb/f.json`},
+			wantOK: true,
+		},
+		{
+			name: "two runs in one tail: the newer one describes the target",
+			raw: `Foreign keys created without validation: 9 created NOT VALID, 9 validated because PostgreSQL refuses NOT VALID, see "/old.json"` +
+				"\n" + fkuSummary + "\n",
+			want:   ForeignKeysUnvalidated{NotValid: 7, Validated: 2, Report: fkuReport},
+			wantOK: true,
+		},
+		{
+			name: "a count that does not fit the field reports nothing",
+			raw:  `Foreign keys created without validation: 12345678901234567890 created NOT VALID, 2 validated because PostgreSQL refuses NOT VALID, see "` + fkuReport + `"`,
+		},
+		{
+			name: "a second count that does not fit the field reports nothing",
+			raw:  `Foreign keys created without validation: 7 created NOT VALID, 12345678901234567890 validated because PostgreSQL refuses NOT VALID, see "` + fkuReport + `"`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := UnvalidatedForeignKeys([]byte(tc.raw))
+			if ok != tc.wantOK {
+				t.Fatalf("UnvalidatedForeignKeys() ok = %v, want %v (got %+v)", ok, tc.wantOK, got)
+			}
+			if got != tc.want {
+				t.Fatalf("UnvalidatedForeignKeys() = %+v, want %+v", got, tc.want)
+			}
+			if strings.Contains(got.Report, `\`) {
+				t.Fatalf("the report path carries a backslash: %q", got.Report)
+			}
+		})
+	}
+}
+
+// TestForeignKeySummariesDoNotCrossRead: the two summaries are different
+// states of the target, so neither reader may answer for the other's line.
+func TestForeignKeySummariesDoNotCrossRead(t *testing.T) {
+	if fk, ok := ViolatedForeignKeys([]byte(fkuSummary)); ok {
+		t.Errorf("ViolatedForeignKeys read the skip summary as %+v", fk)
+	}
+	if fk, ok := UnvalidatedForeignKeys([]byte(fkSummary)); ok {
+		t.Errorf("UnvalidatedForeignKeys read the violation summary as %+v", fk)
+	}
+}
+
+// TestScanWorkerLogs_FindsSkipSummary: the follow path sees the skip summary
+// in the timestamped stream, and a stream without it reports none.
+func TestScanWorkerLogs_FindsSkipSummary(t *testing.T) {
+	scan, err := ScanWorkerLogs(strings.NewReader(fkStamp + fkuSummaryJSON + "\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scan.UnvalidatedKeys == nil {
+		t.Fatal("scan.UnvalidatedKeys is nil, want the summary")
+	}
+	want := ForeignKeysUnvalidated{NotValid: 7, Validated: 2, Report: fkuReport}
+	if *scan.UnvalidatedKeys != want {
+		t.Fatalf("scan.UnvalidatedKeys = %+v, want %+v", *scan.UnvalidatedKeys, want)
+	}
+	if scan.ForeignKeys != nil {
+		t.Fatalf("scan.ForeignKeys = %+v, want none", *scan.ForeignKeys)
+	}
+	scan, err = ScanWorkerLogs(strings.NewReader(fkStamp + fkSummaryJSON + "\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scan.UnvalidatedKeys != nil {
+		t.Fatalf("scan.UnvalidatedKeys = %+v, want none", *scan.UnvalidatedKeys)
+	}
+}
+
+// TestSkipSummaryIsNotAnError: the skip is requested behaviour, so no
+// classifier may spend the retry budget or fail the Migration over it. The
+// unstamped form is what JobLogs hands the classifiers.
+func TestSkipSummaryIsNotAnError(t *testing.T) {
+	assertNoTerminalCause(t, []byte(fkuSummaryJSON+"\n"))
+}
+
+// TestBothForeignKeySummariesInOneTail: in skip mode a partitioned table
+// before PostgreSQL 18 whose rows really violate the key ends the run at 122
+// and lands in the violation report, so one log can carry both summaries.
+// Each reader must find its own and ignore the other.
+func TestBothForeignKeySummariesInOneTail(t *testing.T) {
+	raw := []byte(fkuSummaryJSON + "\n" + fkSummaryJSON + "\n" + fkNotCreatedLog)
+	violated, ok := ViolatedForeignKeys(raw)
+	if !ok || violated != (ForeignKeysViolated{NotValid: 2, NotCreated: 1, Report: fkReport}) {
+		t.Fatalf("ViolatedForeignKeys() = %+v, ok = %v", violated, ok)
+	}
+	unvalidated, ok := UnvalidatedForeignKeys(raw)
+	if !ok || unvalidated != (ForeignKeysUnvalidated{NotValid: 7, Validated: 2, Report: fkuReport}) {
+		t.Fatalf("UnvalidatedForeignKeys() = %+v, ok = %v", unvalidated, ok)
+	}
+	// The run still died of the key it could not create, and that line is what
+	// names the cause.
+	if got := ForeignKeyNotCreatedLine(raw); got == "" {
+		t.Fatal("ForeignKeyNotCreatedLine() found nothing, want the report")
 	}
 }

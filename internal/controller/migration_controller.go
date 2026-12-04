@@ -573,6 +573,9 @@ func (r *MigrationReconciler) observeRunningJob(
 			if scan.ForeignKeys != nil {
 				r.applyForeignKeysViolated(m, *scan.ForeignKeys)
 			}
+			if scan.UnvalidatedKeys != nil {
+				r.applyForeignKeysUnvalidated(m, *scan.UnvalidatedKeys)
+			}
 		}
 		record("follow_log_fetch", started)
 	}
@@ -1218,6 +1221,9 @@ func (r *MigrationReconciler) handleFailedJob(ctx context.Context, m, base *v1be
 	// post-data. Absence in 200 lines proves nothing, so no False here.
 	if fk, ok := pgcopydb.ViolatedForeignKeys([]byte(tail)); ok {
 		r.applyForeignKeysViolated(m, fk)
+	}
+	if fk, ok := pgcopydb.UnvalidatedForeignKeys([]byte(tail)); ok {
+		r.applyForeignKeysUnvalidated(m, fk)
 	}
 
 	// Each cause below fails every retry alike, so the budget only delays the verdict:

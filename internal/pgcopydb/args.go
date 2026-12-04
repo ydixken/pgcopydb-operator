@@ -57,6 +57,7 @@ var skipFlag = map[v1beta1.SkipOption]string{
 	v1beta1.SkipOption("analyze"):           "--skip-analyze",
 	v1beta1.SkipOption("dbProperties"):      "--skip-db-properties",
 	v1beta1.SkipOption("ctidSplit"):         "--skip-split-by-ctid",
+	v1beta1.SkipForeignKeyValidation:        SkipFKValidationFlag,
 }
 
 // DeferIndexesHelp is our fork's help text for --defer-indexes. The preflight probe
@@ -70,6 +71,10 @@ const WalWorkersFlag = "--wal-workers"
 // FollowModeFlag is the token our fork's clone --help prints; the preflight probe
 // requires it, because an older pgcopydb ignores PGCOPYDB_FOLLOW_MODE.
 const FollowModeFlag = "--follow-mode"
+
+// SkipFKValidationFlag is our fork's flag and the token its clone --help prints.
+// The skipFlag map, the preflight probe and their tests share this one literal.
+const SkipFKValidationFlag = "--skip-fk-validation"
 
 // CloneArgs renders the `pgcopydb clone` argv; each bool adds its flag. restart
 // wipes the work dir, so state a deleted Migration left on the volume cannot
