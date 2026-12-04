@@ -196,7 +196,7 @@ kubectl get pgm billing -o jsonpath='{.status.replication}' | jq
 
 `writeLSN` reports the receive progress from the walsender, or the slot's `confirmed_flush_lsn` as a fallback.
 `replayLSN` is the replay position of the walsender, or the slot's `confirmed_flush_lsn` where the migration role may not read the walsender.
-The bundled runner, pgcopydb `0.18.357.gbed9234`, runs target COMMITs with `synchronous_commit=on` and checks the result of each COMMIT before it reports their replay progress.
+The bundled runner runs target COMMITs with `synchronous_commit=on` and checks the result of each COMMIT before it reports their replay progress.
 On a target with synchronous standbys, each of those COMMITs waits until a standby acknowledges it, with or without [`spec.target.synchronousCommit`](../configuration.md#synchronous-commit-on-the-target).
 `CommitsBlocked` becomes True when two samples in a row show a wait of 30 seconds or more.
 See [Commits blocked on synchronous replication](../troubleshooting.md#commits-blocked-on-synchronous-replication).

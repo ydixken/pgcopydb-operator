@@ -74,9 +74,9 @@ The check matches that description, not only the flag name, because another pgco
 See [Follow diagnostics](../design/follow-diagnostics.md#what-the-snapshot-can-distinguish) for the feedback guarantees behind `status.replication.lagBytes`.
 The bundled runner pins its pgcopydb fork version in [the builder Dockerfile](https://github.com/ydixken/pgcopydb-operator/blob/main/images/pgcopydb-builder/Dockerfile).
 
-The progress poll supports twenty-five pgcopydb versions, with different guarantees.
+The progress poll supports a fixed list of pgcopydb versions, with different guarantees.
 
-The bundled runner, `0.18.357.gbed9234`, accepts `--follow-mode` and can follow on the raw change spool ([fork PR #51](https://github.com/ydixken/pgcopydb/pull/51)).
+The bundled runner accepts `--follow-mode` and can follow on the raw change spool ([fork PR #51](https://github.com/ydixken/pgcopydb/pull/51)).
 It applies an `UPDATE` or a `DELETE` to the named table only ([fork PR #48](https://github.com/ydixken/pgcopydb/pull/48)).
 It stores a `BEGIN` that `pgoutput` sends at `0/0` at the LSN of its first change ([fork PR #49](https://github.com/ydixken/pgcopydb/pull/49)).
 `pgcopydb stream apply --target -` prints every transaction ([fork PR #50](https://github.com/ydixken/pgcopydb/pull/50)).
