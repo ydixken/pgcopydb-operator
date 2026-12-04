@@ -9,9 +9,11 @@
 # renovate: datasource=docker depName=debian
 FROM debian:trixie-slim@sha256:d7e12182ce18b85b93007c1dedf31f2d29e01ccf3182cc4017c709b6259bc132 AS build
 
-# ydixken/pgcopydb#51 adds performance mode, which --follow-mode selects:
-# receive writes a raw spool, and one worker applies from it in commit order.
-# Keeps #54's reply when receive reads a new endpos, #50's every transaction
+# ydixken/pgcopydb#57 creates a foreign key that rows of the target violate
+# NOT VALID and reports it in schema/fkeys-violated.json, rather than failing
+# post-data after the whole copy. Keeps #55's raw spool resend tests, #51's
+# performance mode, which --follow-mode selects: receive writes a raw spool,
+# and one worker applies from it in commit order. Keeps #54's reply when receive reads a new endpos, #50's every transaction
 # in stream apply --target -, #49's BEGIN that pgoutput sends at 0/0, #48's
 # UPDATE and DELETE on the named table only, #47's apply statement cache,
 # #45's own publications off the target, #44's --wal-workers, #43's statement
@@ -23,10 +25,10 @@ FROM debian:trixie-slim@sha256:d7e12182ce18b85b93007c1dedf31f2d29e01ccf3182cc401
 # #14, #12, #11, #9.
 
 # These two move together: the version is what `git describe` prints for the
-# sha (v0.18-357-gbed9234, dashes become dots). GIT-VERSION-GEN reads VERSION
+# sha (v0.18-363-g7e51038, dashes become dots). GIT-VERSION-GEN reads VERSION
 # from the environment because a tarball has no .git to describe.
-ARG PGCOPYDB_SHA=bed923445a3c581c1170cc77a1041cd52075569f
-ARG PGCOPYDB_VERSION=0.18.357.gbed9234
+ARG PGCOPYDB_SHA=7e510383d9785b949eccad737109ea997eb0ed7c
+ARG PGCOPYDB_VERSION=0.18.363.g7e51038
 
 # DL3008: apt versions deliberately float within their majors; the version
 # canary in the final stage fails the build on a major drift.
