@@ -33,7 +33,7 @@ import (
 const (
 	// reasonForeignKeyNotCreated: pgcopydb finished its work and then exited
 	// 122, because PostgreSQL refuses NOT VALID for a foreign key the target's
-	// rows violate. The report file outlives the attempt, so no retry clears it.
+	// rows violate. A retry alone copies the same rows from the source again.
 	reasonForeignKeyNotCreated = "ForeignKeyNotCreated"
 	// reasonTargetRowsViolate reports the target's own rows, not the log.
 	reasonTargetRowsViolate = "TargetRowsViolate"

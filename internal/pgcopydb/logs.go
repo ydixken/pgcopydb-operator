@@ -253,8 +253,8 @@ func LayoutRefusedLine(raw []byte) string {
 // asserts the bundled pgcopydb still prints it.
 const ForeignKeyNotCreatedPrefix = "Foreign key not created: "
 
-// ForeignKeyNotCreatedLine returns that report, or "". No retry clears it: a
-// later attempt reads the report file, prints the same line and exits alike.
+// ForeignKeyNotCreatedLine returns that report, or "". A retry on its own
+// changes nothing: the source still holds the rows that violate the key.
 func ForeignKeyNotCreatedLine(raw []byte) string {
 	return recentSevereLine(raw, func(msg string) bool {
 		return strings.HasPrefix(msg, ForeignKeyNotCreatedPrefix)

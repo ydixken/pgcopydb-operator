@@ -263,6 +263,8 @@ var _ = Describe("Migration Controller foreign keys the target violates", func()
 		Expect(failed.Reason).To(Equal(reasonForeignKeyNotCreated))
 		Expect(failed.Message).To(ContainSubstring("pt_parent_fk"))
 		Expect(failed.Message).To(ContainSubstring("PostgreSQL 18"))
+		// The source holds the rows, so the operator's usual escape is not one.
+		Expect(failed.Message).To(ContainSubstring("Starting over copies the same rows again"))
 		Expect(m.Status.RetryGate).To(BeNil(), "a terminal cause never reaches the retry gate")
 		Expect(m.Status.Attempts).To(Equal(int32(1)))
 

@@ -386,7 +386,7 @@ It does one of two things:
   The target then has no such foreign key, and nothing holds the data together.
   pgcopydb finishes the rest of its work and then exits with an error.
   The attempt fails for good with the reason `ForeignKeyNotCreated`, and it spends no retry.
-  A retry reads the same report file and ends the same way.
+  A retry copies the same rows from the source again and ends the same way.
 
 pgcopydb writes one line for each of them to `/work/pgcopydb/schema/fkeys-violated.json` on the work volume.
 The operator reads the summary from the worker log and reports three things:
@@ -410,7 +410,7 @@ where contype = 'f' and not convalidated;
 Fix the target in this order:
 
 1. Read the report file for the constraint and its table.
-1. Delete the rows that violate the foreign key, or add the parent rows that they need.
+1. Delete the rows on the target that violate the foreign key, or add the parent rows that they need.
 1. Run `VALIDATE CONSTRAINT` for each foreign key that is on the target:
 
     ```sql
@@ -419,15 +419,22 @@ Fix the target in this order:
 
 1. Create each foreign key that is not on the target from the definition on the source.
    `pg_dump --schema-only --section=post-data` on the source prints it.
-1. Create a new Migration when the run failed with `ForeignKeyNotCreated`.
-   The data is on the target, but the foreign keys of the failed attempt are not.
-   A target on PostgreSQL 18 or later takes the foreign key `NOT VALID`, and the run then succeeds.
+
+A Migration that failed with `ForeignKeyNotCreated` put the data on the target and left that foreign key off it.
+The rows that violate the foreign key came from the source, which still holds them.
+
+> [!important]
+> A start-over copies those same rows again, with `spec.clone.dropIfExists` or as a new Migration, and the foreign key stays off the target.
+> Three routes work instead.
+> Fix the rows on the target and create the constraint by hand.
+> Or fix the rows on the source, so that the next migration copies clean data.
+> Or migrate to a target on PostgreSQL 18 or later, which accepts the foreign key `NOT VALID`.
 
 [`spec.clone.failOnForeignKeyViolation`](../configuration.md#foreign-keys-that-the-target-violates) makes the run fail on such a foreign key instead.
 pgcopydb then names the rows in its own error.
 Set the field before the first attempt.
 A resume after a tolerated run passes again, because pgcopydb does not create a constraint that is already on the target.
-To use the field after a tolerated run, start over with `spec.clone.dropIfExists`.
+To apply the field after a tolerated run, start over with `spec.clone.dropIfExists`, which drops the constraint that a resume skips.
 
 ## Automatic mode
 
