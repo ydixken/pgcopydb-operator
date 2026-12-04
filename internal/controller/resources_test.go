@@ -309,8 +309,8 @@ func TestJobs_SynchronousCommitOnlyOnWorkerPreflightAndGate(t *testing.T) {
 				jobKindVerify:    {func() (*batchv1.Job, error) { return buildVerifyJob(m, "img", "") }, false},
 				jobKindCatalog:   {func() (*batchv1.Job, error) { return buildCatalogJob(m, "img", "") }, false},
 				"compare data":   {func() (*batchv1.Job, error) { return buildCompareJob(m, "img", compareData) }, false},
-				"compare schema": {func() (*batchv1.Job, error) { return buildCompareJob(m, "img", compareSchema) }, false},
-				"reown":          {func() (*batchv1.Job, error) { return buildReownJob(m, "img") }, false},
+				jobKindCompare:   {func() (*batchv1.Job, error) { return buildCompareJob(m, "img", compareSchema) }, false},
+				jobKindReown:     {func() (*batchv1.Job, error) { return buildReownJob(m, "img") }, false},
 				jobKindRehearsal: {func() (*batchv1.Job, error) { return buildRehearsalJob(m, "img", 1) }, false},
 			} {
 				job, err := tc.build()
@@ -4281,5 +4281,56 @@ func TestPodWaitDetail_ByUID(t *testing.T) {
 	got := r.podWaitDetail(context.Background(), testNS, client.MatchingLabels{batchv1.ControllerUidLabel: "uid-current"})
 	if want := `ImagePullBackOff: Back-off pulling image "runner:missing"`; got != want {
 		t.Errorf("podWaitDetail = %q, want %q", got, want)
+	}
+}
+
+// TestBuildJob_FailOnForeignKeyViolation checks the strict flag reaches the
+// worker as an environment variable, and only when it is set.
+func TestBuildJob_FailOnForeignKeyViolation(t *testing.T) {
+	for name, tc := range map[string]struct{ set, want bool }{
+		"tolerate by default": {false, false},
+		"strict":              {true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := passwordMigration()
+			m.Spec.Clone.FailOnForeignKeyViolation = tc.set
+			job, err := buildJob(m, "img", 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := envValue(job.Spec.Template.Spec.Containers[0].Env, "PGCOPYDB_FAIL_ON_FK_VIOLATION")
+			if (got == "true") != tc.want {
+				t.Fatalf("PGCOPYDB_FAIL_ON_FK_VIOLATION = %q, want set = %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestJobs_FailOnForeignKeyViolationOnlyOnWorker pins that the flag reaches no
+// other Job: only the worker restores the post-data section.
+func TestJobs_FailOnForeignKeyViolationOnlyOnWorker(t *testing.T) {
+	m := reownMigration()
+	m.Spec.Clone.FailOnForeignKeyViolation = true
+	for name, tc := range map[string]struct {
+		build func() (*batchv1.Job, error)
+		want  bool
+	}{
+		jobKindWorker:    {func() (*batchv1.Job, error) { return buildJob(m, "img", 1) }, true},
+		jobKindPreflight: {func() (*batchv1.Job, error) { return buildPreflightJob(m, "img") }, false},
+		jobKindGate:      {func() (*batchv1.Job, error) { return buildGateJob(m, "img", 2) }, false},
+		jobKindCleanup:   {func() (*batchv1.Job, error) { return buildCleanupJob(m, "img") }, false},
+		jobKindVerify:    {func() (*batchv1.Job, error) { return buildVerifyJob(m, "img", "") }, false},
+		jobKindCatalog:   {func() (*batchv1.Job, error) { return buildCatalogJob(m, "img", "") }, false},
+		jobKindCompare:   {func() (*batchv1.Job, error) { return buildCompareJob(m, "img", compareSchema) }, false},
+		jobKindReown:     {func() (*batchv1.Job, error) { return buildReownJob(m, "img") }, false},
+	} {
+		job, err := tc.build()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		got := envValue(job.Spec.Template.Spec.Containers[0].Env, "PGCOPYDB_FAIL_ON_FK_VIOLATION")
+		if (got != "") != tc.want {
+			t.Errorf("%s: PGCOPYDB_FAIL_ON_FK_VIOLATION = %q, want set = %v", name, got, tc.want)
+		}
 	}
 }
