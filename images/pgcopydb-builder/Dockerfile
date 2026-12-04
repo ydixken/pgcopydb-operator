@@ -9,11 +9,13 @@
 # renovate: datasource=docker depName=debian
 FROM debian:trixie-slim@sha256:d7e12182ce18b85b93007c1dedf31f2d29e01ccf3182cc4017c709b6259bc132 AS build
 
-# ydixken/pgcopydb#58 finishes #57's foreign key violation handling: only
-# 42809 falls through to "not created", every other SQLSTATE fails the run, a
-# key no pass created exits 122, and the verdict comes from the target rather
-# than the report. Keeps #57's NOT VALID creation and
-# schema/fkeys-violated.json, #55's raw spool resend tests, #51's performance
+# ydixken/pgcopydb#62 adds --skip-fk-validation: post-data creates every
+# foreign key NOT VALID and runs no validation scan, and reports them in
+# schema/fkeys-unvalidated.json. Where Postgres refuses NOT VALID, as on a
+# partitioned table before Postgres 18, the key is created with its scan.
+# Keeps #58's narrowed 42809 fall-through and exit 122 for a key no pass
+# created, #57's NOT VALID creation and schema/fkeys-violated.json, #55's raw
+# spool resend tests, #51's performance
 # mode, which --follow-mode selects: receive writes a raw spool, and one
 # worker applies from it in commit order. Keeps #54's reply when receive
 # reads a new endpos, #50's every transaction
@@ -28,10 +30,10 @@ FROM debian:trixie-slim@sha256:d7e12182ce18b85b93007c1dedf31f2d29e01ccf3182cc401
 # #14, #12, #11, #9.
 
 # These two move together: the version is what `git describe` prints for the
-# sha (v0.18-379-g85d487d, dashes become dots). GIT-VERSION-GEN reads VERSION
+# sha (v0.18-396-g9dce9c8, dashes become dots). GIT-VERSION-GEN reads VERSION
 # from the environment because a tarball has no .git to describe.
-ARG PGCOPYDB_SHA=85d487d1cc0720b8a0acb59dcff36129e3881e58
-ARG PGCOPYDB_VERSION=0.18.379.g85d487d
+ARG PGCOPYDB_SHA=9dce9c85bd937ec703fa1d193f53cd8a286ae5f2
+ARG PGCOPYDB_VERSION=0.18.396.g9dce9c8
 
 # DL3008: apt versions deliberately float within their majors; the version
 # canary in the final stage fails the build on a major drift.

@@ -80,10 +80,11 @@ ENV PATH=/opt/pgtools:$PATH
 # Run the worker, credential escaping, and sampler timeout after purging so
 # a missing runtime capability fails the image build.
 RUN set -eux; \
-    pgcopydb --version | grep -qF '0.18.379.g85d487d'; \
+    pgcopydb --version | grep -qF '0.18.396.g9dce9c8'; \
     pgcopydb clone --help 2>&1 | grep -F -- '--defer-indexes' | grep -qF 'Build indexes once all table data is copied'; \
     pgcopydb clone --help 2>&1 | grep -qF -- '--wal-workers'; \
     pgcopydb clone --help 2>&1 | grep -qF -- '--follow-mode'; \
+    pgcopydb clone --help 2>&1 | grep -qF -- '--skip-fk-validation'; \
     # No flag or help text shows the compare data progress lines, so look for their text.
     grep -qF 'compare progress: ' /usr/local/lib/pgcopydb/pgcopydb; \
     # The work directory refusal has no flag either, and the operator reads it
@@ -94,6 +95,8 @@ RUN set -eux; \
     # A foreign key no pass created has no flag either, and the operator reads
     # it by this prefix to fail the run with ForeignKeyNotCreated.
     grep -qF 'Foreign key not created: ' /usr/local/lib/pgcopydb/pgcopydb; \
+    # The keys --skip-fk-validation left unvalidated are reported in this file.
+    grep -qF 'fkeys-unvalidated.json' /usr/local/lib/pgcopydb/pgcopydb; \
     pg_dump --version | grep -qE ' 18\.'; \
     pg_restore --version | grep -qE ' 18\.'; \
     psql --version | grep -qE ' 18\.'; \
