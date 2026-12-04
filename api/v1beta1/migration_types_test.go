@@ -90,7 +90,8 @@ func fullMigration() *Migration {
 				EstimateTableSizes: true, DropIfExists: true, Roles: true,
 				NoRolePasswords: true, NoOwner: true, NoACL: true, NoComments: true,
 				NoTablespaces: true, UseCopyBinary: &copyBinary, FailFast: true, DeferIndexes: true,
-				Skip: []SkipOption{"largeObjects", "analyze"},
+				FailOnForeignKeyViolation: true,
+				Skip:                      []SkipOption{"largeObjects", "analyze"},
 				Filters: &Filters{
 					IncludeOnlyTables:     []string{"public.a"},
 					ExcludeTables:         []string{"public.b"},
@@ -160,6 +161,10 @@ func fullMigration() *Migration {
 				JobName: "full-snapshot-1", Attempt: 1, PodName: "full-snapshot-1-x", NodeName: "node-a",
 				Snapshot: "000005E3-00000007-1", Lost: true, Released: true,
 			},
+			ForeignKeysViolated: &ForeignKeysViolatedStatus{
+				NotValid: 2, NotCreated: 1, Attempt: 1,
+				Report: "/work/pgcopydb/schema/fkeys-violated.json", ObservedAt: &now,
+			},
 			Progress: &CloneProgress{
 				TablesTotal: 10, TablesDone: 5, IndexesTotal: 4, IndexesDone: 1,
 				BytesTotal: resource.NewQuantity(1024, resource.BinarySI),
@@ -213,6 +218,7 @@ func TestDeepCopy_EqualAndUnaliased(t *testing.T) {
 		m.Spec.Follow, &m.Spec.Cutover, m.Spec.Verification,
 		&m.Spec.WorkVolume, &m.Spec.Runner,
 		m.Status.Progress, m.Status.Replication, &m.Status.Replication.Workers[0], m.Status.RetryGate, m.Status.SnapshotHolder, m.Status.VerificationRehearsal,
+		m.Status.ForeignKeysViolated,
 		&m.Status.Verification[0], &m.Status.VerificationProgress[0], &m.Status.VerificationProgress[0].InFlight[0],
 	}
 	for _, obj := range objs {

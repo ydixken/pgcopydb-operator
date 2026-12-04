@@ -50,6 +50,7 @@ _Appears in:_
 | `useCopyBinary` _boolean_ | useCopyBinary uses COPY WITH (FORMAT BINARY) (--use-copy-binary), on by<br />default. pgcopydb falls back to text for any table with a column whose<br />binary encoding is not safe, so the choice is per table. Set it false to<br />force text everywhere. See docs/operations/performance.md. | true | Optional: \{\} <br /> |
 | `failFast` _boolean_ | failFast stops the whole run on the first failed child (--fail-fast). |  | Optional: \{\} <br /> |
 | `deferIndexes` _boolean_ | deferIndexes builds indexes, constraints and VACUUM ANALYZE once every table is<br />copied (--defer-indexes), so the copy runs without index builds on the target and<br />the clone takes longer. Immutable. Preflight checks the runner's pgcopydb help<br />for the flag. See docs/operations/performance.md. |  | Optional: \{\} <br /> |
+| `failOnForeignKeyViolation` _boolean_ | failOnForeignKeyViolation fails the run when rows already on the target<br />violate a foreign key of the source (PGCOPYDB_FAIL_ON_FK_VIOLATION).<br />By default pgcopydb tolerates those rows: it creates the foreign key<br />NOT VALID, or leaves it out where PostgreSQL refuses NOT VALID, lists it<br />in schema/fkeys-violated.json on the work volume, and the run still<br />succeeds with the ForeignKeysViolated condition set. Set this before the<br />first attempt: a resume after a tolerated run passes anyway, because<br />pgcopydb skips a constraint that already exists.<br />See docs/operations/live-migration.md. |  | Optional: \{\} <br /> |
 | `skip` _[SkipOption](#skipoption) array_ | skip lists base-copy sections to skip. |  | Enum: [largeObjects extensions extensionComments collations vacuum analyze dbProperties ctidSplit] <br />Optional: \{\} <br /> |
 | `filters` _[Filters](#filters)_ | filters is rendered to the pgcopydb --filters INI file. |  | Optional: \{\} <br /> |
 
@@ -211,6 +212,34 @@ _Appears in:_
 | `maxCatchupLag` _[Quantity](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.36/#quantity-resource-api)_ | maxCatchupLag is the replication lag under which the migration counts<br />as caught up (the CaughtUp condition and Automatic cutover trigger). | 16Mi | Optional: \{\} <br /> |
 
 
+#### ForeignKeysViolatedStatus
+
+
+
+ForeignKeysViolatedStatus records the foreign keys of one attempt that
+pgcopydb could not create normally, because rows already on the target
+violate them. It describes that attempt's log, not the target now: pgcopydb
+appends to its report across attempts, and an attempt that finds such a
+constraint already in place logs nothing, so a quiet attempt is no evidence
+that the rows were fixed. The target itself answers, and nothing else does:
+
+	select conrelid::regclass, conname from pg_constraint
+	where contype = 'f' and not convalidated;
+
+
+
+_Appears in:_
+- [MigrationStatus](#migrationstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `notValid` _integer_ | notValid is how many foreign keys the attempt created NOT VALID: they are<br />on the target and enforce new writes, not the rows already there. |  | Optional: \{\} <br /> |
+| `notCreated` _integer_ | notCreated is how many it left out, because PostgreSQL refuses NOT VALID<br />for them (a partitioned table before PostgreSQL 18). Those enforce nothing. |  | Optional: \{\} <br /> |
+| `attempt` _integer_ | attempt is the worker attempt whose log reported these counts. |  | Optional: \{\} <br /> |
+| `report` _string_ | report is the file in the work volume where pgcopydb lists each of them. |  | Optional: \{\} <br /> |
+| `observedAt` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.36/#time-v1-meta)_ | observedAt is when the operator read that attempt's summary. |  | Optional: \{\} <br /> |
+
+
 #### Migration
 
 
@@ -329,6 +358,7 @@ _Appears in:_
 | `exemptAttempts` _integer_ | exemptAttempts counts attempts that do not count against backoffLimit:<br />the retry gate found their sessions waiting for synchronous replication,<br />or spec.suspend stopped their worker. |  | Optional: \{\} <br /> |
 | `retryGate` _[RetryGateStatus](#retrygatestatus)_ | retryGate records a failed attempt while the retry gate decides about the next. |  | Optional: \{\} <br /> |
 | `snapshotHolder` _[SnapshotHolderStatus](#snapshotholderstatus)_ | snapshotHolder records the holder Job of spec.follow.holdSnapshot. |  | Optional: \{\} <br /> |
+| `foreignKeysViolated` _[ForeignKeysViolatedStatus](#foreignkeysviolatedstatus)_ | foreignKeysViolated records the foreign keys an attempt could not create<br />normally. The operator never clears it, because a later attempt reports<br />nothing while the constraints stay as that attempt left them. |  | Optional: \{\} <br /> |
 | `progress` _[CloneProgress](#cloneprogress)_ | progress reports base-copy progress. |  | Optional: \{\} <br /> |
 | `replication` _[ReplicationStatus](#replicationstatus)_ | replication reports streaming state while following. |  | Optional: \{\} <br /> |
 | `verification` _[VerificationResult](#verificationresult) array_ | verification reports each requested compare check separately, because<br />the Verified condition collapses them and its reason names only the<br />first mismatch. Re-derived from the compare Jobs every reconcile. |  | Optional: \{\} <br /> |
