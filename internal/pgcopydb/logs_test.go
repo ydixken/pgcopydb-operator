@@ -910,3 +910,252 @@ func TestHeldSnapshotLostLine(t *testing.T) {
 		})
 	}
 }
+
+// The fork's summary of the foreign keys it did not create normally, in the
+// shapes the two readers deliver: JobLogs passes the runner's JSON line
+// through, JobLogStream prefixes the kubelet's timestamp.
+const (
+	fkReport  = "/work/pgcopydb/schema/fkeys-violated.json"
+	fkSummary = `Foreign keys violated by rows of the target: 2 created NOT VALID, 1 not created, see "` +
+		fkReport + `"; fix those rows, then run ALTER TABLE ... VALIDATE CONSTRAINT`
+	fkSummaryJSON = `{"timestamp":"2026-12-01 09:12:44.108","pid":1,"error_level":4,"error_severity":"WARN",` +
+		`"file_name":"dump_restore.c","file_line_num":1338,"message":"Foreign keys violated by rows of the target: ` +
+		`2 created NOT VALID, 1 not created, see \"` + fkReport + `\"; fix those rows, then run ALTER TABLE ... VALIDATE CONSTRAINT"}`
+	fkStamp = "2026-12-01T09:12:44.108000000Z "
+)
+
+func TestViolatedForeignKeys(t *testing.T) {
+	cases := []struct {
+		name   string
+		raw    string
+		want   ForeignKeysViolated
+		wantOK bool
+	}{
+		{
+			name: "a log without the summary reports nothing",
+			raw:  `{"error_severity":"INFO","message":"STEP 8: restore the post-data section to the target database"}`,
+		},
+		{
+			name:   "the plaintext summary",
+			raw:    fkSummary,
+			want:   ForeignKeysViolated{NotValid: 2, NotCreated: 1, Report: fkReport},
+			wantOK: true,
+		},
+		{
+			// The parser stays honest; the controller decides what zeros mean.
+			name:   "a summary counting nothing still parses",
+			raw:    `Foreign keys violated by rows of the target: 0 created NOT VALID, 0 not created, see "` + fkReport + `"; fix those rows`,
+			want:   ForeignKeysViolated{Report: fkReport},
+			wantOK: true,
+		},
+		{
+			name:   "the JSON line unnests, and the path keeps no backslash",
+			raw:    fkSummaryJSON,
+			want:   ForeignKeysViolated{NotValid: 2, NotCreated: 1, Report: fkReport},
+			wantOK: true,
+		},
+		{
+			name:   "the stream's timestamp in front of the JSON line",
+			raw:    fkStamp + fkSummaryJSON,
+			want:   ForeignKeysViolated{NotValid: 2, NotCreated: 1, Report: fkReport},
+			wantOK: true,
+		},
+		{
+			name:   "the stream's timestamp in front of a plaintext line",
+			raw:    fkStamp + fkSummary,
+			want:   ForeignKeysViolated{NotValid: 2, NotCreated: 1, Report: fkReport},
+			wantOK: true,
+		},
+		{
+			name: "a line clipped before the anchor reports nothing",
+			raw:  `Foreign keys violated by rows of the target: 2 created NOT VALID, 1 not created, see "/work/pgcopydb/sch`,
+		},
+		{
+			// Running the pattern against the envelope would yield a path
+			// ending in a backslash, so a broken envelope must report nothing.
+			name: "a JSON line that does not unmarshal reports nothing",
+			raw:  `{"error_severity":"WARN","message":"` + fkSummary + `"`,
+		},
+		{
+			name:   "a report path that contains a quote reads whole",
+			raw:    `Foreign keys violated by rows of the target: 1 created NOT VALID, 0 not created, see "/work/pg"copydb/f.json"; fix those rows`,
+			want:   ForeignKeysViolated{NotValid: 1, Report: `/work/pg"copydb/f.json`},
+			wantOK: true,
+		},
+		{
+			name: "two runs in one tail: the newer one describes the target",
+			raw: `Foreign keys violated by rows of the target: 9 created NOT VALID, 9 not created, see "/old.json"; fix those rows` +
+				"\n" + fkSummary + "\n",
+			want:   ForeignKeysViolated{NotValid: 2, NotCreated: 1, Report: fkReport},
+			wantOK: true,
+		},
+		{
+			name: "a count that does not fit the field reports nothing",
+			raw:  `Foreign keys violated by rows of the target: 12345678901234567890 created NOT VALID, 1 not created, see "` + fkReport + `"; fix those rows`,
+		},
+		{
+			name: "a second count that does not fit the field reports nothing",
+			raw:  `Foreign keys violated by rows of the target: 1 created NOT VALID, 12345678901234567890 not created, see "` + fkReport + `"; fix those rows`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := ViolatedForeignKeys([]byte(tc.raw))
+			if ok != tc.wantOK {
+				t.Fatalf("ViolatedForeignKeys() ok = %v, want %v (got %+v)", ok, tc.wantOK, got)
+			}
+			if got != tc.want {
+				t.Fatalf("ViolatedForeignKeys() = %+v, want %+v", got, tc.want)
+			}
+			if strings.Contains(got.Report, `\`) {
+				t.Fatalf("the report path carries a backslash: %q", got.Report)
+			}
+		})
+	}
+}
+
+// TestViolatedForeignKeysIsNotAnError pins that no existing classifier sees
+// the summary: it is logged at WARN, and every classifier wants a severe line.
+func TestViolatedForeignKeysIsNotAnError(t *testing.T) {
+	raw := []byte(fkSummaryJSON + "\n")
+	for name, got := range map[string]string{
+		"LastErrorLine":        LastErrorLine(raw),
+		"PermissionDeniedLine": PermissionDeniedLine(raw),
+		"DiskFullLine":         DiskFullLine(raw),
+		"SchemaDriftLine":      SchemaDriftLine(raw),
+	} {
+		if got != "" {
+			t.Errorf("%s = %q, want \"\"", name, got)
+		}
+	}
+}
+
+// pg_restore's stderr for one violated foreign key, as the runner logs it:
+// three entries, the first two at ERROR although the run goes on.
+const fkRestoreBlock = `{"error_severity":"ERROR","message":"pg_restore: error: could not execute query: ERROR:  insert or update on table \"child\" violates foreign key constraint \"child_parent_fk\""}` + "\n" +
+	`{"error_severity":"ERROR","message":"DETAIL:  Key (parent_id)=(123) is not present in table \"parent\"."}` + "\n" +
+	`{"error_severity":"ERROR","message":"Command was: ALTER TABLE ONLY public.child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFERENCES public.parent(id);"}` + "\n" +
+	`{"error_severity":"WARN","message":"pg_restore: warning: errors ignored on restore: 1"}` + "\n" +
+	`{"error_severity":"ERROR","message":"Failed to run pg_restore: exit code 1"}` + "\n"
+
+// TestLastErrorLine_ToleratedForeignKeys: a tolerated block must not name the
+// cause of a death that happens after it.
+func TestLastErrorLine_ToleratedForeignKeys(t *testing.T) {
+	const death = `[TARGET 4242] ERROR:  relation "public.child" does not exist`
+	raw := []byte(fkRestoreBlock + fkSummaryJSON + "\n" +
+		`{"error_severity":"FATAL","message":"[TARGET 4242] ERROR:  relation \"public.child\" does not exist"}` + "\n")
+	if got := LastErrorLine(raw); got != death {
+		t.Fatalf("LastErrorLine() = %q, want the unrelated cause %q", got, death)
+	}
+
+	// The same block alone: whatever it reports, it is not the foreign key.
+	got := LastErrorLine([]byte(fkRestoreBlock + fkSummaryJSON + "\n"))
+	if strings.Contains(got, "foreign key constraint") || strings.Contains(got, "is not present in table") {
+		t.Fatalf("LastErrorLine() = %q, want no tolerated foreign-key line", got)
+	}
+}
+
+// TestLastErrorLine_StrictForeignKeyFailure is the counter-test: with
+// failOnForeignKeyViolation the run dies of the violation, no summary is
+// logged, and the cause must still name the constraint.
+func TestLastErrorLine_StrictForeignKeyFailure(t *testing.T) {
+	got := LastErrorLine([]byte(fkRestoreBlock))
+	if !strings.Contains(got, `violates foreign key constraint \"child_parent_fk\"`) &&
+		!strings.Contains(got, `violates foreign key constraint "child_parent_fk"`) {
+		t.Fatalf("LastErrorLine() = %q, want the constraint named", got)
+	}
+}
+
+// TestScanWorkerLogs_FindsForeignKeySummary: the follow path sees the summary
+// in the stream, so the exit-0 pass does not have to read the log again.
+func TestScanWorkerLogs_FindsForeignKeySummary(t *testing.T) {
+	raw := fkStamp + `{"error_severity":"INFO","message":"reported write_lsn 0/5000"}` + "\n" +
+		fkStamp + fkSummaryJSON + "\n"
+
+	scan, err := ScanWorkerLogs(strings.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scan.ForeignKeys == nil {
+		t.Fatal("the scan missed the foreign-key summary")
+	}
+	want := ForeignKeysViolated{NotValid: 2, NotCreated: 1, Report: fkReport}
+	if *scan.ForeignKeys != want {
+		t.Fatalf("scan.ForeignKeys = %+v, want %+v", *scan.ForeignKeys, want)
+	}
+
+	scan, err = ScanWorkerLogs(strings.NewReader(rawSpoolTail))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scan.ForeignKeys != nil {
+		t.Fatalf("scan.ForeignKeys = %+v, want none", *scan.ForeignKeys)
+	}
+}
+
+// fkNotCreated is the fork's report of one foreign key it left off the target,
+// with the pg_restore list name as it prints it: schema, table, constraint and
+// owner, space separated and unquoted. fkNotCreatedLog is the runner's JSON
+// line for it, whose envelope escapes the quotes around the report path.
+const (
+	fkNotCreated = ForeignKeyNotCreatedPrefix +
+		`fkv pt pt_parent_fk postgres, see "` + fkReport + `"`
+	fkNotCreatedLog = `{"error_severity":"ERROR","message":"` + ForeignKeyNotCreatedPrefix +
+		`fkv pt pt_parent_fk postgres, see \"` + fkReport + `\""}`
+)
+
+func TestForeignKeyNotCreatedLine(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			// Only the prefix is the fork's contract; the rest may be reworded.
+			name: "the report classifies at ERROR",
+			raw:  fkNotCreatedLog,
+			want: fkNotCreated,
+		},
+		{
+			name: "a mild line quoting the report does not classify",
+			raw:  strings.Replace(fkNotCreatedLog, `"ERROR"`, `"INFO"`, 1),
+			want: "",
+		},
+		{
+			name: "the prefix behind other text does not classify",
+			raw:  strings.Replace(fkNotCreatedLog, `"message":"`, `"message":"Failed to restore: `, 1),
+			want: "",
+		},
+		{
+			name: "the tolerated summary alone does not classify",
+			raw:  fkSummaryJSON,
+			want: "",
+		},
+		{
+			name: "a report outside the terminal window does not classify",
+			raw: fkNotCreatedLog + "\n" +
+				strings.Repeat(`{"error_severity":"INFO","message":"COPY progress"}`+"\n", permissionWindow),
+			want: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ForeignKeyNotCreatedLine([]byte(tc.raw)); got != tc.want {
+				t.Fatalf("ForeignKeyNotCreatedLine() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestForeignKeyNotCreatedSurvivesTheToleratedGuard: the strict report and the
+// tolerated summary arrive in the same tail, and the guard that silences the
+// pg_restore triple must leave the report as the attempt's cause.
+func TestForeignKeyNotCreatedSurvivesTheToleratedGuard(t *testing.T) {
+	raw := []byte(fkRestoreBlock + fkNotCreatedLog + "\n" + fkSummaryJSON + "\n")
+	if got := ForeignKeyNotCreatedLine(raw); got != fkNotCreated {
+		t.Fatalf("ForeignKeyNotCreatedLine() = %q, want the report", got)
+	}
+	if got := LastErrorLine(raw); got != fkNotCreated {
+		t.Fatalf("LastErrorLine() = %q, want the report", got)
+	}
+}

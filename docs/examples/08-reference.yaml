@@ -71,6 +71,7 @@ spec:
     useCopyBinary: true         # COPY BINARY with per-table fallback for unsafe types
     failFast: true              # abort on the first error instead of collecting
     deferIndexes: false         # build indexes after the whole copy; immutable
+    failOnForeignKeyViolation: false  # default: go on, and create a violated foreign key NOT VALID where PostgreSQL allows it
     # Sections to skip entirely; also: extensions, collations, dbProperties, ctidSplit.
     skip: [largeObjects, extensionComments, vacuum, analyze]
     filters:

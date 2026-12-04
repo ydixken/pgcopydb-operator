@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -32,10 +33,19 @@ import (
 // pg_restore database error survives later generic teardown summaries.
 // Raw and lower-severity pg_restore errors qualify only in the recent window.
 func LastErrorLine(raw []byte) string {
+	// A run whose foreign-key violations pgcopydb tolerated leaves pg_restore's
+	// error triple in the log and still exits 0, so those lines must not become
+	// the cause of a later, unrelated death.
+	_, tolerated := ViolatedForeignKeys(raw)
+	noCause := func(msg string) bool {
+		return strings.HasPrefix(msg, "Command was:") || foreignKeyDetailLine(msg) ||
+			(tolerated && strings.Contains(msg, "violates foreign key constraint"))
+	}
+
 	var last string
 	for line := range strings.Lines(string(raw)) {
 		e, ok := parseLogLine(line)
-		if ok && e.Message != "" && isErrorSeverity(e.Severity) && !strings.HasPrefix(e.Message, "Command was:") {
+		if ok && e.Message != "" && isErrorSeverity(e.Severity) && !noCause(e.Message) {
 			last = e.Message
 		}
 	}
@@ -47,12 +57,15 @@ func LastErrorLine(raw []byte) string {
 		if structured {
 			msg = e.Message
 		}
+		if noCause(msg) {
+			continue
+		}
 		if pgRestoreErrorLine(msg) {
 			actionable = msg
 			continue
 		}
 		if actionable != "" && structured && msg != "" && isErrorSeverity(e.Severity) &&
-			!strings.HasPrefix(msg, "Command was:") && !genericFailureSummary(msg) {
+			!genericFailureSummary(msg) {
 			actionable = msg
 		}
 	}
@@ -60,6 +73,13 @@ func LastErrorLine(raw []byte) string {
 		return actionable
 	}
 	return last
+}
+
+// foreignKeyDetailLine is PostgreSQL's DETAIL under a foreign-key violation.
+// The pg_restore error above it names the constraint and the statement, so
+// this line alone is never the better cause of an attempt's failure.
+func foreignKeyDetailLine(msg string) bool {
+	return strings.HasPrefix(msg, "DETAIL:") && strings.Contains(msg, " is not present in table ")
 }
 
 func pgRestoreErrorLine(line string) bool {
@@ -226,6 +246,86 @@ func LayoutRefusedLine(raw []byte) string {
 	})
 }
 
+// ForeignKeyNotCreatedPrefix is the prefix of the fork's report of one foreign
+// key it could not put on the target at all, logged at ERROR before the run
+// exits 122. The rest of the line is the pg_restore list name (schema, table,
+// constraint and owner, space separated) and the report path. The runner canary
+// asserts the bundled pgcopydb still prints it.
+const ForeignKeyNotCreatedPrefix = "Foreign key not created: "
+
+// ForeignKeyNotCreatedLine returns that report, or "". A retry on its own
+// changes nothing: the source still holds the rows that violate the key.
+func ForeignKeyNotCreatedLine(raw []byte) string {
+	return recentSevereLine(raw, func(msg string) bool {
+		return strings.HasPrefix(msg, ForeignKeyNotCreatedPrefix)
+	})
+}
+
+// ForeignKeysViolated is one run's summary of the foreign keys pgcopydb could
+// not create normally, because rows already on the target violate them.
+type ForeignKeysViolated struct {
+	// NotValid were created NOT VALID: on the target, enforcing new writes.
+	NotValid int32
+	// NotCreated are not on the target at all, because PostgreSQL refuses
+	// NOT VALID for them.
+	NotCreated int32
+	// Report is the file in the work directory that lists every one of them.
+	Report string
+}
+
+// violatedForeignKeysLine is the fork's summary, logged once per run and only
+// when it tolerated something (dump_restore.c). The literal behind the greedy
+// path group bounds it, so a path that contains a quote still reads whole.
+var violatedForeignKeysLine = regexp.MustCompile(
+	`Foreign keys violated by rows of the target: (\d+) created NOT VALID, (\d+) not created, see "(.*)"; fix those rows`)
+
+// violatedForeignKeys reads that summary off one log line, raw or JSON, with
+// or without a kubelet timestamp in front of it.
+func violatedForeignKeys(line string) (ForeignKeysViolated, bool) {
+	line = strings.TrimSpace(line)
+	if stamp, rest, ok := strings.Cut(line, " "); ok {
+		if _, err := time.Parse(time.RFC3339Nano, stamp); err == nil {
+			line = rest
+		}
+	}
+	if strings.HasPrefix(line, "{") {
+		// The quotes around the path are escaped in JSON, so the pattern must
+		// never run against the envelope.
+		e, ok := parseLogLine(line)
+		if !ok {
+			return ForeignKeysViolated{}, false
+		}
+		line = e.Message
+	}
+	mg := violatedForeignKeysLine.FindStringSubmatch(line)
+	if mg == nil {
+		return ForeignKeysViolated{}, false
+	}
+	notValid, err := strconv.ParseInt(mg[1], 10, 32)
+	if err != nil {
+		return ForeignKeysViolated{}, false
+	}
+	notCreated, err := strconv.ParseInt(mg[2], 10, 32)
+	if err != nil {
+		return ForeignKeysViolated{}, false
+	}
+	return ForeignKeysViolated{NotValid: int32(notValid), NotCreated: int32(notCreated), Report: mg[3]}, true
+}
+
+// ViolatedForeignKeys returns the last such summary in a log tail, or false.
+// The last one wins: a tail that holds two runs describes the target with the
+// newer of them. The counts are reported as logged, zeros included.
+func ViolatedForeignKeys(raw []byte) (ForeignKeysViolated, bool) {
+	var last ForeignKeysViolated
+	var found bool
+	for line := range strings.Lines(string(raw)) {
+		if fk, ok := violatedForeignKeys(line); ok {
+			last, found = fk, true
+		}
+	}
+	return last, found
+}
+
 // recentSevereLine returns the first severe line in the terminal window that
 // match accepts, or "".
 func recentSevereLine(raw []byte, match func(string) bool) string {
@@ -289,6 +389,7 @@ type WorkerLogScan struct {
 	SupervisorDeathAt *time.Time
 	FollowDoneAt      *time.Time
 	AllWorkersDoneAt  *time.Time
+	ForeignKeys       *ForeignKeysViolated
 }
 
 // ScanWorkerLogs scans timestamped pod logs and returns the markers and newest
@@ -305,6 +406,10 @@ func ScanWorkerLogs(raw io.Reader) (WorkerLogScan, error) {
 		if len(line) > 0 {
 			if strings.Contains(line, markerSentinelApply) || strings.Contains(line, markerAllStepsDone) {
 				scan.CloneDone = true
+			}
+			// Outside the timestamp branch below: the summary needs none.
+			if fk, ok := violatedForeignKeys(line); ok {
+				scan.ForeignKeys = &fk
 			}
 			if stamp, _, ok := strings.Cut(line, " "); ok {
 				if timestamp, parseErr := time.Parse(time.RFC3339Nano, stamp); parseErr == nil {

@@ -202,6 +202,11 @@ func buildJob(m *v1beta1.Migration, runnerImage string, attempt int32) (*batchv1
 			Name: "PGCOPYDB_APPLY_GROUP_TXNS", Value: fmt.Sprint(m.Spec.Follow.ApplyGroupTransactions),
 		})
 	}
+	// Only the worker restores post-data, where the foreign keys are created.
+	if m.Spec.Clone.FailOnForeignKeyViolation {
+		c := &job.Spec.Template.Spec.Containers[0]
+		c.Env = append(c.Env, corev1.EnvVar{Name: "PGCOPYDB_FAIL_ON_FK_VIOLATION", Value: "true"})
+	}
 	// An unset or sqlite mode sets nothing, so a sqlite Migration runs alike on an older runner.
 	if performanceMode(m) {
 		c := &job.Spec.Template.Spec.Containers[0]

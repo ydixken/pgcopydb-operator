@@ -114,6 +114,21 @@ spec:
                     description: failFast stops the whole run on the first failed
                       child (--fail-fast).
                     type: boolean
+                  failOnForeignKeyViolation:
+                    description: |-
+                      failOnForeignKeyViolation fails the run on the first foreign key that
+                      rows already on the target violate (PGCOPYDB_FAIL_ON_FK_VIOLATION).
+                      By default pgcopydb goes on and lists every such foreign key in
+                      schema/fkeys-violated.json on the work volume: one it can create
+                      NOT VALID stays on the target and the run succeeds, and one that
+                      PostgreSQL refuses NOT VALID for (a partitioned table before PostgreSQL
+                      18) is left off the target and ends the run with an error that a retry
+                      alone cannot fix, because the source still holds the rows that violate
+                      the key. Either way the operator sets the ForeignKeysViolated condition.
+                      Set this before the first attempt: a resume after a tolerated run passes
+                      anyway, because pgcopydb skips a constraint that already exists.
+                      See docs/operations/live-migration.md.
+                    type: boolean
                   filters:
                     description: filters is rendered to the pgcopydb --filters INI
                       file.
@@ -2402,6 +2417,40 @@ spec:
                   or spec.suspend stopped their worker.
                 format: int32
                 type: integer
+              foreignKeysViolated:
+                description: |-
+                  foreignKeysViolated records the foreign keys an attempt could not create
+                  normally. The operator never clears it, because a later attempt reports
+                  nothing while the constraints stay as that attempt left them.
+                properties:
+                  attempt:
+                    description: attempt is the worker attempt whose log reported
+                      these counts.
+                    format: int32
+                    type: integer
+                  notCreated:
+                    description: |-
+                      notCreated is how many it left out, because PostgreSQL refuses NOT VALID
+                      for them (a partitioned table before PostgreSQL 18). Those enforce
+                      nothing, and such a run ends in the ForeignKeyNotCreated failure.
+                    format: int32
+                    type: integer
+                  notValid:
+                    description: |-
+                      notValid is how many foreign keys the attempt created NOT VALID: they are
+                      on the target and enforce new writes, not the rows already there.
+                    format: int32
+                    type: integer
+                  observedAt:
+                    description: observedAt is when the operator read that attempt's
+                      summary.
+                    format: date-time
+                    type: string
+                  report:
+                    description: report is the file in the work volume where pgcopydb
+                      lists each of them.
+                    type: string
+                type: object
               jobName:
                 description: jobName is the current worker Job.
                 type: string
@@ -2913,6 +2962,21 @@ spec:
                     description: failFast stops the whole run on the first failed
                       child (--fail-fast).
                     type: boolean
+                  failOnForeignKeyViolation:
+                    description: |-
+                      failOnForeignKeyViolation fails the run on the first foreign key that
+                      rows already on the target violate (PGCOPYDB_FAIL_ON_FK_VIOLATION).
+                      By default pgcopydb goes on and lists every such foreign key in
+                      schema/fkeys-violated.json on the work volume: one it can create
+                      NOT VALID stays on the target and the run succeeds, and one that
+                      PostgreSQL refuses NOT VALID for (a partitioned table before PostgreSQL
+                      18) is left off the target and ends the run with an error that a retry
+                      alone cannot fix, because the source still holds the rows that violate
+                      the key. Either way the operator sets the ForeignKeysViolated condition.
+                      Set this before the first attempt: a resume after a tolerated run passes
+                      anyway, because pgcopydb skips a constraint that already exists.
+                      See docs/operations/live-migration.md.
+                    type: boolean
                   filters:
                     description: filters is rendered to the pgcopydb --filters INI
                       file.
@@ -5201,6 +5265,40 @@ spec:
                   or spec.suspend stopped their worker.
                 format: int32
                 type: integer
+              foreignKeysViolated:
+                description: |-
+                  foreignKeysViolated records the foreign keys an attempt could not create
+                  normally. The operator never clears it, because a later attempt reports
+                  nothing while the constraints stay as that attempt left them.
+                properties:
+                  attempt:
+                    description: attempt is the worker attempt whose log reported
+                      these counts.
+                    format: int32
+                    type: integer
+                  notCreated:
+                    description: |-
+                      notCreated is how many it left out, because PostgreSQL refuses NOT VALID
+                      for them (a partitioned table before PostgreSQL 18). Those enforce
+                      nothing, and such a run ends in the ForeignKeyNotCreated failure.
+                    format: int32
+                    type: integer
+                  notValid:
+                    description: |-
+                      notValid is how many foreign keys the attempt created NOT VALID: they are
+                      on the target and enforce new writes, not the rows already there.
+                    format: int32
+                    type: integer
+                  observedAt:
+                    description: observedAt is when the operator read that attempt's
+                      summary.
+                    format: date-time
+                    type: string
+                  report:
+                    description: report is the file in the work volume where pgcopydb
+                      lists each of them.
+                    type: string
+                type: object
               jobName:
                 description: jobName is the current worker Job.
                 type: string

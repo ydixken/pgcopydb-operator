@@ -311,6 +311,21 @@ type CloneOptions struct {
 	// +optional
 	DeferIndexes bool `json:"deferIndexes,omitempty"`
 
+	// failOnForeignKeyViolation fails the run on the first foreign key that
+	// rows already on the target violate (PGCOPYDB_FAIL_ON_FK_VIOLATION).
+	// By default pgcopydb goes on and lists every such foreign key in
+	// schema/fkeys-violated.json on the work volume: one it can create
+	// NOT VALID stays on the target and the run succeeds, and one that
+	// PostgreSQL refuses NOT VALID for (a partitioned table before PostgreSQL
+	// 18) is left off the target and ends the run with an error that a retry
+	// alone cannot fix, because the source still holds the rows that violate
+	// the key. Either way the operator sets the ForeignKeysViolated condition.
+	// Set this before the first attempt: a resume after a tolerated run passes
+	// anyway, because pgcopydb skips a constraint that already exists.
+	// See docs/operations/live-migration.md.
+	// +optional
+	FailOnForeignKeyViolation bool `json:"failOnForeignKeyViolation,omitempty"`
+
 	// skip lists base-copy sections to skip.
 	// +listType=set
 	// +optional
@@ -926,6 +941,10 @@ const (
 	ConditionFailed           = "Failed"
 	ConditionCommitsBlocked   = "CommitsBlocked"
 	ConditionRetryHeld        = "RetryHeld"
+	// ConditionForeignKeysViolated is True once an attempt reported foreign
+	// keys it could not create normally. Once True it stays True: a later
+	// quiet attempt is no repair (see ForeignKeysViolatedStatus).
+	ConditionForeignKeysViolated = "ForeignKeysViolated"
 )
 
 // CloneProgress carries how far the base copy has got. While the copy runs
@@ -1012,6 +1031,36 @@ type SnapshotHolderStatus struct {
 	Released bool `json:"released,omitempty"`
 }
 
+// ForeignKeysViolatedStatus records the foreign keys of one attempt that
+// pgcopydb could not create normally, because rows already on the target
+// violate them. It describes that attempt's log, not the target now: pgcopydb
+// appends to its report across attempts, and an attempt that finds such a
+// constraint already in place logs nothing, so a quiet attempt is no evidence
+// that the rows were fixed. The target itself answers, and nothing else does:
+//
+//	select conrelid::regclass, conname from pg_constraint
+//	where contype = 'f' and not convalidated;
+type ForeignKeysViolatedStatus struct {
+	// notValid is how many foreign keys the attempt created NOT VALID: they are
+	// on the target and enforce new writes, not the rows already there.
+	// +optional
+	NotValid int32 `json:"notValid,omitempty"`
+	// notCreated is how many it left out, because PostgreSQL refuses NOT VALID
+	// for them (a partitioned table before PostgreSQL 18). Those enforce
+	// nothing, and such a run ends in the ForeignKeyNotCreated failure.
+	// +optional
+	NotCreated int32 `json:"notCreated,omitempty"`
+	// attempt is the worker attempt whose log reported these counts.
+	// +optional
+	Attempt int32 `json:"attempt,omitempty"`
+	// report is the file in the work volume where pgcopydb lists each of them.
+	// +optional
+	Report string `json:"report,omitempty"`
+	// observedAt is when the operator read that attempt's summary.
+	// +optional
+	ObservedAt *metav1.Time `json:"observedAt,omitempty"`
+}
+
 // MigrationStatus is the observed state of a Migration.
 type MigrationStatus struct {
 	// observedGeneration is the .metadata.generation last reconciled.
@@ -1046,6 +1095,12 @@ type MigrationStatus struct {
 	// snapshotHolder records the holder Job of spec.follow.holdSnapshot.
 	// +optional
 	SnapshotHolder *SnapshotHolderStatus `json:"snapshotHolder,omitempty"`
+
+	// foreignKeysViolated records the foreign keys an attempt could not create
+	// normally. The operator never clears it, because a later attempt reports
+	// nothing while the constraints stay as that attempt left them.
+	// +optional
+	ForeignKeysViolated *ForeignKeysViolatedStatus `json:"foreignKeysViolated,omitempty"`
 
 	// progress reports base-copy progress.
 	// +optional

@@ -197,8 +197,8 @@ func nonWorkerJobs(m *v1beta1.Migration) map[string]func() (*batchv1.Job, error)
 		jobKindVerify:    func() (*batchv1.Job, error) { return buildVerifyJob(m, "img", "") },
 		jobKindCatalog:   func() (*batchv1.Job, error) { return buildCatalogJob(m, "img", "") },
 		"compare data":   func() (*batchv1.Job, error) { return buildCompareJob(m, "img", compareData) },
-		"compare schema": func() (*batchv1.Job, error) { return buildCompareJob(m, "img", compareSchema) },
-		"reown":          func() (*batchv1.Job, error) { return buildReownJob(m, "img") },
+		jobKindCompare:   func() (*batchv1.Job, error) { return buildCompareJob(m, "img", compareSchema) },
+		jobKindReown:     func() (*batchv1.Job, error) { return buildReownJob(m, "img") },
 		jobKindRehearsal: func() (*batchv1.Job, error) { return buildRehearsalJob(m, "img", 1) },
 	}
 }

@@ -319,6 +319,10 @@ func (r *MigrationReconciler) reconcile(ctx context.Context, req ctrl.Request) (
 				r.setCondition(m, v1beta1.ConditionCommitsBlocked, metav1.ConditionFalse, reasonWorkerSucceeded,
 					"the worker exited 0, so every commit it sent has returned")
 			}
+			// Before the split: both paths finish here, and the summary is
+			// logged where a clone creates the foreign keys, which with
+			// several WAL workers is after endpos, not at the base copy.
+			r.observeForeignKeys(ctx, m, job.Name)
 			if followEnabled(m) {
 				// Worker exit 0 in follow mode means endpos reached and
 				// sequences synced; Complete waits for slot cleanup.
@@ -565,6 +569,9 @@ func (r *MigrationReconciler) observeRunningJob(
 				!tablesEmptySeen(m) {
 				r.setCondition(m, v1beta1.ConditionCloneCompleted, metav1.ConditionFalse, reasonCloneMarkerSeen,
 					"pgcopydb logged clone completion; waiting for a confirming database sample")
+			}
+			if scan.ForeignKeys != nil {
+				r.applyForeignKeysViolated(m, *scan.ForeignKeys)
 			}
 		}
 		record("follow_log_fetch", started)
@@ -1206,6 +1213,12 @@ func (r *MigrationReconciler) handleFailedJob(ctx context.Context, m, base *v1be
 	if detail := truncate(pgcopydb.LastErrorLine([]byte(tail)), maxDetailLen); detail != "" {
 		reason += "; last error: " + detail
 	}
+	// An attempt that tolerated post-data and then died leaves those
+	// constraints on the target, and the next attempt does not repeat
+	// post-data. Absence in 200 lines proves nothing, so no False here.
+	if fk, ok := pgcopydb.ViolatedForeignKeys([]byte(tail)); ok {
+		r.applyForeignKeysViolated(m, fk)
+	}
 
 	// Each cause below fails every retry alike, so the budget only delays the verdict:
 	// a right revoked mid-run or a source SELECT the preflight cannot probe, a full
@@ -1244,6 +1257,17 @@ func (r *MigrationReconciler) handleFailedJob(ctx context.Context, m, base *v1be
 			terminal, what = reasonSnapshotLost, "a lost copy snapshot"
 			r.markHolderLost(m, "the worker could not import the held snapshot")
 		}
+	}
+	// Last in the chain: a lost snapshot is a cause a start-over does fix, so
+	// it wins when both lines sit in one tail. This one claims the verdict
+	// only once nothing recoverable matched.
+	if line == "" {
+		terminal, what, line = reasonForeignKeyNotCreated, "a foreign key the target's own rows refuse",
+			pgcopydb.ForeignKeyNotCreatedLine([]byte(tail))
+		remedy = "; the report names the constraint: fix the rows on the target and create it by hand," +
+			" fix them on the source so the next migration copies clean data," +
+			" or migrate to PostgreSQL 18 or later, where the server accepts NOT VALID on a partitioned table." +
+			" Starting over copies the same rows again"
 	}
 	startOver := line != "" && terminal == reasonSnapshotLost && m.Spec.Clone.DropIfExists
 	if line != "" && !startOver {

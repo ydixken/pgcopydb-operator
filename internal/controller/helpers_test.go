@@ -242,6 +242,8 @@ const (
 	jobKindRehearsal = "rehearsal"
 	jobKindGate      = "retry gate"
 	jobKindCatalog   = "catalog"
+	jobKindCompare   = "compare schema"
+	jobKindReown     = "reown"
 )
 
 // The worker default must not leak onto the other Jobs. buildJob, cleanup,
