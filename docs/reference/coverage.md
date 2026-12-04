@@ -31,6 +31,7 @@ This page maps every `pgcopydb clone` and `pgcopydb follow` option (pgcopydb 0.1
 | `--skip-analyze` | `spec.clone.skip: analyze` | |
 | `--skip-db-properties` | `spec.clone.skip: dbProperties` | |
 | `--skip-split-by-ctid` | `spec.clone.skip: ctidSplit` | |
+| `--skip-fk-validation` | `spec.clone.skip: foreignKeyValidation` | Fork-only, and the one skip that leaves its section copied: post-data creates every foreign key `NOT VALID` instead of scanning the copied rows. Preflight probes the runner for the flag. See [Skipping foreign key validation](../operations/performance.md#skipping-foreign-key-validation). |
 | `--requirements` | not exposed | Needs a file produced by `pgcopydb list extensions --requirements --json`, which has no declarative form in the spec. |
 | `--filters` | `spec.clone.filters` | Rendered to the INI, mounted from an operator-owned ConfigMap. The field covers all eight filter sections. |
 | `--fail-fast` | `spec.clone.failFast` | |

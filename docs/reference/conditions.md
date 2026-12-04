@@ -75,10 +75,10 @@ Zero on both counts is the unknown answer, not the tail, so the phase stays wher
 
 We named each type for what `True` means.
 Eight are normal-true: True is the desired state.
-Five are abnormal-true: True reports a problem.
+Six are abnormal-true: True reports a problem.
 `Failed` means the migration ended in failure.
 `CommitsBlocked`, `RetryHeld`, and `CutoverStalled` report a wait that clears once its cause is gone.
-`ForeignKeysViolated` reports a target that stays as it is until you fix it.
+`ForeignKeysViolated` and `ForeignKeysUnvalidated` report a target that stays as it is until you act on it.
 
 | Type | Polarity | True means |
 |---|---|---|
@@ -95,6 +95,7 @@ Five are abnormal-true: True reports a problem.
 | `CommitsBlocked` | abnormal-true | Two progress samples in a row found a target session of the migration role whose commit waits for a synchronous standby. That wait is 30 seconds or more. The condition is present from the first sample on. |
 | `RetryHeld` | abnormal-true | The [retry gate](../operations/lifecycle.md#the-retry-gate) holds the next attempt. The condition is present from the first retry or resume on. |
 | `ForeignKeysViolated` | abnormal-true | Rows of the target violate a foreign key of the source. pgcopydb created that foreign key `NOT VALID`, and the run can still succeed. Or PostgreSQL refused `NOT VALID` for it, and then the attempt fails with `ForeignKeyNotCreated`. True stays, because a later attempt reports nothing about a foreign key that is already on the target. |
+| `ForeignKeysUnvalidated` | abnormal-true | `spec.clone.skip: [foreignKeyValidation]` asked for the foreign keys without the validation scan, and an attempt reported what it left. True stays, because no attempt runs that scan later, so none can clear it. The condition is absent on a Migration without the entry, and that absence reads as "not requested". Thus a dashboard shows this tile for the Migrations that asked for the mode, and for no others. |
 
 ## Reasons
 
@@ -156,6 +157,8 @@ This table lists every reason that the controller sets, spelled exactly as it ap
 | `RetryHeld` | `False` | `MigrationFailed` | The Migration failed instead of retrying. |
 | `ForeignKeysViolated` | `True` | `TargetRowsViolate` | An attempt reported foreign keys that rows of the target violate. The message gives the counts, the report file on the work volume, and the fix for each outcome. `status.foreignKeysViolated` keeps the attempt that reported the counts. The reason stays. See [Foreign keys that the target violates](../operations/live-migration.md#foreign-keys-that-the-target-violates). |
 | `ForeignKeysViolated` | `False` | `NoViolationReported` | The attempt's log holds no such summary. This reports the log, not the target: an attempt that finds such a foreign key already on the target logs nothing. |
+| `ForeignKeysUnvalidated` | `True` | `ForeignKeyValidationSkipped` | An attempt created foreign keys without the validation scan. The message gives the counts, the report file on the work volume, and the statement that finishes each one. `status.foreignKeysUnvalidated` keeps the attempt that reported the counts. The reason stays. See [Unvalidated foreign keys on the target](../troubleshooting.md#unvalidated-foreign-keys-on-the-target). |
+| `ForeignKeysUnvalidated` | `False` | `NoUnvalidatedReported` | The attempt's log holds no such summary, which pgcopydb writes whenever the mode left a foreign key `NOT VALID`, a resume included. This reports the log, not the catalog: read `pg_constraint` on the target to be sure. A runner without `--skip-fk-validation` never gets this far, because preflight refuses it. |
 | `Failed` | `True` | `InvalidSpec` | Spec validation failed. A retry cannot help (source and target are immutable, except `target.synchronousCommit`). |
 | `Failed` | `True` | `PreflightFailed` | The preflight failed before any data moved. |
 | `Failed` | `True` | `BackoffLimitExceeded` | The Migration has no retry budget left: `backoffLimit` + 1 counted attempts. Attempts that the retry gate exempted (`status.exemptAttempts`) do not count. The message reads `retry budget exhausted after N attempts (M exempt)`, followed by the last failed attempt's error when the gate recorded one. |

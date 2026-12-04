@@ -343,6 +343,41 @@ Weigh these before you set it:
    With `clone.allDatabases`, pgcopydb copies large objects after every index build, with or without the field.
    Thus the field changes nothing there.
 
+## Skipping foreign key validation
+
+`spec.clone.skip: [foreignKeyValidation]` passes `--skip-fk-validation`: post-data creates every foreign key `NOT VALID`.
+It cannot be combined with `clone.failOnForeignKeyViolation: true`, and admission says so.
+PostgreSQL then adds the constraint without a scan over the rows that are already on the target.
+Without the entry, each foreign key costs one pass over the referencing table and one index probe per row into the referenced table.
+[Foreign keys without the validation scan](../configuration.md#foreign-keys-without-the-validation-scan) covers the field and the preflight probe that refuses a runner without the flag.
+Weigh these before you set it:
+
+1. The saving grows with the rows under foreign keys, not with the number of foreign keys.
+   A schema with few keys over large tables saves hours.
+   A schema with many keys over small tables saves little, and post-data is short anyway.
+1. The scan does not disappear, it moves.
+   You run `ALTER TABLE ... VALIDATE CONSTRAINT` later, and it reads the same rows.
+   It takes `SHARE UPDATE EXCLUSIVE` on the table and `ROW SHARE` on the referenced table, so reads and writes go on while it runs.
+   This is the whole point: the same work, outside the window where nothing else can happen.
+1. With `spec.follow.enabled`, post-data runs at cutover, so the scan sits inside the write-downtime window.
+   This is where the entry pays most.
+   Without follow, it shortens the clone instead.
+1. A partitioned table on PostgreSQL 13 to 17 does not profit.
+   Those servers refuse `NOT VALID` for it, so pgcopydb creates that foreign key with its scan.
+   `status.foreignKeysUnvalidated.validated` counts those.
+   From PostgreSQL 18 on the refusal is gone, so do not promise the saving without the target's major version.
+1. The target enforces new writes from the moment the constraint exists, and nothing else.
+   A copied row that does not hold stays, and no error reports it.
+   The source enforced the same keys, so an unfiltered copy holds.
+   A copy that `clone.filters` narrows does not.
+   A filter that drops a referenced table, or its rows, leaves the referencing rows without a parent.
+   `NOT VALID` hides that until the later validation fails.
+1. `pgcopydb compare schema` cannot read foreign keys, so `Verified` says nothing about them.
+   The `ForeignKeysUnvalidated` condition is the only signal, and it reports a worker log, not the catalog.
+   `status.foreignKeysUnvalidated.notValid` counts what stands on the target, a resume included.
+   `validated` counts one attempt's own work, so a resume reports zero for what it inherited.
+   [Unvalidated foreign keys on the target](../troubleshooting.md#unvalidated-foreign-keys-on-the-target) has the query that answers for the target itself.
+
 ## Binary COPY
 
 `clone.useCopyBinary` sends `COPY WITH (FORMAT BINARY)`, and it is on by default.

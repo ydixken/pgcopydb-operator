@@ -431,6 +431,7 @@ The rows that violate the foreign key came from the source, which still holds th
 > Or migrate to a target on PostgreSQL 18 or later, which accepts the foreign key `NOT VALID`.
 
 [`spec.clone.failOnForeignKeyViolation`](../configuration.md#foreign-keys-that-the-target-violates) makes the run fail on such a foreign key instead.
+Admission rejects it beside [`clone.skip: [foreignKeyValidation]`](../configuration.md#foreign-keys-without-the-validation-scan): that entry refuses the scan this field reacts to.
 pgcopydb then names the rows in its own error.
 Set the field before the first attempt.
 A resume after a tolerated run passes again, because pgcopydb does not create a constraint that is already on the target.

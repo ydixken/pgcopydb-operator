@@ -72,8 +72,13 @@ spec:
     failFast: true              # abort on the first error instead of collecting
     deferIndexes: false         # build indexes after the whole copy; immutable
     failOnForeignKeyViolation: false  # default: go on, and create a violated foreign key NOT VALID where PostgreSQL allows it
+    # true is rejected beside the foreignKeyValidation skip below: that entry
+    # refuses the scan this field reacts to. Pick the scan, or pick the speed.
     # Sections to skip entirely; also: extensions, collations, dbProperties, ctidSplit.
-    skip: [largeObjects, extensionComments, vacuum, analyze]
+    # foreignKeyValidation skips no section: it creates every foreign key NOT VALID,
+    # so post-data never scans the copied rows. Validate them after the migration.
+    # Preflight refuses a runner whose pgcopydb lacks --skip-fk-validation.
+    skip: [largeObjects, extensionComments, vacuum, analyze, foreignKeyValidation]
     filters:
       # The include-only and exclude families conflict; admission rejects
       # includeOnlyTables with excludeTables/excludeSchemas, and the
