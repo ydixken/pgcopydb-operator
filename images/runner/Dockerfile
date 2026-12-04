@@ -12,7 +12,7 @@
 # it would copy an amd64 ELF into the arm64 image, and the canary cannot catch
 # that because binfmt runs the amd64 binary natively on the build host.
 # renovate: datasource=docker depName=ghcr.io/ydixken/pgcopydb-operator/pgcopydb-builder
-FROM ghcr.io/ydixken/pgcopydb-operator/pgcopydb-builder:85d487d1cc0720b8a0acb59dcff36129e3881e58@sha256:be39f753a553af8a478ce77cd5c9c59e975f974eff4c9a86b82c72489cdb3a36 AS pgcopydb
+FROM ghcr.io/ydixken/pgcopydb-operator/pgcopydb-builder:9dce9c85bd937ec703fa1d193f53cd8a286ae5f2@sha256:68ac4e46a5e2a3bc5badebd861d4cfd3fea5ad0502707ab76d267c00d0c718be AS pgcopydb
 
 # Pinned by tag and digest; Renovate's dockerfile manager bumps this line.
 # renovate: datasource=docker depName=debian

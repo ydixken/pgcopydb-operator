@@ -15,7 +15,7 @@ Stock pgcopydb 0.18 cannot report progress: `pgcopydb list progress` always fail
 The operator needs that command, so this image `COPY --from`s the binary out of [images/pgcopydb-builder](../pgcopydb-builder/README.md), which compiles it from [ydixken/pgcopydb](https://github.com/ydixken/pgcopydb) branch `v0.18-fixes`, pinned to commit [`9dce9c85bd937ec703fa1d193f53cd8a286ae5f2`](https://github.com/ydixken/pgcopydb/commit/9dce9c85bd937ec703fa1d193f53cd8a286ae5f2).
 The version string is `0.18.396.g9dce9c8`, derived from `git describe` (`v0.18-396-g9dce9c8`) by removing the leading `v` and replacing dashes with dots; the build canary and release smoke test both assert it.
 The Git distance from upstream v0.18 is three hundred and ninety-six commits, including merge commits.
-The runner pins the builder's multi-platform index `sha256:be39f753a553af8a478ce77cd5c9c59e975f974eff4c9a86b82c72489cdb3a36`, published by [builder run `47365542039`](https://github.com/ydixken/pgcopydb-operator/actions/runs/47365542039).
+The runner pins the builder's multi-platform index `sha256:68ac4e46a5e2a3bc5badebd861d4cfd3fea5ad0502707ab76d267c00d0c718be`, published by [builder run `47429769176`](https://github.com/ydixken/pgcopydb-operator/actions/runs/47429769176).
 
 The five patches inherited from `e37d2bd` are:
 
