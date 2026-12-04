@@ -9,11 +9,14 @@
 # renovate: datasource=docker depName=debian
 FROM debian:trixie-slim@sha256:d7e12182ce18b85b93007c1dedf31f2d29e01ccf3182cc4017c709b6259bc132 AS build
 
-# ydixken/pgcopydb#57 creates a foreign key that rows of the target violate
-# NOT VALID and reports it in schema/fkeys-violated.json, rather than failing
-# post-data after the whole copy. Keeps #55's raw spool resend tests, #51's
-# performance mode, which --follow-mode selects: receive writes a raw spool,
-# and one worker applies from it in commit order. Keeps #54's reply when receive reads a new endpos, #50's every transaction
+# ydixken/pgcopydb#58 finishes #57's foreign key violation handling: only
+# 42809 falls through to "not created", every other SQLSTATE fails the run, a
+# key no pass created exits 122, and the verdict comes from the target rather
+# than the report. Keeps #57's NOT VALID creation and
+# schema/fkeys-violated.json, #55's raw spool resend tests, #51's performance
+# mode, which --follow-mode selects: receive writes a raw spool, and one
+# worker applies from it in commit order. Keeps #54's reply when receive
+# reads a new endpos, #50's every transaction
 # in stream apply --target -, #49's BEGIN that pgoutput sends at 0/0, #48's
 # UPDATE and DELETE on the named table only, #47's apply statement cache,
 # #45's own publications off the target, #44's --wal-workers, #43's statement
@@ -25,10 +28,10 @@ FROM debian:trixie-slim@sha256:d7e12182ce18b85b93007c1dedf31f2d29e01ccf3182cc401
 # #14, #12, #11, #9.
 
 # These two move together: the version is what `git describe` prints for the
-# sha (v0.18-363-g7e51038, dashes become dots). GIT-VERSION-GEN reads VERSION
+# sha (v0.18-379-g85d487d, dashes become dots). GIT-VERSION-GEN reads VERSION
 # from the environment because a tarball has no .git to describe.
-ARG PGCOPYDB_SHA=7e510383d9785b949eccad737109ea997eb0ed7c
-ARG PGCOPYDB_VERSION=0.18.363.g7e51038
+ARG PGCOPYDB_SHA=85d487d1cc0720b8a0acb59dcff36129e3881e58
+ARG PGCOPYDB_VERSION=0.18.379.g85d487d
 
 # DL3008: apt versions deliberately float within their majors; the version
 # canary in the final stage fails the build on a major drift.

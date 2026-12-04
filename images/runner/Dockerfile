@@ -12,7 +12,7 @@
 # it would copy an amd64 ELF into the arm64 image, and the canary cannot catch
 # that because binfmt runs the amd64 binary natively on the build host.
 # renovate: datasource=docker depName=ghcr.io/ydixken/pgcopydb-operator/pgcopydb-builder
-FROM ghcr.io/ydixken/pgcopydb-operator/pgcopydb-builder:7e510383d9785b949eccad737109ea997eb0ed7c@sha256:615be0955eba25967dc703583e167a636ab3253cd9646e09b3e4098995912e7c AS pgcopydb
+FROM ghcr.io/ydixken/pgcopydb-operator/pgcopydb-builder:85d487d1cc0720b8a0acb59dcff36129e3881e58@sha256:be39f753a553af8a478ce77cd5c9c59e975f974eff4c9a86b82c72489cdb3a36 AS pgcopydb
 
 # Pinned by tag and digest; Renovate's dockerfile manager bumps this line.
 # renovate: datasource=docker depName=debian
@@ -80,7 +80,7 @@ ENV PATH=/opt/pgtools:$PATH
 # Run the worker, credential escaping, and sampler timeout after purging so
 # a missing runtime capability fails the image build.
 RUN set -eux; \
-    pgcopydb --version | grep -qF '0.18.363.g7e51038'; \
+    pgcopydb --version | grep -qF '0.18.379.g85d487d'; \
     pgcopydb clone --help 2>&1 | grep -F -- '--defer-indexes' | grep -qF 'Build indexes once all table data is copied'; \
     pgcopydb clone --help 2>&1 | grep -qF -- '--wal-workers'; \
     pgcopydb clone --help 2>&1 | grep -qF -- '--follow-mode'; \
@@ -91,6 +91,9 @@ RUN set -eux; \
     grep -qF 'Refusing the work directory: ' /usr/local/lib/pgcopydb/pgcopydb; \
     # A violated foreign key is created NOT VALID and reported in this file.
     grep -qF 'fkeys-violated.json' /usr/local/lib/pgcopydb/pgcopydb; \
+    # A foreign key no pass created has no flag either, and the operator reads
+    # it by this prefix to fail the run with ForeignKeyNotCreated.
+    grep -qF 'Foreign key not created: ' /usr/local/lib/pgcopydb/pgcopydb; \
     pg_dump --version | grep -qE ' 18\.'; \
     pg_restore --version | grep -qE ' 18\.'; \
     psql --version | grep -qE ' 18\.'; \
