@@ -1,0 +1,25 @@
+pg_control version number:            1700
+Catalog version number:               202406281
+Database system identifier:           7000000000000000002
+Database cluster state:               in production
+Latest checkpoint location:           2/34560100
+Latest checkpoint's REDO location:    2/34560010
+Latest checkpoint's REDO WAL file:    000000030000000200000034
+Latest checkpoint's TimeLineID:       3
+max_connections setting:              125
+max_worker_processes setting:         16
+max_wal_senders setting:              12
+max_prepared_xacts setting:           4
+max_locks_per_xact setting:           80
+Maximum data alignment:               8
+Database block size:                  8192
+Blocks per segment of large relation: 131072
+WAL block size:                       8192
+Bytes per WAL segment:                16777216
+Maximum length of identifiers:        64
+Maximum columns in an index:          32
+Maximum size of a TOAST chunk:        1996
+Size of a large-object chunk:         2048
+Date/time type storage:               64-bit integers
+Float8 argument passing:              by value
+Data page checksum version:           1
