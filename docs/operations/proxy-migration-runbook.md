@@ -22,12 +22,15 @@ The steps use these names:
 - The session id is `move-01`.
 - The source cluster uses these names:
     - The namespace is `billing`.
-    - The claim is `billing-source-data`.
+    - The claim of the data volume is `billing-source-data`.
+    - The claim of the WAL volume is `billing-source-wal`.
     - The session Secret of the sender is `move-01-sender`.
 - The target cluster uses these names:
     - The namespace is `billing`.
-    - The claim is `billing-target-data`.
+    - The claim of the data volume is `billing-target-data`.
+    - The claim of the WAL volume is `billing-target-wal`.
     - The session Secret of the receiver is `move-01-receiver`.
+- On the two sides, the data directory is `pg17` in the data volume, and the WAL directory is `pg17_wal` in the WAL volume.
 - The relay install uses these names:
     - The namespace is `pgcopydb-system`.
     - The session Secret of the relay is `move-01-relay`.
@@ -63,25 +66,57 @@ Do these checks some days before the date.
     ```
 
     Each target claim must be as large as its source claim or larger.
-    Use the same volume `name` for the same volume on the two sides.
+    An instance has a data volume, `pgdata`.
+    If its WAL is not in `pg_wal` in the data directory, it also has a WAL volume, `pgwal`.
 
-4. Find the uid that owns the database files.
+4. Find the PostgreSQL directory in each volume, while the database runs.
+   Replace `<source-pod>` with the name of the pod of the source database.
+
+    ```sh
+    kubectl -n billing exec <source-pod> -- psql -Atc 'SHOW data_directory'
+    ```
+
+    The command prints the path of the data directory in the pod.
+    Replace `<data-directory>` in the next command with that path.
+
+    ```sh
+    kubectl -n billing exec <source-pod> -- ls -ld <data-directory>/pg_wal
+    ```
+
+    If `pg_wal` is a symbolic link, the output shows the path of the WAL directory, and the instance has a WAL volume.
+    If `pg_wal` is a directory, do not set `pgwal` for this instance.
+    `directory` of a volume is the path without the mount path of that volume in the pod, for example `pg17`.
+    Do these checks for the source and for every target instance.
+    The directory names can be different on the two sides.
+
+5. Find the uid that owns the database files.
    `spec.proxy.runAsUser` must be this uid.
    The default of this field is `26`.
 
-5. Search the source volumes for symbolic links.
-   Examples are a symbolic link for a tablespace and a symbolic link for the WAL directory.
-   The sender stops at a symbolic link.
-   Add a `manual.exclude` pattern for each symbolic link.
-   Plan how you create each symbolic link again on the target.
+6. Search the data directory of the source for symbolic links.
 
-6. Decide the relay address together with the person who operates the relay.
+    ```sh
+    kubectl -n billing exec <source-pod> -- find <data-directory> -type l
+    ```
+
+    The sender does not copy the entry `pg_wal`, so a symbolic link `pg_wal` is not a problem.
+    The sender stops at any other symbolic link, for example a symbolic link for a tablespace.
+    The copy does not contain a tablespace that is on a different volume.
+    Add a `manual.exclude` pattern for each of these symbolic links.
+    The pattern is relative to the data directory, for example `pgdata:pg_tblspc/*`.
+    Plan how you create each excluded symbolic link again on the target.
+
+7. If a target instance has a WAL volume, record the path that its symbolic link `pg_wal` shows.
+   A writer does not create, change or delete this symbolic link.
+   PostgreSQL does not start on the target without it.
+
+8. Decide the relay address together with the person who operates the relay.
    Check that the source cluster and the target cluster can connect to that address on its port.
 
-7. Decide the time of the downtime together with the persons who must accept that time.
+9. Decide the time of the downtime together with the persons who must accept that time.
    The two databases stay stopped during the full copy.
 
-8. Find out if the namespace of the source or of the target has a memory quota.
+10. Find out if the namespace of the source or of the target has a memory quota.
 
     ```sh
     kubectl -n billing get resourcequotas
@@ -99,21 +134,22 @@ Do these checks some days before the date.
 
 1. Stop the source database with the procedure of your platform.
    Do a clean stop, so that the files are consistent.
+   The sender reads `global/pg_control` and refuses a source database that did not stop cleanly.
 
 2. Stop the target database with the procedure of your platform.
 
-3. Check that no pod uses the source claim.
+3. Check that no pod uses the source claims.
 
     ```sh
-    kubectl -n billing describe persistentvolumeclaim billing-source-data
+    kubectl -n billing describe persistentvolumeclaim billing-source-data billing-source-wal
     ```
 
-    The line `Used By` shows `<none>`.
+    For each claim, the line `Used By` shows `<none>`.
 
-4. Do the same check for every target claim.
+4. Do the same check for the claims of every target instance.
 
     ```sh
-    kubectl -n billing describe persistentvolumeclaim billing-target-data
+    kubectl -n billing describe persistentvolumeclaim billing-target-data billing-target-wal
     ```
 
 > [!caution]
@@ -124,22 +160,31 @@ Do these checks some days before the date.
 
 ## Empty the target volumes
 
-A writer refuses a volume that contains a file of the copy.
 A writer does not delete a file.
-A file on the target that is not in the source stays on the target.
+A file in the data directory of the target that is not in the source stays there.
 That file becomes a part of the target database.
-Therefore, each target volume must be empty before the copy starts.
+A WAL file from the time before the copy can change what PostgreSQL does when it starts.
+Therefore, the data directory and the WAL directory of each target instance must be empty before the copy starts.
 
-1. Empty each target volume with the procedure of your platform.
-   Keep the root of the volume.
+1. Empty the data directory and the WAL directory of each target instance with the procedure of your platform.
+   Keep the two directories.
+   If the instance has a WAL volume, keep the symbolic link `pg_wal` in its data directory.
 
-2. You get the proof in [the next section](#create-the-three-migrations), when the sender connects.
-   Each writer then searches its volumes for every file of the copy.
-   If a writer finds one of these files, the receiver and the sender fail.
-   `status.proxy.lastError` then contains `exists in`.
+2. If the root of a data volume contains a directory `.pgcopydb-proxy` from an earlier copy, delete that directory.
 
-A directory `lost+found` on the target can stay.
-Exclude this directory on the sender with the pattern `pgdata:lost+found`.
+3. You get the proof in [the next section](#create-the-three-migrations), when the sender connects.
+   Each writer then does these checks:
+
+    - The root of the data volume contains no directory `.pgcopydb-proxy`.
+    - The WAL directory is empty.
+    - No file of the copy exists in the two directories.
+
+    If one check fails, the receiver and the sender fail.
+    `status.proxy.lastError` then contains `must be pruned`.
+    [A writer refuses the target](../troubleshooting.md#a-writer-refuses-the-target) lists each message.
+
+A directory `lost+found` in the root of a volume can stay.
+The copy uses only the two directories, so this directory needs no `manual.exclude` pattern.
 
 ## Create the three Migrations
 
@@ -217,8 +262,11 @@ Therefore, the sender must start last.
           instances:
             - name: a
               volumes:
-                - {name: pgdata, claimName: billing-target-data}
+                pgdata: {claimName: billing-target-data, directory: pg17}
+                pgwal: {claimName: billing-target-wal, directory: pg17_wal}
     ```
+
+    Do not set `pgwal` for an instance that has its WAL in `pg_wal` in the data directory.
 
     ```sh
     kubectl apply -f docs/examples/13-proxy-receiver.yaml
@@ -256,10 +304,17 @@ Therefore, the sender must start last.
           chunkSize: 64Mi
         manual:
           volumes:
-            - {name: pgdata, claimName: billing-source-data}
+            pgdata: {claimName: billing-source-data, directory: pg17}
+            pgwal: {claimName: billing-source-wal, directory: pg17_wal}
           exclude:
-            - "pgdata:lost+found"
+            - "pgdata:postmaster.opts"
     ```
+
+    Do not set `pgwal` if the source has its WAL in `pg_wal` in the data directory.
+    From the WAL directory, the sender copies the REDO segment of the latest checkpoint, each later WAL segment file, and each `*.history` file.
+    The REDO segment is the WAL segment file that contains the position from which PostgreSQL reads the WAL when it starts.
+    The sender reads this position from `global/pg_control`, so the YAML does not name the file.
+    `manual.walFiles: all` copies the full WAL directory.
 
     ```sh
     kubectl apply -f docs/examples/12-proxy-sender.yaml
@@ -268,7 +323,18 @@ Therefore, the sender must start last.
 
     The phase becomes `Cloning`.
 
-5. Check that the relay pairs the two sides.
+5. Check what the sender read from `global/pg_control`.
+
+    ```sh
+    kubectl -n billing get migration billing-source \
+      -o jsonpath='{.status.proxy.clusterState}{" "}{.status.proxy.systemIdentifier}{"\n"}'
+    ```
+
+    The command prints the cluster state and the system identifier of the source database.
+    The cluster state is `shut down` for a primary and `shut down in recovery` for a standby.
+    If the phase becomes `Failed`, read [The sender refuses the source](../troubleshooting.md#the-sender-refuses-the-source).
+
+6. Check that the relay pairs the two sides.
 
     ```sh
     kubectl -n pgcopydb-system get migration billing-relay \
@@ -283,7 +349,7 @@ The values of the two sides must agree:
 - `session.id` is the same on the three Migrations.
 - A side with `link.mode: dial` needs `mode: listen` on its leg of the relay.
 - `transfer.channels` of the relay must not be less than `transfer.channels` of the sender.
-- A volume has the same `name` on the sender and in every instance of the receiver.
+- `directory` of a volume can be different on the sender and in each instance of the receiver.
 
 ## Watch the progress
 
@@ -302,6 +368,9 @@ The receiver has these steps:
 - `attest`
 - `commit`
 - `done`
+
+`status.proxy.systemIdentifier` and `status.proxy.clusterState` of the receiver show the values of the source database.
+The receiver has them after it gets the list of files from the sender.
 
 The log of the receive Job shows the same data as JSON lines:
 
@@ -331,7 +400,8 @@ The phase `Completed` on the receiver and on the sender proves these facts:
 - Every writer read every file from its volume again.
   Each chunk agreed with the record of its writer.
 - The source files had the same size and the same modification time at the end as at the start.
-- Every writer moved the files that `manual.hold` names into position.
+- Every writer moved `global/pg_control` and `PG_VERSION` into position.
+  Before that step, PostgreSQL cannot start on the target.
 
 `Completed` does not prove that these statements are true:
 
@@ -363,10 +433,15 @@ The operator does not start the target database.
 2. Create each excluded symbolic link again with the tools of your platform.
    Adjust the configuration files for the target with the tools of your platform.
 
-3. Start the target database with the procedure of your platform.
+3. For each target instance that has a WAL volume, check the symbolic link `pg_wal` in its data directory.
+   The symbolic link must show the WAL directory of that instance.
+   If the symbolic link is not there, create it with the tools of your platform.
+   The writer did not create it.
+
+4. Start the target database with the procedure of your platform.
    Do not let a client connect to the target database before the end of the checks.
 
-The directory `.pgcopydb-proxy` stays in the root of the first volume of each instance.
+The directory `.pgcopydb-proxy` stays in the root of the data volume of each instance, outside the data directory.
 This directory contains the record of the copy.
 When you accept the copy, delete this directory.
 

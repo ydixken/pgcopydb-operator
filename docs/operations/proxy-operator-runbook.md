@@ -196,11 +196,21 @@ The operator writes these fields of `status.proxy`:
 | `step` | sender, receiver | This field shows the step of the last progress line. |
 | `bytesTotal`, `bytesDone` | sender, receiver | These fields show the bytes of the copy, and the bytes that every writer acknowledged. |
 | `chunksTotal`, `chunksDone` | sender, receiver | These fields show the chunks of the copy, and the chunks that every writer acknowledged. A chunk is one piece of a file. |
+| `systemIdentifier` | sender, receiver | This field shows the system identifier of the source database, from `global/pg_control`. |
+| `clusterState` | sender, receiver | This field shows the cluster state of the source database: `shut down` or `shut down in recovery`. |
 | `peers` | relay | This field contains `connected` for the sender leg and for the receiver leg. |
 | `bytesDone` | relay | This field shows the bytes that the relay process forwarded to the receiver. |
 | `lastError` | all | This field shows the last error, or the cause if a pod cannot start. |
 
-The steps of a sender are `send` and `verify`.
+A sender has these steps:
+
+- `walk`
+- `send`
+- `verify`
+
+The sender writes the `walk` line after it reads the source volumes and before its peer connects.
+So a sender Migration shows `systemIdentifier` and `clusterState` while it waits for the receiver.
+A receiver shows these two fields after it gets the list of files from the sender.
 A receiver has these steps:
 
 - `ready`
@@ -250,7 +260,10 @@ A progress line has these fields:
 - `chunksDone`
 - `bytesTotal`
 - `bytesDone`
+- `systemIdentifier`
+- `clusterState`
 
+A line of a writer Job does not have the last two fields.
 An `attempt` larger than 1 shows that the Job connected again after an interruption.
 
 The relay writes a journal for each session.
@@ -340,6 +353,27 @@ A Job also fails when an attempt fails later than 24 hours after the start of th
 A Job that waits at the relay for its peer has no time limit.
 In that case, create the Migration of that side again in the same way.
 
+### The send Job refuses the source
+
+The sender reads `global/pg_control` and the WAL directory before it connects.
+If a check fails, the send Job fails at once, and no file goes to the target.
+The sender Migration gets the phase `Failed` with the reason `ProxyJobFailed`.
+The message contains the last log line of the send Job.
+These two refusals are the most important:
+
+- `cluster state "<state>" is not accepted`: the source database did not stop cleanly, or it runs.
+  The sender accepts only the cluster states `shut down` and `shut down in recovery`.
+  Start the source database, and then stop it with a clean stop.
+- `the REDO segment of the latest checkpoint is missing`: the files of the copy do not contain the REDO segment.
+  The REDO segment is the WAL segment file that contains the REDO location of the latest checkpoint.
+  PostgreSQL cannot start on the copy without this file.
+  Check `volumes.pgwal` and the `manual.exclude` patterns of the sender Migration.
+
+`manual` is immutable.
+So after the correction, delete the sender Migration and create it again.
+[The sender refuses the source](../troubleshooting.md#the-sender-refuses-the-source) lists all messages of the sender.
+[A writer refuses the target](../troubleshooting.md#a-writer-refuses-the-target) lists the messages of a writer.
+
 ## Abort a copy
 
 To abort a copy, delete the three Migrations of the session.
@@ -357,13 +391,23 @@ So the relay Migration stays while the manager cannot connect to the relay.
 These things stay after you abort a copy:
 
 - The source volumes stay without a change.
-- The target volumes stay with the files that the writers wrote, and with the directory `.pgcopydb-proxy`.
+- The target volumes stay with the files that the writers wrote.
+  The directory `.pgcopydb-proxy` stays in the root of each data volume.
   The target is not a usable database.
   Before you copy from a changed source, empty the target volumes.
 - The session Secrets stay in the three clusters.
 - The journal of the session stays on the journal volume.
 
 ## Upgrade and restart during a copy
+
+> [!warning]
+> An earlier release candidate had a list in `spec.proxy.manual.volumes`.
+> This release does not convert a Migration of that form, and the manager cannot read it.
+> One such Migration can stop the manager for every Migration in the namespaces that the manager watches.
+> Before you upgrade the CRD and the manager to this release, delete every Migration that has `spec.clone.mode: proxy`.
+> A helper Job of the earlier release candidate and a helper Job of this release cannot do one copy together.
+
+The items below apply to an upgrade that does not change the form of `spec.proxy`:
 
 - A `helm upgrade` can restart the manager.
   This restart has no effect on a running copy.
