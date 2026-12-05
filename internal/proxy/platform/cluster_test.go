@@ -157,6 +157,70 @@ func TestDescribe(t *testing.T) {
 	}
 }
 
+// An approval names the UID of the cluster object, and the frame keeps that UID
+// in the facts. A connector reads the object again by name before it patches,
+// so an object that was created again under the name must stop it there.
+func TestConnectorsWriteNothingToAReplacedClusterObject(t *testing.T) {
+	ctx := context.Background()
+	const approved = "0d9f3b5e-7c1a-4e2b-9f66-00000000dead"
+
+	primary, primaryWrites, _ := crunchyPrimarySource(t)
+	replica := newCrunchyReplicaFixture(t)
+	target, targetWrites, _ := perconaTarget(t)
+	perconaFixture(t, target.Deps, perconaA)
+	// A stopped and frozen target is where PrepareStart and Start write.
+	perconaStopped(t, target.Deps, true)
+
+	wait := func(w *Wait, err error) error {
+		if w != nil {
+			return fmt.Errorf("a wait %+v", w)
+		}
+		return err
+	}
+	calls := map[string]func() error{
+		"crunchyPrimary.Describe": func() error { _, err := primary.Describe(ctx); return err },
+		"crunchyPrimary.Check":    func() error { _, w, err := primary.Check(ctx); return wait(w, err) },
+		"crunchyPrimary.Stop":     func() error { return wait(primary.Stop(ctx)) },
+		"crunchyPrimary.Volumes":  func() error { _, err := primary.Volumes(ctx); return err },
+		"crunchyReplica.Check":    func() error { _, w, err := replica.c.Check(ctx); return wait(w, err) },
+		"crunchyReplica.Stop":     func() error { return wait(replica.c.Stop(ctx)) },
+		"crunchyReplica.Volumes":  func() error { _, err := replica.c.Volumes(ctx); return err },
+		"percona.Describe":        func() error { _, err := target.Describe(ctx); return err },
+		"percona.Stop":            func() error { return wait(target.Stop(ctx)) },
+		"percona.Freeze":          func() error { return wait(target.Freeze(ctx)) },
+		"percona.Instances":       func() error { _, err := target.Instances(ctx); return err },
+		"percona.PrepareStart":    func() error { return wait(target.PrepareStart(ctx, "7700000000000000009")) },
+		"percona.Start":           func() error { return wait(target.Start(ctx)) },
+		"percona.Healthy":         func() error { return wait(target.Healthy(ctx, testIdentifier)) },
+		"percona.ResetStatus":     func() error { return wait(target.ResetStatus(ctx)) },
+		"percona.StatusSettled":   func() error { return wait(target.StatusSettled(ctx)) },
+		"percona.FullBackup":      func() error { return wait(target.FullBackup(ctx, "move-proxy-full")) },
+	}
+	for _, d := range []Deps{primary.Deps, replica.c.Deps, target.Deps} {
+		d.Facts[FactClusterUID] = approved
+	}
+	before := append(replica.versions(), fetch(t, primary.Deps, crunchyClusterGVK).GetResourceVersion(),
+		fetch(t, target.Deps, perconaClusterGVK).GetResourceVersion(), fetch(t, target.Deps, perconaUpstreamGVK).GetResourceVersion())
+	for name, call := range calls {
+		if err := call(); !errors.Is(err, ErrClusterReplaced) || !strings.Contains(err.Error(), approved) {
+			t.Errorf("%s on a cluster object with another UID = %v, want ErrClusterReplaced with the UID of the approval", name, err)
+		}
+	}
+	after := append(replica.versions(), fetch(t, primary.Deps, crunchyClusterGVK).GetResourceVersion(),
+		fetch(t, target.Deps, perconaClusterGVK).GetResourceVersion(), fetch(t, target.Deps, perconaUpstreamGVK).GetResourceVersion())
+	if !slices.Equal(before, after) || len(primaryWrites.patches)+len(primaryWrites.others)+len(replica.writes.patches) > 0 {
+		t.Errorf("writes to a cluster object that nobody approved: versions %q then %q, patches %v %v %v",
+			before, after, primaryWrites.patches, primaryWrites.others, replica.writes.patches)
+	}
+	targetWrites.want()
+
+	// The UID that the object has is the one that the approval named: the same calls work.
+	primary.Facts[FactClusterUID] = string(fetch(t, primary.Deps, crunchyClusterGVK).GetUID())
+	if _, err := primary.Describe(ctx); err != nil {
+		t.Errorf("Describe of the approved object = %v", err)
+	}
+}
+
 // The stubs of the three connectors have a final Describe.
 func TestConnectorDescribe(t *testing.T) {
 	ctx := context.Background()

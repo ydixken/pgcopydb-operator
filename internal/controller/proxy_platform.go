@@ -351,6 +351,10 @@ func (r *MigrationReconciler) reconcileProxyPlatform(ctx context.Context, cached
 	if step.name == proxyStepCompleted {
 		return r.completeProxyPlatform(ctx, m, base)
 	}
+	if step.name == proxyStepValidate {
+		// This step writes the UID that the approvals must name. A connector holds every later read to that UID.
+		delete(st.Facts, platform.FactClusterUID)
+	}
 
 	run := &proxyRun{r: r, m: m, base: base, image: image}
 	var err error
@@ -368,6 +372,10 @@ func (r *MigrationReconciler) reconcileProxyPlatform(ctx context.Context, cached
 		terminal, ended := errors.AsType[*proxyTerminal](err)
 		if refusal, ok := errors.AsType[*platform.Refusal](err); ok && step.refusalEnds {
 			terminal, ended = &proxyTerminal{refusal.Reason, refusal.Error()}, true
+		}
+		// In step validate nothing names a UID yet: the next pass takes the object that is there.
+		if errors.Is(err, platform.ErrClusterReplaced) && step.name != proxyStepValidate {
+			terminal, ended = &proxyTerminal{reasonClusterReplaced, err.Error()}, true
 		}
 		if ended {
 			return r.endProxyPlatform(ctx, m, base, terminal)

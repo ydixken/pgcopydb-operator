@@ -118,6 +118,8 @@ var (
 	ErrUnsupported    = errors.New("platform: this platform does not run for this role")
 	ErrNotImplemented = errors.New("platform: not implemented")
 	ErrNoExec         = errors.New("platform: no pod exec is configured")
+	// ErrClusterReplaced says that the cluster object does not have the UID of Deps.Facts, which the approvals name.
+	ErrClusterReplaced = errors.New("platform: the cluster object was replaced")
 )
 
 // Source is what a sender needs from the platform of the source cluster.

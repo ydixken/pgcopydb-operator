@@ -70,6 +70,11 @@ func (d Deps) describe(ctx context.Context, gvk schema.GroupVersionKind) (*unstr
 	if err := d.Reader.Get(ctx, d.Cluster, obj); err != nil {
 		return nil, Info{}, err
 	}
+	// Every patch carries the resourceVersion of this read, so the check and the write name one object.
+	if uid := d.Facts[FactClusterUID]; uid != "" && uid != string(obj.GetUID()) {
+		return nil, Info{}, fmt.Errorf("%w: %s %s has uid %s, and this run started on uid %s",
+			ErrClusterReplaced, gvk.Kind, d.Cluster, obj.GetUID(), uid)
+	}
 	// The field errors are not checked: a missing or mistyped field reads as zero, and zero is refused or empty.
 	version, _, _ := unstructured.NestedInt64(obj.Object, "spec", "postgresVersion")
 	if version != supportedPostgresVersion {
