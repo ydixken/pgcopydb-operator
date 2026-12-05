@@ -41,7 +41,7 @@ import (
 	"github.com/ydixken/pgcopydb-operator/internal/proxy/write"
 )
 
-const usage = "usage: manager proxy keygen|relay|send|receive|write|install [flags]"
+const usage = "usage: manager proxy keygen|relay|send|receive|write|empty|install [flags]"
 
 // usageError marks a command line that cannot be run as it is. It exits with 2.
 type usageError struct{ error }
