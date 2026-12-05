@@ -145,9 +145,10 @@ the cluster is not fully stopped.
 The message names each cause: an empty `status.startupInstance`, a StatefulSet that is not at zero replicas, or a pod that exists.
 If the message does not change, read the log of Crunchy PGO.
 
-`ClaimedByOtherSession`, in the condition `Validated` or `SourceStopped`:
+`ClaimedByOtherSession`, in the condition of the step:
 the `PostgresCluster` has the claim annotation of a different session.
-Let that session end, or delete the annotation `pgcopydb-operator.io/proxy-claim` if no Migration of that session exists.
+Let that session end.
+Delete the annotation `pgcopydb-operator.io/proxy-claim` only if no Migration of that session exists.
 
 `InstanceNotFound`, in the condition `CloneCompleted`:
 the cluster controls no StatefulSet with the name in `status.startupInstance`.

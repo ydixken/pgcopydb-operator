@@ -100,12 +100,18 @@ func (d Deps) describe(ctx context.Context, gvk schema.GroupVersionKind) (*unstr
 	}, nil
 }
 
+// ClaimedBy is the Wait of a run whose cluster object another session holds.
+// A Migration of that session can still stop the cluster or write to its volumes.
+func ClaimedBy(kind string, cluster types.NamespacedName, claim string) *Wait {
+	return &Wait{ReasonClaimedByOtherSession, fmt.Sprintf(
+		"%s %s carries the claim of proxy session %q: this run waits until that session ends. "+
+			"Remove the annotation %s by hand only when no Migration of that session exists", kind, cluster, claim, AnnotationClaim)}
+}
+
 // claimed returns a Wait with reason ClaimedByOtherSession when another session holds obj.
 func (d Deps) claimed(obj *unstructured.Unstructured) *Wait {
 	if claim := obj.GetAnnotations()[AnnotationClaim]; claim != "" && claim != d.Session {
-		return &Wait{ReasonClaimedByOtherSession, fmt.Sprintf(
-			"%s %s/%s carries the claim of proxy session %q: that session must end, or a human must remove the annotation %s",
-			obj.GetKind(), obj.GetNamespace(), obj.GetName(), claim, AnnotationClaim)}
+		return ClaimedBy(obj.GetKind(), d.Cluster, claim)
 	}
 	return nil
 }

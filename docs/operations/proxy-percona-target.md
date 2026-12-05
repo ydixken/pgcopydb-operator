@@ -167,8 +167,10 @@ kubectl -n billing annotate endpoints billing-ha leader-
 Make sure that the Percona operator runs.
 
 `ClaimedByOtherSession`: the cluster object has the claim annotation of a different session.
+This reason can occur in each step.
 Wait until that session ends.
-If that session is gone, delete the annotation `pgcopydb-operator.io/proxy-claim`.
+Delete the annotation `pgcopydb-operator.io/proxy-claim` only if no Migration of that session exists.
+A Migration of that session can stop the cluster and write to its volumes.
 
 ### During the start
 

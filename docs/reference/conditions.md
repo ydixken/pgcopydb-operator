@@ -299,7 +299,7 @@ A wait has no time limit.
 |---|---|---|
 | `ClusterNotFound` | of the step | The cluster object in `spec.proxy.clusterRef` does not exist. |
 | `PlatformNotInstalled` | of the step | The cluster does not have the API of the database operator. |
-| `ClaimedByOtherSession` | of the step | The cluster object has the claim annotation of a different session. |
+| `ClaimedByOtherSession` | of the step | The cluster object has the claim annotation of a different session. This applies to each step. |
 | `ClusterNotInitialized` | `Validated` | The target has no system identifier in its status. |
 | `ExecUnavailable` | of the step | The step runs a command in a database pod, and the manager has no pod exec. |
 | `SourcePaused`, `StoppingSource` | `SourceStopped` | The source does not stop, or it is not fully stopped. |

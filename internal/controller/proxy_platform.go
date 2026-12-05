@@ -416,6 +416,7 @@ func proxyWaitFor(err error, step platformStep) *platform.Wait {
 
 // describe reads the cluster object in every pass and keeps the answer in
 // run.info. After step validate it ends a run whose cluster object was replaced.
+// It holds a run whose cluster another session holds.
 func (run *proxyRun) describe(ctx context.Context, step platformStep) (*platform.Wait, error) {
 	m, st := run.m, run.m.Status.Proxy
 	var err error
@@ -435,13 +436,18 @@ func (run *proxyRun) describe(ctx context.Context, step platformStep) (*platform
 	case err != nil:
 		return nil, err
 	}
+	session := m.Spec.Proxy.Session.ID
 	st.Claim = ""
-	if run.info.Claim == m.Spec.Proxy.Session.ID {
+	if run.info.Claim == session {
 		st.Claim = run.info.Claim
 	}
 	if uid := st.Facts[platform.FactClusterUID]; step.name != proxyStepValidate && uid != string(run.info.UID) {
 		return nil, &proxyTerminal{reasonClusterReplaced, fmt.Sprintf(
 			"%s %s has uid %s, and this run started on uid %s: the cluster object was replaced", run.info.Kind, ref, run.info.UID, uid)}
+	}
+	// The steps of the frame wait as the steps of a connector do: an empty Job or a writer must not touch volumes that another session holds.
+	if run.info.Claim != "" && run.info.Claim != session {
+		return platform.ClaimedBy(run.info.Kind, types.NamespacedName{Namespace: m.Namespace, Name: m.Spec.Proxy.ClusterRef.Name}, run.info.Claim), nil
 	}
 	return nil, nil
 }
@@ -478,11 +484,6 @@ func (run *proxyRun) validate(ctx context.Context) (*platform.Wait, error) {
 	if info.Completed == p.Session.ID {
 		return nil, &proxyTerminal{reasonSessionAlreadyCompleted, fmt.Sprintf(
 			"proxy session %q completed on %s already: a new copy needs a new session id", p.Session.ID, ref)}
-	}
-	if info.Claim != "" && info.Claim != p.Session.ID {
-		return &platform.Wait{Reason: platform.ReasonClaimedByOtherSession, Message: fmt.Sprintf(
-			"%s carries the claim of proxy session %q: that session must end, or a human must remove the annotation %s",
-			ref, info.Claim, platform.AnnotationClaim)}, nil
 	}
 	st.Facts[platform.FactClusterUID] = string(info.UID)
 	st.Facts[platform.FactClusterKind] = info.Kind
