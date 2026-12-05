@@ -183,6 +183,8 @@ Set the source to read-write immediately after the sender is `Completed`, becaus
 - If you delete a sender and no other sender of that session with `sourceInstance: replica` exists, the operator gives the replica back.
   A sender that failed in its step `validate` does not count.
   The replica starts and changes its files, and the target then refuses the remaining part of that copy.
+- If you delete a sender after its send Job succeeded, the operator always gives the replica back.
+  It also adds the annotation `pgcopydb-operator.io/proxy-completed`, because the copy is complete on the target.
 - If the kubelet stopped the replica with force, its data directory has the state `in archive recovery`, and the send Job refuses it.
   Delete the failed sender without a new one.
   The operator gives the replica back.

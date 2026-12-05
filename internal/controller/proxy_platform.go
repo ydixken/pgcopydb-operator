@@ -993,11 +993,9 @@ func (r *MigrationReconciler) releaseProxyPlatform(ctx context.Context, cached *
 		log.Info("proxy release waits for the helper pods", "pods", pods)
 		return ctrl.Result{RequeueAfter: pollInterval}, nil
 	}
-	completed, sibling := meta.IsStatusConditionTrue(m.Status.Conditions, v1beta1.ConditionComplete), ""
-	if m.Spec.Proxy.Role == v1beta1.ProxyRoleReceiver {
-		// After the copy the target is started, by the run or by hand. The marker keeps every Migration of the session from a second stop.
-		completed = proxyCopyDone(m)
-	}
+	// After the copy nothing can resume it: the target is started, by the run or by hand, and the sender is done.
+	// The marker keeps every Migration of the session from a second stop, of the target and of the source.
+	completed, sibling := meta.IsStatusConditionTrue(m.Status.Conditions, v1beta1.ConditionComplete) || proxyCopyDone(m), ""
 	// A completed session has nothing to resume, so no sibling goes on with it.
 	if !completed {
 		if sibling, err = r.proxySibling(ctx, m); err != nil {

@@ -187,6 +187,8 @@ When you delete a sender Migration, the operator does these steps before the Mig
 1. It deletes the send Job and the Service, and waits until their pods are gone.
 2. It deletes the claim annotation from the `PostgresCluster`, unless a different sender Migration of the same session continues the copy.
    A Migration that failed in its step `validate` does not continue a copy.
+   If the send Job succeeded, the copy is complete on the target.
+   The operator then also adds the annotation `pgcopydb-operator.io/proxy-completed`, and no sender Migration continues the copy.
 
 The operator does not change `spec.shutdown` when you delete the Migration.
 A stopped source stays stopped, and a source that runs continues to run.

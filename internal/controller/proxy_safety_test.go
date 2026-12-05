@@ -379,6 +379,28 @@ var _ = Describe("Proxy mode on a managed platform, what a session must never do
 		Expect(f.calls[len(f.calls)-1]).To(Equal("Release(true)@wait-healthy"))
 	})
 
+	It("releases a sender that is deleted after its send Job succeeded as completed", func() {
+		m := approved("sf-sent", v1beta1.ProxyRoleSender)
+		create(m)
+		f := newFakePlatform("PostgresCluster")
+		r := managedReconciler(f)
+		until(r, m.Name, proxyStepCopy)
+		once(r, m.Name)
+		finishJob(ctx, m.Name+"-proxy-send", true)
+		// The release waits, for example while the cluster object cannot be read. The receiver committed the copy.
+		f.waits["Release"] = &platform.Wait{Reason: reasonClusterNotFound, Message: "the cluster object is not there"}
+		until(r, m.Name, proxyStepReleaseSource)
+		got := once(r, m.Name)
+		Expect(meta.IsStatusConditionTrue(got.Status.Conditions, v1beta1.ConditionComplete)).To(BeFalse())
+		delete(f.waits, "Release")
+		// A second sender of the session cannot resume a copy that is done, so it does not keep the marker from the source.
+		create(sibling("sf-sent-2", m))
+		before := len(f.calls)
+		remove(r, m.Name)
+		Expect(f.calls[before:]).To(Equal([]string{"Release(true)@release-source"}),
+			"the source gets no completed marker: the stored manifest stops a replica of a migrated source again")
+	})
+
 	It("holds every Migration that did not finish the copy itself, once the session completed on the cluster object", func() {
 		late := approved("sf-late", v1beta1.ProxyRoleReceiver)
 		create(late)

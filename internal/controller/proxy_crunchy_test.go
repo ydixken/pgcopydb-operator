@@ -543,7 +543,7 @@ var _ = Describe("Proxy sender on Crunchy PGO, primary mode", func() {
 		Entry("at the open gate, before the stop", "pc-del-gate", proxyStepApproveDowntime, false, "", 0),
 		Entry("in stop-source, while Crunchy PGO stops the instances", "pc-del-stop", proxyStepStopSource, true, "", 2),
 		Entry("in copy, while the send Job runs", "pc-del-copy", proxyStepCopy, true, "", 2),
-		Entry("in release-source, after the send Job", "pc-del-rel", proxyStepReleaseSource, true, "", 2),
+		Entry("in release-source, after the send Job: the copy is on the target", "pc-del-rel", proxyStepReleaseSource, true, testProxySession, 2),
 		Entry("after the run completed", "pc-del-done", proxyStepCompleted, true, testProxySession, 2),
 	)
 
