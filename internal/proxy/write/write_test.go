@@ -23,10 +23,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"io/fs"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -39,19 +41,28 @@ import (
 const (
 	testSession  = "s1"
 	roleReceiver = "receiver"
-	rootData     = "pgdata"
-	rootWAL      = "wal"
-	gate         = "gate"
-	heldGate     = heldDir + "/" + gate
-	fileA        = "sub/a"
-	fileRO       = "sub/ro"
-	fileEmpty    = "empty"
-	fileSeg      = "seg"
-	gateContent  = "control"
+	rootData     = manifest.RootPGData
+	rootWAL      = manifest.RootPGWAL
+	// The PostgreSQL directories in the volumes of a target.
+	dataDir     = "pg17"
+	walDir      = "pg17_wal"
+	gate        = manifest.PathControl
+	version     = manifest.PathVersion
+	heldGate    = heldDir + "/" + gate
+	heldVersion = heldDir + "/" + version
+	fileA       = "sub/a"
+	fileRO      = "sub/ro"
+	fileEmpty   = "empty"
+	fileSeg     = "000000010000000300000002"
+	gateContent = "control"
+
+	prune       = ": the target has no record and must be pruned"
+	walNotEmpty = "write: the WAL directory of the target is not empty" + prune
 )
 
 // fixture is a source tree with its manifest. With a chunk size of 4 the ids
-// are: gate 0-1 (held), sub/a 2-4, sub/ro 5-7, and seg 8-10 in the second root.
+// are: the gate 0-1 (held), sub/a 2-4, sub/ro 5-7, and the segment 8-10 in root pgwal.
+// PG_VERSION is held too and is empty, so it has no chunk.
 type fixture struct {
 	dir map[string]string
 	m   *manifest.Manifest
@@ -60,6 +71,9 @@ type fixture struct {
 func source(t *testing.T) fixture {
 	t.Helper()
 	f := fixture{dir: map[string]string{rootData: t.TempDir(), rootWAL: t.TempDir()}}
+	if err := os.Mkdir(filepath.Join(f.dir[rootData], "global"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Mkdir(filepath.Join(f.dir[rootData], "sub"), 0o750); err != nil {
 		t.Fatal(err)
 	}
@@ -71,6 +85,7 @@ func source(t *testing.T) fixture {
 		{rootData, fileRO, "read only", 0o400},
 		{rootData, fileEmpty, "", 0o600},
 		{rootData, gate, gateContent, 0o600},
+		{rootData, version, "", 0o600},
 		{rootWAL, fileSeg, "walwalwal", 0o600},
 	}
 	for _, file := range files {
@@ -86,11 +101,17 @@ func source(t *testing.T) fixture {
 	if err := os.Chmod(filepath.Join(f.dir[rootData], "sub"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	m, err := manifest.Walk(
-		[]manifest.RootDir{{Name: rootData, Dir: f.dir[rootData]}, {Name: rootWAL, Dir: f.dir[rootWAL]}},
-		manifest.Options{ChunkSize: 4, Held: []string{rootData + ":" + gate}},
-	)
+	m, err := manifest.Walk(f.dir[rootData], f.dir[rootWAL], manifest.Options{
+		ChunkSize: 4,
+		Held:      []string{rootData + ":" + gate, rootData + ":" + version},
+		Identity: map[string]string{
+			manifest.IdentitySystemIdentifier: "7715852956029782674", manifest.IdentityClusterState: "shut down",
+		},
+	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	if m.NumChunks() != 11 {
@@ -135,23 +156,58 @@ func all(f fixture) []uint64 {
 
 // site is one target with the key material of its session.
 type site struct {
-	keys     string
-	roots    []manifest.RootDir
-	progress func(wire.Progress)
+	keys      string
+	data, wal string // the mounts of the volumes. wal is empty when the WAL goes to pg_wal
+	progress  func(wire.Progress)
 }
 
+// newSite makes a target with a WAL volume.
 func newSite(t *testing.T) *site {
 	t.Helper()
-	s := &site{keys: t.TempDir(), roots: []manifest.RootDir{{Name: rootData, Dir: t.TempDir()}, {Name: rootWAL, Dir: t.TempDir()}}}
+	s := &site{keys: t.TempDir(), data: t.TempDir(), wal: t.TempDir()}
 	if err := session.Generate(testSession, s.keys); err != nil {
 		t.Fatal(err)
 	}
 	return s
 }
 
+// newPlainSite makes a target that keeps its WAL in pg_wal in the data directory.
+func newPlainSite(t *testing.T) *site {
+	t.Helper()
+	s := newSite(t)
+	s.wal = ""
+	return s
+}
+
+func (s *site) config() Config {
+	cfg := Config{Listen: "127.0.0.1:0", Session: testSession, PGDataVolume: s.data, PGDataDirectory: dataDir, Progress: s.progress}
+	if s.wal != "" {
+		cfg.PGWALVolume, cfg.PGWALDirectory = s.wal, walDir
+	}
+	return cfg
+}
+
+// path is where a path of a root must be in the finished copy.
 func (s *site) path(root, name string) string {
-	i := slices.IndexFunc(s.roots, func(r manifest.RootDir) bool { return r.Name == root })
-	return filepath.Join(s.roots[i].Dir, filepath.FromSlash(name))
+	switch {
+	case root == rootData:
+		return filepath.Join(s.data, dataDir, filepath.FromSlash(name))
+	case s.wal != "":
+		return filepath.Join(s.wal, walDir, filepath.FromSlash(name))
+	}
+	return filepath.Join(s.data, dataDir, "pg_wal", filepath.FromSlash(name))
+}
+
+// record is a path of the record, which is at the top of the data volume.
+func (s *site) record(name string) string {
+	return filepath.Join(s.data, filepath.FromSlash(name))
+}
+
+func (s *site) volumes() []string {
+	if s.wal == "" {
+		return []string{s.data}
+	}
+	return []string{s.data, s.wal}
 }
 
 // start runs a writer. The returned function stops it and waits for Run.
@@ -161,7 +217,9 @@ func (s *site) start(t *testing.T) (w *Writer, stop func()) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w, err = New(Config{Listen: "127.0.0.1:0", Keys: peer, Session: testSession, Roots: s.roots, Progress: s.progress})
+	cfg := s.config()
+	cfg.Keys = peer
+	w, err = New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,74 +324,207 @@ func equal(t *testing.T, what string, got, wanted []uint64) {
 func begin(f fixture) *wire.Envelope { return &wire.Envelope{Type: msgBegin, Manifest: f.m} }
 
 func TestBeginLaysOutAnEmptyTarget(t *testing.T) {
-	f, s := source(t), newSite(t)
-	w, _ := s.start(t)
-	ready := want(t, s.head(t, w, 0), begin(f), msgReady)
-	if len(ready.Chunks) != 0 || ready.Committed {
-		t.Fatalf("ready on an empty target: %+v", ready)
-	}
-	for _, c := range []struct {
-		root, name string
-		mode       fs.FileMode
-		size       int64
-	}{
-		{rootData, "sub", fs.ModeDir | 0o750, -1},
-		{rootData, fileA, 0o640, 10},
-		{rootData, fileRO, 0o400, 9},
-		{rootData, fileEmpty, 0o600, 0},
-		{rootData, heldGate, 0o600, 7},
-		{rootWAL, fileSeg, 0o600, 9},
-		{rootData, logFile, 0o600, 0},
-	} {
-		st, err := os.Lstat(s.path(c.root, c.name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if st.Mode() != c.mode || (c.size >= 0 && st.Size() != c.size) {
-			t.Errorf("%s: mode %v size %d, want %v and %d", c.name, st.Mode(), st.Size(), c.mode, c.size)
-		}
-	}
-	absent(t, s.path(rootData, gate))
-	absent(t, s.path(rootData, markerFile))
-	absent(t, s.path(rootWAL, recordDir))
-	hash := f.m.Hash()
-	if got := read(t, s.path(rootData, hashFile)); got != hex.EncodeToString(hash[:]) {
-		t.Errorf("manifest.sha256 holds %q", got)
+	for name, newTarget := range map[string]func(*testing.T) *site{"a WAL volume": newSite, "pg_wal in the data directory": newPlainSite} {
+		t.Run(name, func(t *testing.T) {
+			f, s := source(t), newTarget(t)
+			w, _ := s.start(t)
+			ready := want(t, s.head(t, w, 0), begin(f), msgReady)
+			if len(ready.Chunks) != 0 || ready.Committed {
+				t.Fatalf("ready on an empty target: %+v", ready)
+			}
+			for _, c := range []struct {
+				name string
+				mode fs.FileMode
+				size int64
+			}{
+				// The writer made the directory of each root, with the mode that PostgreSQL accepts.
+				{s.path(rootData, ""), fs.ModeDir | 0o700, -1},
+				{s.path(rootWAL, ""), fs.ModeDir | 0o700, -1},
+				{s.path(rootData, "sub"), fs.ModeDir | 0o750, -1},
+				{s.path(rootData, fileA), 0o640, 10},
+				{s.path(rootData, fileRO), 0o400, 9},
+				{s.path(rootData, fileEmpty), 0o600, 0},
+				{s.path(rootWAL, fileSeg), 0o600, 9},
+				{s.record(heldGate), 0o600, 7},
+				{s.record(heldVersion), 0o600, 0},
+				{s.record(logFile), 0o600, 0},
+			} {
+				st, err := os.Lstat(c.name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if st.Mode() != c.mode || (c.size >= 0 && st.Size() != c.size) {
+					t.Errorf("%s: mode %v size %d, want %v and %d", c.name, st.Mode(), st.Size(), c.mode, c.size)
+				}
+			}
+			absent(t, s.path(rootData, gate))
+			absent(t, s.path(rootData, version))
+			absent(t, s.record(markerFile))
+			// The record is outside the PostgreSQL directory, and only the data volume has one.
+			absent(t, s.path(rootData, recordDir))
+			absent(t, s.path(rootWAL, recordDir))
+			absent(t, filepath.Join(s.wal, recordDir))
+			hash := f.m.Hash()
+			if got := read(t, s.record(hashFile)); got != hex.EncodeToString(hash[:]) {
+				t.Errorf("manifest.sha256 holds %q", got)
+			}
+		})
 	}
 }
 
 func TestBeginRefusesATargetWithoutRecord(t *testing.T) {
 	f := source(t)
-	for name, spoil := range map[string]func(s *site) error{
-		"a file of the manifest exists": func(s *site) error {
-			if err := os.Mkdir(s.path(rootData, "sub"), 0o700); err != nil {
-				return err
-			}
-			return os.WriteFile(s.path(rootData, fileA), []byte("foreign"), 0o600)
+	file := func(name string) error {
+		return errors.Join(os.MkdirAll(filepath.Dir(name), 0o700), os.WriteFile(name, []byte("foreign"), 0o600))
+	}
+	exists := func(s *site, name string) string { return "write: " + name + " exists in " + s.data + prune }
+	for name, tc := range map[string]struct {
+		newTarget func(*testing.T) *site
+		spoil     func(s *site) error
+		want      func(s *site) string
+	}{
+		"a file of the manifest exists": {
+			newSite, func(s *site) error { return file(s.path(rootData, fileA)) },
+			func(s *site) string { return exists(s, "pg17/sub/a") },
 		},
-		"a held file exists at its real path": func(s *site) error {
-			return os.WriteFile(s.path(rootData, gate), []byte("foreign"), 0o600)
+		"a held file exists at its real path": {
+			newSite, func(s *site) error { return file(s.path(rootData, gate)) },
+			func(s *site) string { return exists(s, "pg17/global/pg_control") },
 		},
-		"a file sits where a directory belongs": func(s *site) error {
-			return os.WriteFile(s.path(rootData, "sub"), nil, 0o600)
+		"a file sits where a directory belongs": {
+			newSite, func(s *site) error { return file(s.path(rootData, "sub")) },
+			func(s *site) string { return exists(s, "pg17/sub") },
 		},
-		"a record directory without a hash": func(s *site) error {
-			return os.Mkdir(s.path(rootWAL, recordDir), 0o700)
+		"a record directory without a hash": {
+			newSite, func(s *site) error { return os.Mkdir(s.record(recordDir), 0o700) },
+			func(s *site) string { return exists(s, recordDir) },
+		},
+		"pg_wal is a directory and a WAL volume is named": {
+			newSite, func(s *site) error { return os.MkdirAll(s.path(rootData, "pg_wal"), 0o700) },
+			func(*site) string {
+				return "write: pg_wal in the data directory of the target is a directory, but a WAL volume is named"
+			},
+		},
+		"pg_wal is a link and no WAL volume is named": {
+			newPlainSite, func(s *site) error {
+				return errors.Join(os.Mkdir(s.path(rootData, ""), 0o700), os.Symlink(t.TempDir(), s.path(rootData, "pg_wal")))
+			},
+			func(*site) string {
+				return "write: pg_wal in the data directory of the target is a symbolic link: name the WAL volume of this instance"
+			},
+		},
+		"the WAL volume holds a file of the earlier life of the target": {
+			newSite, func(s *site) error { return file(s.path(rootWAL, "00000002.history")) },
+			func(*site) string { return walNotEmpty },
+		},
+		"pg_wal holds a file of the earlier life of the target": {
+			newPlainSite, func(s *site) error { return file(s.path(rootWAL, "000000010000000300000001")) },
+			func(*site) string { return walNotEmpty },
+		},
+		"pg_wal holds only a directory": {
+			newPlainSite, func(s *site) error { return os.MkdirAll(s.path(rootWAL, "archive_status"), 0o700) },
+			func(*site) string { return walNotEmpty },
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			s := newSite(t)
-			if err := spoil(s); err != nil {
+			s := tc.newTarget(t)
+			if err := tc.spoil(s); err != nil {
 				t.Fatal(err)
 			}
 			w, _ := s.start(t)
-			want(t, s.head(t, w, 0), begin(f), msgError)
+			if got, wanted := want(t, s.head(t, w, 0), begin(f), msgError).Error, tc.want(s); got != wanted {
+				t.Errorf("got %q, want %q", got, wanted)
+			}
 			// The refusal comes before the first change.
-			absent(t, s.path(rootData, hashFile))
+			absent(t, s.record(hashFile))
 			absent(t, s.path(rootData, fileEmpty))
 			absent(t, s.path(rootWAL, fileSeg))
 		})
 	}
+}
+
+// links lists every symbolic link under the volumes of a target.
+func links(t *testing.T, s *site) []string {
+	t.Helper()
+	var out []string
+	for _, vol := range s.volumes() {
+		err := filepath.WalkDir(vol, func(p string, d fs.DirEntry, err error) error {
+			if err == nil && d.Type()&fs.ModeSymlink != 0 {
+				out = append(out, p)
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return out
+}
+
+// A target volume holds more than the copy: what the file system and the
+// platform keep there, and the link that leads PostgreSQL to its WAL.
+func TestCopyLeavesTheRestOfTheVolumes(t *testing.T) {
+	f, s := source(t), newSite(t)
+	keep := map[string]string{
+		filepath.Join(s.data, "lost+found", "junk"):         "junk",
+		filepath.Join(s.data, "pgbackrest", "backup.info"):  "a backup",
+		filepath.Join(s.data, "pg17_old", "PG_VERSION"):     "16",
+		filepath.Join(s.wal, "lost+found", "junk"):          "junk",
+		filepath.Join(s.wal, "pg17_old_wal", "00000001"):    "old",
+		filepath.Join(s.data, dataDir, "postgresql.conf"):   "kept by the platform",
+		filepath.Join(s.data, dataDir, "pg_tblspc", "keep"): "not named by the manifest",
+	}
+	for name, content := range keep {
+		if err := errors.Join(os.MkdirAll(filepath.Dir(name), 0o700), os.WriteFile(name, []byte(content), 0o600)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The data directory is there with its own mode, and its link is the one of the target.
+	if err := os.Chmod(s.path(rootData, ""), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	link, linkTarget := s.path(rootData, "pg_wal"), s.path(rootWAL, "")
+	if err := os.Symlink(linkTarget, link); err != nil {
+		t.Fatal(err)
+	}
+
+	w, stop := s.start(t)
+	control := s.head(t, w, 0)
+	want(t, control, begin(f), msgReady)
+	f.send(t, s.head(t, w, 1), all(f)...)
+	if v := want(t, control, &wire.Envelope{Type: msgVerify}, msgVerified); !v.OK {
+		t.Fatalf("verify: %+v", v)
+	}
+	want(t, control, &wire.Envelope{Type: msgCommit}, msgCommitted)
+	stop()
+
+	for name, content := range keep {
+		if got := read(t, name); got != content {
+			t.Errorf("%s holds %q, want %q", name, got, content)
+		}
+	}
+	if got, err := os.Readlink(link); err != nil || got != linkTarget {
+		t.Errorf("pg_wal leads to %q (%v), want %q", got, err, linkTarget)
+	}
+	if got := links(t, s); !slices.Equal(got, []string{link}) {
+		t.Errorf("the links of the target are %v, want only %s", got, link)
+	}
+	if st, err := os.Stat(s.path(rootData, "")); err != nil || st.Mode().Perm() != 0o750 {
+		t.Errorf("the data directory that was there changed its mode: %v %v", st.Mode(), err)
+	}
+	if st, err := os.Stat(s.path(rootWAL, "")); err != nil || st.Mode().Perm() != 0o700 {
+		t.Errorf("the WAL directory that the writer made: %v %v", st.Mode(), err)
+	}
+	// The WAL went through the volume, not through the link, and both held files are in place.
+	for _, c := range [][2]string{{rootWAL, fileSeg}, {rootData, gate}, {rootData, version}, {rootData, fileA}} {
+		if got, src := read(t, s.path(c[0], c[1])), read(t, filepath.Join(f.dir[c[0]], c[1])); got != src {
+			t.Errorf("%s: got %q, want %q", c[1], got, src)
+		}
+	}
+	if _, err := os.Stat(s.record(markerFile)); err != nil {
+		t.Error(err)
+	}
+	absent(t, filepath.Join(s.wal, recordDir))
 }
 
 func TestChunksLandAtTheirOffsets(t *testing.T) {
@@ -362,7 +553,7 @@ func TestChunksLandAtTheirOffsets(t *testing.T) {
 			t.Errorf("%s: status %d, want %d", name, status, c.status)
 		}
 	}
-	if got := read(t, s.path(rootData, logFile)); got != "" {
+	if got := read(t, s.record(logFile)); got != "" {
 		t.Fatalf("a refused chunk is in the record: %q", got)
 	}
 	if got := read(t, s.path(rootData, fileA)); got != string(make([]byte, 10)) {
@@ -378,7 +569,7 @@ func TestChunksLandAtTheirOffsets(t *testing.T) {
 			t.Errorf("%s: got %q, want %q", c[1], got, src)
 		}
 	}
-	if got, src := read(t, s.path(rootData, heldGate)), read(t, filepath.Join(f.dir[rootData], gate)); got != src {
+	if got, src := read(t, s.record(heldGate)), read(t, filepath.Join(f.dir[rootData], gate)); got != src {
 		t.Errorf("held gate: got %q, want %q", got, src)
 	}
 	if st, err := os.Stat(s.path(rootData, fileRO)); err != nil || st.Mode() != 0o400 {
@@ -395,7 +586,7 @@ func TestRestartKeepsTheRecord(t *testing.T) {
 	stop()
 
 	// A crash in the middle of an append leaves a partial record.
-	log, err := os.OpenFile(s.path(rootData, logFile), os.O_WRONLY|os.O_APPEND, 0)
+	log, err := os.OpenFile(s.record(logFile), os.O_WRONLY|os.O_APPEND, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -416,17 +607,21 @@ func TestRestartKeepsTheRecord(t *testing.T) {
 	equal(t, "after the torn record", want(t, control, begin(f), msgReady).Chunks, []uint64{0, 3, 5, 9})
 
 	other := *f.m
-	other.Identity = map[string]string{"system": "another"}
-	want(t, control, &wire.Envelope{Type: msgBegin, Manifest: &other}, msgError)
+	other.Identity = maps.Clone(f.m.Identity)
+	other.Identity["sender.files"] = "another"
+	refusal := want(t, control, &wire.Envelope{Type: msgBegin, Manifest: &other}, msgError)
+	if !strings.Contains(refusal.Error, "holds the record of another copy") {
+		t.Errorf("a begin with another manifest: %q", refusal.Error)
+	}
 	stop()
 
-	for _, root := range s.roots {
-		entries, err := os.ReadDir(root.Dir)
+	for _, vol := range s.volumes() {
+		entries, err := os.ReadDir(vol)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, e := range entries {
-			if err := os.RemoveAll(filepath.Join(root.Dir, e.Name())); err != nil {
+			if err := os.RemoveAll(filepath.Join(vol, e.Name())); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -506,12 +701,18 @@ func TestVerifyAndCommit(t *testing.T) {
 	}
 
 	absent(t, s.path(rootData, gate))
+	absent(t, s.path(rootData, version))
 	want(t, control, commit, msgCommitted)
 	if got := read(t, s.path(rootData, gate)); got != gateContent {
 		t.Fatalf("gate after commit: %q", got)
 	}
-	absent(t, s.path(rootData, heldGate))
-	if _, err := os.Stat(s.path(rootData, markerFile)); err != nil {
+	// The held file without a chunk arrives too.
+	if got := read(t, s.path(rootData, version)); got != "" {
+		t.Fatalf("PG_VERSION after commit: %q", got)
+	}
+	absent(t, s.record(heldGate))
+	absent(t, s.record(heldVersion))
+	if _, err := os.Stat(s.record(markerFile)); err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()
@@ -553,7 +754,7 @@ func TestBeginUndoesAHalfCommit(t *testing.T) {
 	f.send(t, s.head(t, w, 1), all(f)...)
 	stop()
 	// What a writer leaves behind when it dies between the move and the marker.
-	if err := os.Rename(s.path(rootData, heldGate), s.path(rootData, gate)); err != nil {
+	if err := os.Rename(s.record(heldGate), s.path(rootData, gate)); err != nil {
 		t.Fatal(err)
 	}
 	w, _ = s.start(t)
@@ -652,24 +853,28 @@ func TestRejects(t *testing.T) {
 	})
 
 	control := s.head(t, w, 0)
-	version, escape, root := *f.m, *f.m, *f.m
-	version.Version = 2
+	old, escape, root, inData := *f.m, *f.m, *f.m, *f.m
+	old.Version = 1
 	escape.Entries = slices.Clone(f.m.Entries)
 	escape.Entries[0].Path = "../outside"
 	root.Roots = []string{rootData, rootWAL, "tablespace"}
+	// With a WAL volume this path would go through the link of the target, into its WAL volume.
+	inData.Entries = slices.Clone(f.m.Entries)
+	inData.Entries[len(inData.Entries)-1].Root, inData.Entries[len(inData.Entries)-1].Path = rootData, "pg_wal/"+fileSeg
 	for name, e := range map[string]*wire.Envelope{
-		"no manifest":            {Type: msgBegin},
-		"unsupported version":    {Type: msgBegin, Manifest: &version},
-		"path leaves the root":   {Type: msgBegin, Manifest: &escape},
-		"root the writer lacks":  {Type: msgBegin, Manifest: &root},
-		"unknown message":        {Type: "hello"},
-		"commit without a begin": {Type: msgCommit},
+		"no manifest":                    {Type: msgBegin},
+		"manifest of the old shape":      {Type: msgBegin, Manifest: &old},
+		"path leaves the root":           {Type: msgBegin, Manifest: &escape},
+		"root the writer lacks":          {Type: msgBegin, Manifest: &root},
+		"WAL file in the data directory": {Type: msgBegin, Manifest: &inData},
+		"unknown message":                {Type: "hello"},
+		"commit without a begin":         {Type: msgCommit},
 	} {
 		t.Run(name, func(t *testing.T) { want(t, control, e, msgError) })
 	}
-	for _, r := range s.roots {
-		if entries, err := os.ReadDir(r.Dir); err != nil || len(entries) != 0 {
-			t.Errorf("a rejected request changed %s: %v %v", r.Name, entries, err)
+	for _, vol := range s.volumes() {
+		if entries, err := os.ReadDir(vol); err != nil || len(entries) != 0 {
+			t.Errorf("a rejected request changed %s: %v %v", vol, entries, err)
 		}
 	}
 	// The connection survives a refusal, so the head decides what comes next.
@@ -682,15 +887,18 @@ func TestNew(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	good := Config{Listen: "127.0.0.1:0", Keys: peer, Session: testSession, Roots: s.roots}
+	good := s.config()
+	good.Keys = peer
 	for name, change := range map[string]func(c *Config){
-		"no keys":        func(c *Config) { c.Keys = nil },
-		"bad session":    func(c *Config) { c.Session = "Not A Label" },
-		"no roots":       func(c *Config) { c.Roots = nil },
-		"repeated root":  func(c *Config) { c.Roots = []manifest.RootDir{s.roots[0], s.roots[0]} },
-		"unnamed root":   func(c *Config) { c.Roots = []manifest.RootDir{{Dir: s.roots[0].Dir}} },
-		"missing root":   func(c *Config) { c.Roots = []manifest.RootDir{{Name: rootData, Dir: filepath.Join(s.keys, "none")}} },
-		"listen address": func(c *Config) { c.Listen = "not an address" },
+		"no keys":             func(c *Config) { c.Keys = nil },
+		"bad session":         func(c *Config) { c.Session = "Not A Label" },
+		"no data volume":      func(c *Config) { c.PGDataVolume = "" },
+		"no data directory":   func(c *Config) { c.PGDataDirectory = "" },
+		"WAL volume alone":    func(c *Config) { c.PGWALDirectory = "" },
+		"WAL directory alone": func(c *Config) { c.PGWALVolume = "" },
+		"missing data volume": func(c *Config) { c.PGDataVolume = filepath.Join(s.keys, "none") },
+		"missing WAL volume":  func(c *Config) { c.PGWALVolume = filepath.Join(s.keys, "none") },
+		"listen address":      func(c *Config) { c.Listen = "not an address" },
 	} {
 		cfg := good
 		change(&cfg)

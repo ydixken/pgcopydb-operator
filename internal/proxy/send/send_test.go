@@ -29,12 +29,14 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/ydixken/pgcopydb-operator/internal/proxy/manifest"
+	"github.com/ydixken/pgcopydb-operator/internal/proxy/pgcontrol"
 	"github.com/ydixken/pgcopydb-operator/internal/proxy/session"
 	"github.com/ydixken/pgcopydb-operator/internal/proxy/wire"
 )
@@ -42,6 +44,9 @@ import (
 const (
 	testSession = "move-01"
 	wait        = 10 * time.Second
+	// The identifier of the control file samples, which the fixture uses too.
+	testSystem = "7715852956029782674"
+	roleSender = "sender"
 )
 
 // fakeLink reaches the fake head over loopback. The channel number travels as
@@ -83,7 +88,8 @@ type frame struct {
 type fixture struct {
 	t     *testing.T
 	cfg   Config
-	root  string
+	root  string // the data directory
+	wal   string // the WAL directory, which is empty
 	files map[string]string
 
 	ln     net.Listener
@@ -98,12 +104,17 @@ type fixture struct {
 }
 
 // The source has 7 chunks of at most 4 bytes: a is 0 to 2, d/b is 3 and 4, z is 5 and 6.
+// The two held files are empty, so they add no chunk and the ids stay small.
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	f := &fixture{
-		t:      t,
-		root:   t.TempDir(),
-		files:  map[string]string{"a": "0123456789", "d/b": "abcdefgh", "d/empty": "", "z": "xyz12"},
+		t:    t,
+		root: t.TempDir(),
+		wal:  t.TempDir(),
+		files: map[string]string{
+			"a": "0123456789", "d/b": "abcdefgh", "d/empty": "", "z": "xyz12",
+			manifest.PathVersion: "", manifest.PathControl: "",
+		},
 		ctrl:   make(chan *tls.Conn, 8),
 		frames: make(chan frame, 1024),
 	}
@@ -139,12 +150,11 @@ func newFixture(t *testing.T) *fixture {
 		f.wg.Wait()
 	})
 	f.cfg = Config{
-		Link:     fakeLink{f.ln.Addr().String()},
-		Keys:     senderKeys,
-		Session:  testSession,
-		Channels: 3,
-		Roots:    []manifest.RootDir{{Name: "pgdata", Dir: f.root}},
-		Manifest: manifest.Options{ChunkSize: 4},
+		Link:      fakeLink{f.ln.Addr().String()},
+		Keys:      senderKeys,
+		Session:   testSession,
+		Channels:  3,
+		ChunkSize: 4,
 		Progress: func(p wire.Progress) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
@@ -201,6 +211,33 @@ func (f *fixture) drop() {
 	f.conns = nil
 }
 
+// walk records the fixture as a sender does, without a control file.
+func (f *fixture) walk(cfg Config) (*manifest.Manifest, error) {
+	return manifest.Walk(f.root, f.wal, manifest.Options{
+		ChunkSize: cfg.ChunkSize, Exclude: cfg.Exclude, Identity: cfg.Identity,
+		Held: []string{"pgdata:PG_VERSION", "pgdata:global/pg_control"},
+	})
+}
+
+// send is Run after its scan. The conversation needs no real control file,
+// and without the 8192 bytes of one the chunk ids of the tests stay small.
+func (f *fixture) send(ctx context.Context, cfg Config) error {
+	m, err := f.walk(cfg)
+	if err != nil {
+		return err
+	}
+	id, err := strconv.ParseUint(testSystem, 10, 64)
+	if err != nil {
+		return err
+	}
+	dirs := map[string]string{manifest.RootPGData: f.root, manifest.RootPGWAL: f.wal}
+	s, err := newSender(cfg, m, dirs, pgcontrol.Data{SystemIdentifier: id, State: pgcontrol.StateShutDown})
+	if err != nil {
+		return err
+	}
+	return s.run(ctx)
+}
+
 // run starts the sender. The returned function waits for its result.
 func (f *fixture) run(change func(*Config)) func() error {
 	f.t.Helper()
@@ -211,7 +248,7 @@ func (f *fixture) run(change func(*Config)) func() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*wait)
 	f.t.Cleanup(cancel)
 	done := make(chan error, 1)
-	go func() { done <- Run(ctx, cfg) }()
+	go func() { done <- f.send(ctx, cfg) }()
 	return func() error {
 		f.t.Helper()
 		select {
@@ -369,7 +406,8 @@ func TestRunCopiesEverything(t *testing.T) {
 	f := newFixture(t)
 	result := f.run(func(cfg *Config) {
 		cfg.Facts = map[string]string{"side": "source"}
-		cfg.Manifest.Identity = map[string]string{"system": "42"}
+		// The caller cannot set what the sender read from the control file.
+		cfg.Identity = map[string]string{"system": "42", manifest.IdentitySystemIdentifier: "1", manifest.IdentityClusterState: "in production"}
 	})
 	conn := f.attempt()
 
@@ -382,14 +420,21 @@ func TestRunCopiesEverything(t *testing.T) {
 	if err := m.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	walked, err := manifest.Walk(f.cfg.Roots, f.cfg.Manifest)
+	walked, err := f.walk(f.cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(m.Entries, walked.Entries) || m.ChunkSize != 4 || m.NumChunks() != 7 {
 		t.Errorf("manifest is %+v, want the entries of %+v", m, walked)
 	}
-	if m.Identity["system"] != "42" || m.Identity[stateKey] == "" {
+	for key, want := range map[string]string{
+		"system": "42", manifest.IdentitySystemIdentifier: testSystem, manifest.IdentityClusterState: pgcontrol.StateShutDown,
+	} {
+		if m.Identity[key] != want {
+			t.Errorf("identity %s is %q, want %q", key, m.Identity[key], want)
+		}
+	}
+	if m.Identity[stateKey] == "" {
 		t.Errorf("identity is %v", m.Identity)
 	}
 
@@ -410,12 +455,23 @@ func TestRunCopiesEverything(t *testing.T) {
 	f.settle()
 
 	reports := f.reports()
-	if len(reports) < 4 {
+	if len(reports) < 5 {
 		t.Fatalf("only %d progress reports", len(reports))
 	}
+	// The first report comes before any attempt, so the database is known while no peer is there.
+	fixed := wire.Progress{
+		Role: roleSender, Step: "walk", ChunksTotal: 7, BytesTotal: 23,
+		SystemIdentifier: testSystem, ClusterState: pgcontrol.StateShutDown,
+	}
+	if reports[0] != fixed {
+		t.Errorf("first report %+v, want %+v", reports[0], fixed)
+	}
+	// Every later report has the same totals and the same database.
+	fixed.Attempt = 1
 	var last wire.Progress
-	for _, p := range reports {
-		if p.Role != "sender" || p.Attempt != 1 || p.ChunksTotal != 7 || p.BytesTotal != 23 {
+	for _, p := range reports[1:] {
+		fixed.Step, fixed.ChunksDone, fixed.BytesDone = p.Step, p.ChunksDone, p.BytesDone
+		if p != fixed {
 			t.Errorf("report %+v", p)
 		}
 		if p.ChunksDone < last.ChunksDone || p.BytesDone < last.BytesDone {
@@ -423,8 +479,8 @@ func TestRunCopiesEverything(t *testing.T) {
 		}
 		last = p
 	}
-	if reports[0].ChunksDone != 0 || last.Step != "done" || last.ChunksDone != 7 || last.BytesDone != 23 {
-		t.Errorf("first report %+v, last report %+v", reports[0], last)
+	if reports[1].ChunksDone != 0 || last.Step != "done" || last.ChunksDone != 7 || last.BytesDone != 23 {
+		t.Errorf("second report %+v, last report %+v", reports[1], last)
 	}
 }
 
@@ -614,8 +670,8 @@ func TestRunRetriesBrokenConnection(t *testing.T) {
 			t.Error("the second attempt sent another manifest")
 		}
 		reports := f.reports()
-		if reports[0].Attempt != 1 || reports[len(reports)-1].Attempt != 2 {
-			t.Errorf("attempts run from %d to %d, want 1 to 2", reports[0].Attempt, reports[len(reports)-1].Attempt)
+		if reports[1].Attempt != 1 || reports[len(reports)-1].Attempt != 2 {
+			t.Errorf("attempts run from %d to %d, want 1 to 2", reports[1].Attempt, reports[len(reports)-1].Attempt)
 		}
 	})
 	t.Run("RetryFor 0", func(t *testing.T) {
@@ -708,24 +764,69 @@ func TestManifestHashFollowsSource(t *testing.T) {
 
 func TestRunChecksConfig(t *testing.T) {
 	f := newFixture(t)
+	src := newSource(t, sampleShutDown, true)
+	f.cfg.PGDataVolume, f.cfg.PGDataDirectory = src.cfg.PGDataVolume, src.cfg.PGDataDirectory
+	f.cfg.PGWALVolume, f.cfg.PGWALDirectory = src.cfg.PGWALVolume, src.cfg.PGWALDirectory
 	bad := map[string]func(*Config){
-		"no link":         func(cfg *Config) { cfg.Link = nil },
-		"no keys":         func(cfg *Config) { cfg.Keys = nil },
-		"bad session":     func(cfg *Config) { cfg.Session = "Not_A_Label" },
-		"no data channel": func(cfg *Config) { cfg.Channels = 0 },
-		"too many":        func(cfg *Config) { cfg.Channels = 1 << 16 },
-		"no roots":        func(cfg *Config) { cfg.Roots = nil },
-		"huge chunks":     func(cfg *Config) { cfg.Manifest.ChunkSize = wire.MaxChunk + 1 },
+		"no link":                 func(cfg *Config) { cfg.Link = nil },
+		"no keys":                 func(cfg *Config) { cfg.Keys = nil },
+		"bad session":             func(cfg *Config) { cfg.Session = "Not_A_Label" },
+		"no data channel":         func(cfg *Config) { cfg.Channels = 0 },
+		"too many":                func(cfg *Config) { cfg.Channels = 1 << 16 },
+		"no data volume":          func(cfg *Config) { cfg.PGDataVolume = "" },
+		"no data directory":       func(cfg *Config) { cfg.PGDataDirectory = "" },
+		"WAL volume alone":        func(cfg *Config) { cfg.PGWALDirectory = "" },
+		"WAL directory alone":     func(cfg *Config) { cfg.PGWALVolume = "" },
+		"huge chunks":             func(cfg *Config) { cfg.ChunkSize = wire.MaxChunk + 1 },
+		"database is not stopped": func(cfg *Config) { cfg.AcceptState = pgcontrol.StateShutDownInRecovery },
 	}
 	for name, change := range bad {
 		t.Run(name, func(t *testing.T) {
-			if err := f.run(change)(); err == nil {
-				t.Error("got no error")
+			cfg := f.cfg
+			change(&cfg)
+			// A config that passes would wait for the head. The refusal must come before that.
+			ctx, cancel := context.WithTimeout(t.Context(), wait)
+			defer cancel()
+			if err := Run(ctx, cfg); err == nil || ctx.Err() != nil {
+				t.Errorf("got %v, want a refusal before the first attempt", err)
 			}
 		})
 	}
 	if len(f.ctrl) != 0 {
 		t.Error("a bad config reached the head")
+	}
+}
+
+// Run reads the control file itself: the first report and the manifest name the database.
+func TestRunReadsTheControlFile(t *testing.T) {
+	f := newFixture(t)
+	src := newSource(t, sampleShutDown, true)
+	cfg := src.cfg
+	cfg.Link, cfg.Keys, cfg.Session, cfg.Channels, cfg.Progress = f.cfg.Link, f.cfg.Keys, testSession, 1, f.cfg.Progress
+	done := make(chan error, 1)
+	go func() { done <- Run(t.Context(), cfg) }()
+	conn := f.attempt()
+	m := f.open(conn)
+	if m.Identity[manifest.IdentitySystemIdentifier] != testSystem || m.Identity[manifest.IdentityClusterState] != pgcontrol.StateShutDown {
+		t.Errorf("identity is %v", m.Identity)
+	}
+	f.write(conn, &wire.Envelope{Type: msgReady, Committed: true})
+	f.write(conn, &wire.Envelope{Type: msgDone})
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(wait):
+		t.Fatal("the sender did not return")
+	}
+	reports := f.reports()
+	walk := wire.Progress{
+		Role: roleSender, Step: "walk", ChunksTotal: m.NumChunks(), BytesTotal: m.TotalBytes(),
+		SystemIdentifier: testSystem, ClusterState: pgcontrol.StateShutDown,
+	}
+	if reports[0] != walk {
+		t.Errorf("first report %+v, want %+v", reports[0], walk)
 	}
 }
 
@@ -736,7 +837,7 @@ func TestRunEndsWithContext(t *testing.T) {
 	cfg.RetryFor = time.Minute
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- Run(ctx, cfg) }()
+	go func() { done <- f.send(ctx, cfg) }()
 	cancel()
 	select {
 	case err := <-done:

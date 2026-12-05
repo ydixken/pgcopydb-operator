@@ -35,7 +35,7 @@ func TestParseSamples(t *testing.T) {
 	stopped := Data{
 		SystemIdentifier: 7000000000000000001, State: "shut down",
 		CheckpointLSN: 0x1_ABC000F0, RedoLSN: 0x1_ABC00010,
-		RedoWALFile: "0000000200000001000000AB", Timeline: 2,
+		RedoWALFile: "0000000200000001000000AB", Timeline: 2, PrevTimeline: 2,
 		ControlVersion: 1700, CatalogVersion: 202406281,
 		MaxAlign: 8, BlockSize: 8192, BlocksPerSegment: 131072,
 		WALBlockSize: 8192, WALSegmentSize: 16777216, MaxIdentifierLength: 64,
@@ -46,11 +46,12 @@ func TestParseSamples(t *testing.T) {
 	}
 	running := stopped
 	running.SystemIdentifier = 7000000000000000002
-	running.State = "in production"
+	running.State = inProduction
 	running.CheckpointLSN = 0x2_34560100
 	running.RedoLSN = 0x2_34560010
 	running.RedoWALFile = "000000030000000200000034"
 	running.Timeline = 3
+	running.PrevTimeline = 3
 	running.MaxConnections = 125
 	running.MaxWorkerProcesses = 16
 	running.MaxWALSenders = 12
@@ -91,7 +92,7 @@ func TestParseInvalidValue(t *testing.T) {
 	for _, tc := range []struct {
 		name, from, to string
 	}{
-		{"empty state", "in production", "  "},
+		{"empty state", inProduction, "  "},
 		{"negative unsigned", "7000000000000000002", "-1"},
 		{"system identifier overflow", "7000000000000000002", "18446744073709551616"},
 		{"catalog version overflow", "202406281", "4294967296"},

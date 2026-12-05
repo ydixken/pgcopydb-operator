@@ -654,6 +654,7 @@ Its standbys must be streaming and caught up.
 ## Proxy mode
 
 `spec.clone.mode: proxy` copies the data directory of a stopped source database to the volumes of a target database.
+It also copies the WAL files that PostgreSQL needs when it starts on the copy.
 The copy uses a relay, so the source database and the target database do not need a route to each other.
 If the mode is unset or is `pgcopydb`, the operator uses the logical copy that the other sections of this page describe.
 The mode is immutable.
@@ -688,7 +689,8 @@ spec:
     link: {mode: dial, address: "relay.example:5432"}
     manual:
       volumes:
-        - {name: pgdata, claimName: src-data}
+        pgdata: {claimName: src-data, directory: pg17}
+        pgwal: {claimName: src-wal, directory: pg17_wal}   # do not set pgwal when the WAL is in pg_wal in the data directory
 ```
 
 ```yaml
@@ -703,7 +705,8 @@ spec:
       instances:
         - name: a
           volumes:
-            - {name: pgdata, claimName: dst-a-data}
+            pgdata: {claimName: dst-a-data, directory: pg17}
+            pgwal: {claimName: dst-a-wal, directory: pg17_wal}
 ```
 
 ```yaml
@@ -725,6 +728,13 @@ Admission applies these rules:
 - The role `relay` requires `peers` and forbids `platform`, `clusterRef`, `link` and `manual`.
 - The roles `sender` and `receiver` require `platform` and `link` and forbid `peers`.
 - The platform `manual` requires `manual`, with `volumes` for a sender and `instances` for a receiver.
+- `manual.volumes` and the `volumes` of each instance require `pgdata`, and `pgwal` is optional.
+- Each of these volumes requires `claimName` and `directory`.
+- `directory` is a path relative to the root of the volume.
+  Admission refuses an absolute path, a path with a `..` part, and a path with a part that starts with a period.
+- If `pgdata` and `pgwal` name the same claim, their directories must be different, and one must not be in the other.
+- Each `manual.exclude` pattern starts with `pgdata:` or `pgwal:`.
+- `manual.walFiles` is `required` or `all`.
 
 Every name in `spec.proxy` refers to an object in the namespace of the Migration.
 The fields of `spec.proxy` are:
@@ -747,10 +757,10 @@ The fields of `spec.proxy` are:
 | `postCopy` | receiver | `recreateStanza` and `fullBackup`. |
 | `peerFacts` | receiver | The facts that the sender published. This field is mutable. |
 | `peers.sender`, `peers.receiver` | relay | The `mode` and `address` of each leg. |
-| `manual.volumes` | sender | The volumes that the sender reads, each with `name` and `claimName`. |
+| `manual.volumes` | sender | The volumes `pgdata` and `pgwal` that the sender reads, each with `claimName` and `directory`. |
 | `manual.instances` | receiver | The target instances, each with `name` and `volumes`. |
-| `manual.exclude`, `manual.only` | sender | The `root:glob` patterns that select what the sender copies. |
-| `manual.hold` | sender | The `root:path` files that the target moves into position last. |
+| `manual.exclude` | sender | The `volume:glob` patterns that the sender does not copy. |
+| `manual.walFiles` | sender | `required` or `all`: the files that the sender copies from the WAL directory. The default is `required`. |
 
 `link.service` accepts these fields:
 
@@ -764,10 +774,8 @@ On a relay leg, `listen` means that the peer dials the relay.
 On a relay leg, `dial` means that the relay dials the peer at `address`.
 The relay serves the number of channels in its `transfer.channels`, so that value must not be less than the value of the sender.
 
-The `name` of a volume is the root name of that volume, and the two sides must use the same names.
-The helper pod mounts the volume at `/roots/<name>`.
-The sender mounts its volumes read-only.
 `runAsUser` must be the owner of the database files, because the helper pods run without root privileges.
+[The volumes and the directories](#the-volumes-and-the-directories) explains the fields of `manual`.
 
 The session Secret in `session.secretRef` contains, as keys, the files that `manager proxy keygen` writes for the role:
 
@@ -782,6 +790,88 @@ The session Secret in `session.secretRef` contains, as keys, the files that `man
 > A different platform gets `Validated=False` with the reason `PlatformUnsupported`.
 > `link.takeover` gets `Validated=False` with the reason `TakeoverUnsupported`.
 > The platform `manual` has no approval gates and no post-copy steps, so this platform does not read `approvals` and `postCopy`.
+
+### The volumes and the directories
+
+`manual.volumes` of a sender and the `volumes` of each instance of a receiver have the same two fields:
+
+- `pgdata` is the volume that contains the data directory.
+- `pgwal` is the volume that contains the WAL directory.
+  Do not set `pgwal` when the WAL is in `pg_wal` in the data directory.
+  The WAL directory can also be a different directory on the data volume, for example `pg17_wal` adjacent to `pg17`.
+  Then set `pgwal` with the claim of `pgdata` and with that directory.
+
+Each volume has `claimName` and `directory`.
+`directory` is the PostgreSQL directory in the volume, relative to the root of the volume, for example `pg17` or `pg17_wal`.
+The copy contains only these two directories:
+
+- The sender reads no file outside them.
+  So a directory `lost+found` in the root of a volume is not in the copy, and it needs no `exclude` pattern.
+- A writer writes the files of the copy only into them.
+  A writer keeps its record in the directory `.pgcopydb-proxy` in the root of the data volume, outside the data directory.
+
+The paths of the copy are relative to the directory.
+So the directory names can be different on the two sides.
+One side can have a WAL volume while the other side has its WAL in `pg_wal` in the data directory.
+
+The helper pod mounts the data volume at `/volumes/pgdata` and the WAL volume at `/volumes/pgwal`.
+If `pgdata` and `pgwal` name the same claim, the helper pod mounts that one volume at the two paths.
+The sender mounts its volumes read-only.
+
+A `manual.exclude` pattern has the form `volume:glob`.
+`volume` is `pgdata` or `pgwal`, and the glob is relative to the directory of that volume.
+The pattern excludes the entry and all entries below it.
+A receiver does not read `exclude` and `walFiles`.
+
+The sender never copies the entry `pg_wal` of the data directory:
+
+- With `pgwal`, `pg_wal` in the data directory can be a symbolic link, or it can be absent.
+  The sender does not follow the symbolic link.
+- Without `pgwal`, `pg_wal` in the data directory must be a directory.
+  Its files go to the WAL directory of the target.
+
+A writer creates no symbolic link.
+If a target instance has `pgwal`, `pg_wal` in its data directory must stay a symbolic link to its WAL directory.
+Keep that symbolic link when you empty the target, or create it before you start the target database.
+
+Each writer keeps `global/pg_control` and `PG_VERSION` out of the data directory until the verification of the copy succeeds.
+PostgreSQL does not start without these two files.
+
+> [!warning]
+> An earlier release candidate had a list in `manual.volumes`, and it had the fields `manual.only` and `manual.hold`.
+> This release does not convert a Migration of that form.
+> Before you upgrade the CRD and the manager, delete every Migration that has `spec.clone.mode: proxy`.
+> The manager cannot read a stored Migration of that form.
+> One such Migration can stop the manager for every Migration in the namespaces that the manager watches.
+
+### What the sender checks and copies
+
+Before the sender connects, it reads `global/pg_control` in the data directory.
+The sender accepts only a database that stopped cleanly:
+
+- `shut down` is the cluster state of a primary that stopped cleanly.
+- `shut down in recovery` is the cluster state of a standby that stopped cleanly.
+
+For any other cluster state, the send Job fails, and no file goes to the target.
+
+`manual.walFiles` selects the files that the sender copies from the WAL directory.
+With `required`, which is the default, the sender copies these files:
+
+- The REDO segment of the latest checkpoint, and each WAL segment file with a higher number, on every timeline.
+- Each `*.history` file.
+
+The REDO segment is the WAL segment file that contains the REDO location of the latest checkpoint.
+PostgreSQL reads the WAL from that location when it starts.
+The sender does not copy the older WAL segment files, the directory `archive_status`, or any other entry of the WAL directory.
+PostgreSQL renames old WAL segment files for later use.
+Those files have higher numbers than the REDO segment, so they are in the copy.
+
+With `all`, the sender copies the full WAL directory.
+Use `all` when the data directory contains a file `backup_label`, because the sender refuses that file with `required`.
+
+In the two cases, the send Job fails if the files of the copy do not contain the REDO segment.
+For the cluster state `shut down in recovery`, the send Job also fails if they do not contain the segment of the minimum recovery point.
+[The sender refuses the source](troubleshooting.md#the-sender-refuses-the-source) lists each message.
 
 ### What the operator creates
 
@@ -828,6 +918,9 @@ The operator does not read `spec.suspend` on a proxy Migration.
 
 On a sender or a receiver, `status.proxy` contains the step, the bytes and the chunks from the last progress line of the Job log.
 It also contains `lastError`.
+`status.proxy.systemIdentifier` and `status.proxy.clusterState` contain the values that the sender read from `global/pg_control`.
+A sender shows them before its peer connects.
+A receiver shows them after it gets the list of files from the sender.
 `status.progress` also contains the byte totals.
 
 On a relay, `status.proxy` contains `peers`.

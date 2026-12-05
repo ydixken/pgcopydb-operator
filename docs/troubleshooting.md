@@ -69,6 +69,8 @@ When the pod is already gone, the condition carries only the Job message.
 | [Phase `Failed` with reason `PlatformUnsupported`](#phase-failed-with-reason-platformunsupported) | Proxy mode |
 | [Phase `Failed` with reason `TakeoverUnsupported`](#phase-failed-with-reason-takeoverunsupported) | Proxy mode |
 | [A proxy Migration stays in `Cloning` and `bytesDone` does not increase](#a-proxy-copy-waits-for-its-peer) | Proxy mode |
+| [A sender is `Failed` and the message starts with `send:`](#the-sender-refuses-the-source) | Proxy mode |
+| [A receiver is `Failed` and the message contains `write:`](#a-writer-refuses-the-target) | Proxy mode |
 
 ## Spec and admission
 
@@ -1286,3 +1288,113 @@ The log of the Job shows each attempt:
 kubectl logs job/<name>-proxy-send --tail=5
 kubectl logs job/<name>-proxy-receive --tail=5
 ```
+
+### The sender refuses the source
+
+A sender is `Failed` with the reason `ProxyJobFailed`.
+The message and `status.proxy.lastError` contain the last log line of the send Job, and that line contains `send:`.
+The sender verifies the source before it connects, so no file goes to the target.
+
+```sh
+kubectl logs job/<name>-proxy-send --tail=5
+```
+
+Find the message in this list:
+
+- `cluster state "<state>" is not accepted`
+    - Cause: the source database did not stop cleanly, or it runs.
+      The sender reads the cluster state from `global/pg_control`.
+      It accepts only `shut down` and `shut down in recovery`.
+    - Fix: start the source database, and then stop it with a clean stop.
+- `global/pg_control:` and an error
+    - Cause: the sender cannot read the control file.
+      `volumes.pgdata.directory` is not the data directory, or the file is damaged.
+      The sender reads the control file of PostgreSQL 13 to 18, from a 64-bit build with little-endian byte order.
+    - Fix: set `volumes.pgdata.directory` to the data directory, relative to the root of the volume.
+- `the data directory:` or `the WAL directory:` and an error
+    - Cause: `directory` of that volume does not exist in the volume, or it is not a directory.
+      The sender does not accept a symbolic link there.
+    - Fix: set `directory` to the path of that directory, relative to the root of the volume.
+- `pg_wal in the data directory is a symbolic link: name the WAL volume`
+    - Cause: the source has its WAL in a WAL volume, and the Migration has no `volumes.pgwal`.
+    - Fix: set `volumes.pgwal` to the claim and the directory of the WAL.
+- `the data directory has no pg_wal directory`
+    - Cause: the Migration has no `volumes.pgwal`, and the data directory has no entry `pg_wal`.
+    - Fix: verify `volumes.pgdata.directory`.
+      If the WAL is in a different volume, set `volumes.pgwal`.
+- `pg_wal in the data directory is a directory, but a WAL volume is named: the WAL is in one place only`
+    - Cause: the Migration has `volumes.pgwal`, but the WAL of the source is in `pg_wal` in the data directory.
+    - Fix: do not set `volumes.pgwal`.
+- `the WAL directory holds no segment <file>: the REDO segment of the latest checkpoint is missing`
+    - Cause: the files of the copy do not contain the REDO segment.
+      The REDO segment is the WAL segment file that contains the REDO location of the latest checkpoint.
+      PostgreSQL reads the WAL from that location when it starts.
+      `volumes.pgwal` names a different directory, or a `manual.exclude` pattern excludes the file, or the file is not on the volume.
+      A file with the same segment number on an earlier timeline is not sufficient.
+    - Fix: verify `volumes.pgwal.directory`, and delete the `pgwal:` pattern that excludes the file.
+      If the file is not on the volume, PostgreSQL cannot start on a copy of this source.
+- `the WAL directory holds no segment <file>: the segment of the minimum recovery point is missing`
+    - Cause: the cluster state is `shut down in recovery`, and the files of the copy do not contain the segment of the minimum recovery point.
+      A standby must replay the WAL to that point before it accepts connections.
+    - Fix: use the fix for the REDO segment.
+- `<file> in the WAL directory is not a regular file`
+    - Cause: an entry has the name of a WAL segment file or of a `*.history` file.
+      But the entry is a directory, a symbolic link or a special file.
+    - Fix: examine that entry on the source volume.
+      If the copy does not need it, add the pattern `pgwal:<file>` to `manual.exclude` and set `manual.walFiles: all`.
+- `the data directory holds backup_label`
+    - Cause: with a file `backup_label`, PostgreSQL starts at an older checkpoint than the latest checkpoint.
+      The selection of `manual.walFiles: required` starts at the latest checkpoint.
+    - Fix: set `manual.walFiles: all`.
+- `is neither a directory nor a regular file` and `exclude it`
+    - Cause: a directory of the copy contains a symbolic link or a special file.
+      An example is a symbolic link for a tablespace in `pg_tblspc`.
+    - Fix: add a `manual.exclude` pattern for the entry, relative to the directory.
+      The copy does not contain a tablespace that is on a different volume.
+- `held path pgdata:<path> is not a file of the copy`
+    - Cause: a `manual.exclude` pattern excludes `global/pg_control` or `PG_VERSION`.
+    - Fix: delete that pattern.
+
+`manual` is immutable.
+So after the fix, delete the sender Migration and create it again.
+The receiver waits for the new sender.
+
+### A writer refuses the target
+
+A receiver is `Failed` with the reason `ProxyJobFailed`, and `status.proxy.lastError` contains a message with `write:`.
+A writer verifies its volumes when the sender connects, and before it writes a file.
+A writer that refuses its volumes sends the message to the receive Job, and writes no line to its own log.
+The message is the last line of the log of the receive Job.
+
+```sh
+kubectl logs job/<name>-proxy-receive --tail=5
+```
+
+Before the message, that line shows the address of the writer: `<name>-proxy-write-<instance>.<namespace>.svc:7000`.
+The address contains the name of the instance.
+
+Find the message in this list:
+
+- `the WAL directory of the target is not empty: the target has no record and must be pruned`
+    - Cause: the WAL directory of this instance contains an entry.
+      A WAL segment file or a `*.history` file from the time before the copy can change what PostgreSQL does when it starts.
+    - Fix: empty the WAL directory of this instance.
+- `<path> exists in <volume>: the target has no record and must be pruned`
+    - Cause: a file of the copy exists on the target, or the directory `.pgcopydb-proxy` exists without a complete record.
+    - Fix: empty the data directory and the WAL directory of this instance, and delete `.pgcopydb-proxy` in the root of the data volume.
+- `the target holds the record of another copy and must be pruned`
+    - Cause: the directory `.pgcopydb-proxy` in the root of the data volume contains the record of a different copy.
+      A changed source and a copy of an earlier release candidate are examples.
+    - Fix: empty the two directories of this instance, and delete `.pgcopydb-proxy`.
+- `pg_wal in the data directory of the target is a directory, but a WAL volume is named`
+    - Cause: the instance has `volumes.pgwal`, but `pg_wal` in its data directory is a directory.
+    - Fix: if the instance has a WAL volume, replace the directory `pg_wal` with a symbolic link to the WAL directory.
+      If it has no WAL volume, do not set `volumes.pgwal` for this instance.
+- `pg_wal in the data directory of the target is a symbolic link: name the WAL volume of this instance`
+    - Cause: the instance has no `volumes.pgwal`, but `pg_wal` in its data directory is a symbolic link.
+    - Fix: set `volumes.pgwal` of this instance to the claim and the directory that the symbolic link shows.
+
+A writer deletes no file, so you empty the target with the procedure of your platform.
+If the instance has a WAL volume, keep the symbolic link `pg_wal` in its data directory.
+Then delete the receiver Migration and the sender Migration, and create them again.
+See [Empty the target volumes](operations/proxy-migration-runbook.md#empty-the-target-volumes).

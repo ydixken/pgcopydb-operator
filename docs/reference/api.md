@@ -499,7 +499,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `name` _string_ | name becomes part of the names of the writer Job and of its Service. |  | MaxLength: 63 <br />Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$` <br />Required: \{\} <br /> |
-| `volumes` _[ProxyVolume](#proxyvolume) array_ | volumes are the volumes of this instance, with the root names of the sender. |  | MaxItems: 16 <br />MinItems: 1 <br />Required: \{\} <br /> |
+| `volumes` _[ProxyVolumes](#proxyvolumes)_ | volumes are the volumes of this instance. |  | Required: \{\} <br /> |
 
 
 #### ProxyLink
@@ -571,11 +571,10 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `volumes` _[ProxyVolume](#proxyvolume) array_ | volumes are the volumes a sender reads. |  | MaxItems: 16 <br />MinItems: 1 <br />Optional: \{\} <br /> |
+| `volumes` _[ProxyVolumes](#proxyvolumes)_ | volumes are the volumes a sender reads. |  | Optional: \{\} <br /> |
 | `instances` _[ProxyInstance](#proxyinstance) array_ | instances are the target instances a receiver writes to. |  | MaxItems: 16 <br />MinItems: 1 <br />Optional: \{\} <br /> |
-| `exclude` _string array_ | exclude drops the entries a "root:glob" pattern matches, and all below them. |  | MaxItems: 64 <br />items:MaxLength: 512 <br />items:MinLength: 1 <br />Optional: \{\} <br /> |
-| `only` _string array_ | only keeps, in a root that has a "root:glob" pattern here, the files a pattern matches. |  | MaxItems: 64 <br />items:MaxLength: 512 <br />items:MinLength: 1 <br />Optional: \{\} <br /> |
-| `hold` _string array_ | hold names files as "root:path" that the target moves into place last,<br />when the copy is verified. |  | MaxItems: 64 <br />items:MaxLength: 512 <br />items:MinLength: 1 <br />Optional: \{\} <br /> |
+| `exclude` _string array_ | exclude drops from the copy of a sender the entries a "volume:glob" pattern matches, and all below them.<br />volume is pgdata or pgwal, and the glob is relative to the directory of that volume. |  | MaxItems: 64 <br />items:MaxLength: 512 <br />items:MinLength: 1 <br />items:Pattern: `^(pgdata\|pgwal):.+$` <br />Optional: \{\} <br /> |
+| `walFiles` _string_ | walFiles selects what a sender takes from the WAL directory. required, the same as unset, takes the<br />segment files from the REDO segment of the latest checkpoint up and the history files. all takes the whole directory. |  | Enum: [required all] <br />Optional: \{\} <br /> |
 
 
 #### ProxyPeer
@@ -707,6 +706,8 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `step` _string_ | step is the step of the procedure the run is in. |  | Optional: \{\} <br /> |
 | `sessionID` _string_ | sessionID is the spec.proxy.session.id this status belongs to. |  | Optional: \{\} <br /> |
+| `systemIdentifier` _string_ | systemIdentifier is the database system identifier that the sender read from global/pg_control. |  | Optional: \{\} <br /> |
+| `clusterState` _string_ | clusterState is the cluster state that the sender read: "shut down" or "shut down in recovery". |  | Optional: \{\} <br /> |
 | `peers` _[ProxyPeerStatus](#proxypeerstatus) array_ | peers reports both legs of a relay. |  | Optional: \{\} <br /> |
 | `facts` _object (keys:string, values:string)_ | facts are what this side found about its database, for the peer to compare. |  | Optional: \{\} <br /> |
 | `gates` _[ProxyGate](#proxygate) array_ | gates lists the approvals the run waits for. |  | Optional: \{\} <br /> |
@@ -779,7 +780,24 @@ _Appears in:_
 
 
 
-ProxyVolume is one volume of a database instance.
+ProxyVolume is one volume of a database instance and the PostgreSQL directory in it.
+
+
+
+_Appears in:_
+- [ProxyVolumes](#proxyvolumes)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `claimName` _string_ | claimName is the PersistentVolumeClaim in the namespace of the Migration. |  | MaxLength: 253 <br />MinLength: 1 <br />Required: \{\} <br /> |
+| `directory` _string_ | directory is the PostgreSQL directory in the volume, relative to the root of<br />the volume, for example pg17 or pg17_wal. The copy reads and writes no file outside it. |  | MaxLength: 255 <br />MinLength: 1 <br />Pattern: `^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$` <br />Required: \{\} <br /> |
+
+
+#### ProxyVolumes
+
+
+
+ProxyVolumes are the volumes of one database instance, by what they hold.
 
 
 
@@ -789,8 +807,8 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `name` _string_ | name is the root name both sides use for this volume, for example pgdata.<br />The helper mounts the volume at /roots/<name>. |  | MaxLength: 63 <br />Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$` <br />Required: \{\} <br /> |
-| `claimName` _string_ | claimName is the PersistentVolumeClaim in the namespace of the Migration. |  | MaxLength: 253 <br />MinLength: 1 <br />Required: \{\} <br /> |
+| `pgdata` _[ProxyVolume](#proxyvolume)_ | pgdata holds the data directory. |  | Required: \{\} <br /> |
+| `pgwal` _[ProxyVolume](#proxyvolume)_ | pgwal holds the WAL directory. Unset means that the WAL is in pg_wal in the data directory. |  | Optional: \{\} <br /> |
 
 
 #### ProxyWriterStatus

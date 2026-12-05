@@ -42,15 +42,43 @@ const (
 	proxyLinkPort   = 5432
 	proxyWriterPort = 7000
 
-	proxyKeysMount  = "/keys"
-	proxyRootsMount = "/roots/"
+	proxyKeysMount    = "/keys"
+	proxyVolumesMount = "/volumes/"
+	// The names of the pod volumes, of their mounts and of the roots of the copy.
+	proxyVolumePGData = "pgdata"
+	proxyVolumePGWAL  = "pgwal"
 	// proxyRetryFor lets a helper outlive a relay restart or a peer that starts later.
 	proxyRetryFor = "24h"
 
 	flagSession = "--session"
 	flagKeys    = "--keys"
-	flagRoot    = "--root"
 )
+
+// The values of proxyLayout.AcceptState, which are the values of --accept-state.
+const (
+	proxyAcceptShutDown           = "shut-down"
+	proxyAcceptShutDownInRecovery = "shut-down-in-recovery"
+)
+
+// proxyLayout is what the helper Jobs of one sender or receiver copy.
+// Platform manual fills it from spec.proxy.manual, a connector from its cluster object.
+type proxyLayout struct {
+	Volumes     *v1beta1.ProxyVolumes   // sender: the volumes to read
+	Instances   []v1beta1.ProxyInstance // receiver: one writer per entry
+	Exclude     []string                // sender: "volume:glob"
+	WALFiles    string                  // sender: "" or a ProxyWALFiles value
+	AcceptState string                  // sender: "" or a proxyAccept value
+}
+
+// manualProxyLayout copies spec.proxy.manual. It leaves AcceptState empty.
+func manualProxyLayout(p *v1beta1.ProxySpec) proxyLayout {
+	return proxyLayout{
+		Volumes:   p.Manual.Volumes,
+		Instances: p.Manual.Instances,
+		Exclude:   p.Manual.Exclude,
+		WALFiles:  p.Manual.WALFiles,
+	}
+}
 
 // proxyJobName names the Job that ends the run: send for a sender, receive for a receiver.
 func proxyJobName(m *v1beta1.Migration) string {
@@ -76,10 +104,17 @@ func proxyLabels(m *v1beta1.Migration, role, instance string) map[string]string 
 	return l
 }
 
-func proxyRootArgs(volumes []v1beta1.ProxyVolume) []string {
-	args := make([]string, 0, 2*len(volumes))
-	for _, v := range volumes {
-		args = append(args, flagRoot, v.Name+"="+proxyRootsMount+v.Name)
+// proxyVolumeArgs names the mounts and the directories. The WAL pair is absent
+// when the WAL is in pg_wal in the data directory.
+func proxyVolumeArgs(v v1beta1.ProxyVolumes) []string {
+	args := []string{
+		"--pgdata-volume", proxyVolumesMount + proxyVolumePGData,
+		"--pgdata-directory", v.PGData.Directory,
+	}
+	if v.PGWAL != nil {
+		args = append(args,
+			"--pgwal-volume", proxyVolumesMount+proxyVolumePGWAL,
+			"--pgwal-directory", v.PGWAL.Directory)
 	}
 	return args
 }
@@ -93,11 +128,11 @@ func proxyLinkArgs(link *v1beta1.ProxyLink) []string {
 }
 
 // buildProxyMainJob builds the send Job of a sender or the receive Job of a receiver.
-func buildProxyMainJob(m *v1beta1.Migration, image string) *batchv1.Job {
+func buildProxyMainJob(m *v1beta1.Migration, image string, layout proxyLayout) *batchv1.Job {
 	p := m.Spec.Proxy
 	if p.Role == v1beta1.ProxyRoleReceiver {
 		args := append([]string{proxyName, "receive", flagSession, p.Session.ID, flagKeys, proxyKeysMount}, proxyLinkArgs(p.Link)...)
-		for _, inst := range p.Manual.Instances {
+		for _, inst := range layout.Instances {
 			args = append(args, "--writer",
 				fmt.Sprintf("%s.%s.svc:%d", proxyWriterName(m, inst.Name), m.Namespace, proxyWriterPort))
 		}
@@ -110,35 +145,37 @@ func buildProxyMainJob(m *v1beta1.Migration, image string) *batchv1.Job {
 	}
 	args := append([]string{proxyName, "send", flagSession, p.Session.ID, flagKeys, proxyKeysMount}, proxyLinkArgs(p.Link)...)
 	args = append(args, "--channels", strconv.Itoa(int(channels)))
-	args = append(args, proxyRootArgs(p.Manual.Volumes)...)
-	for _, v := range p.Manual.Exclude {
+	args = append(args, proxyVolumeArgs(*layout.Volumes)...)
+	// The helper selects the WAL itself unless it is told to take all of it.
+	if layout.WALFiles == v1beta1.ProxyWALFilesAll {
+		args = append(args, "--wal-files", layout.WALFiles)
+	}
+	if layout.AcceptState != "" {
+		args = append(args, "--accept-state", layout.AcceptState)
+	}
+	for _, v := range layout.Exclude {
 		args = append(args, "--exclude", v)
-	}
-	for _, v := range p.Manual.Only {
-		args = append(args, "--only", v)
-	}
-	for _, v := range p.Manual.Hold {
-		args = append(args, "--hold", v)
 	}
 	if p.Transfer.ChunkSize != nil {
 		args = append(args, "--chunk-size", strconv.FormatInt(p.Transfer.ChunkSize.Value(), 10))
 	}
 	args = append(args, "--retry-for", proxyRetryFor)
-	return proxyJobSkeleton(m, image, proxyJobName(m), proxyLabels(m, p.Role, ""), args, p.Manual.Volumes, false)
+	return proxyJobSkeleton(m, image, proxyJobName(m), proxyLabels(m, p.Role, ""), args, layout.Volumes, false)
 }
 
 func buildProxyWriterJob(m *v1beta1.Migration, image string, inst v1beta1.ProxyInstance) *batchv1.Job {
 	p := m.Spec.Proxy
 	args := append([]string{proxyName, "write", flagSession, p.Session.ID, flagKeys, proxyKeysMount,
-		"--listen", ":" + strconv.Itoa(proxyWriterPort)}, proxyRootArgs(inst.Volumes)...)
-	return proxyJobSkeleton(m, image, proxyWriterName(m, inst.Name), proxyLabels(m, proxyRoleWriter, inst.Name), args, inst.Volumes, true)
+		"--listen", ":" + strconv.Itoa(proxyWriterPort)}, proxyVolumeArgs(inst.Volumes)...)
+	return proxyJobSkeleton(m, image, proxyWriterName(m, inst.Name), proxyLabels(m, proxyRoleWriter, inst.Name), args, &inst.Volumes, true)
 }
 
 // proxyJobSkeleton is the pod every helper runs in. Only a writer may write to
 // its volumes: a sender mounts them read-only and sets no fsGroup, so the
-// kubelet never changes the owner of a file of the source.
+// kubelet never changes the owner of a file of the source. volumes is nil for
+// the receive Job, which holds no data volume.
 func proxyJobSkeleton(
-	m *v1beta1.Migration, image, name string, podLabels map[string]string, args []string, roots []v1beta1.ProxyVolume, write bool,
+	m *v1beta1.Migration, image, name string, podLabels map[string]string, args []string, volumes *v1beta1.ProxyVolumes, write bool,
 ) *batchv1.Job {
 	p := m.Spec.Proxy
 	uid := ptr.Deref(p.RunAsUser, 26)
@@ -157,20 +194,31 @@ func proxyJobSkeleton(
 	if p.Role == v1beta1.ProxyRoleSender {
 		keysDir = v1beta1.ProxyRoleSender
 	}
-	volumes := make([]corev1.Volume, 0, 1+len(roots))
-	volumes = append(volumes, corev1.Volume{
+	podVolumes := []corev1.Volume{{
 		Name:         "keys",
 		VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: p.Session.SecretRef.Name}},
-	})
-	mounts := make([]corev1.VolumeMount, 0, 1+len(roots))
-	mounts = append(mounts, corev1.VolumeMount{Name: "keys", MountPath: proxyKeysMount + "/" + keysDir, ReadOnly: true})
-	for i, root := range roots {
-		// Numbered: a root name of 63 characters leaves no room for a prefix.
-		volume := "root-" + strconv.Itoa(i)
-		volumes = append(volumes, corev1.Volume{Name: volume, VolumeSource: corev1.VolumeSource{
-			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: root.ClaimName, ReadOnly: !write},
-		}})
-		mounts = append(mounts, corev1.VolumeMount{Name: volume, MountPath: proxyRootsMount + root.Name, ReadOnly: !write})
+	}}
+	mounts := []corev1.VolumeMount{{Name: "keys", MountPath: proxyKeysMount + "/" + keysDir, ReadOnly: true}}
+	// mount puts a claim at /volumes/<name>. A claim that the pod has already gets
+	// a second mount of its pod volume: a kubelet up to 1.34 never starts a pod
+	// that names one claim in two pod volumes.
+	mount := func(name string, v *v1beta1.ProxyVolume) {
+		if v == nil {
+			return
+		}
+		podVolume := name
+		if name != proxyVolumePGData && v.ClaimName == volumes.PGData.ClaimName {
+			podVolume = proxyVolumePGData
+		} else {
+			podVolumes = append(podVolumes, corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: v.ClaimName, ReadOnly: !write},
+			}})
+		}
+		mounts = append(mounts, corev1.VolumeMount{Name: podVolume, MountPath: proxyVolumesMount + name, ReadOnly: !write})
+	}
+	if volumes != nil {
+		mount(proxyVolumePGData, &volumes.PGData)
+		mount(proxyVolumePGWAL, volumes.PGWAL)
 	}
 	return &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: m.Namespace, Labels: podLabels},
@@ -185,7 +233,7 @@ func proxyJobSkeleton(
 					SecurityContext:              podSecurity,
 					NodeSelector:                 m.Spec.Runner.NodeSelector,
 					Tolerations:                  m.Spec.Runner.Tolerations,
-					Volumes:                      volumes,
+					Volumes:                      podVolumes,
 					Containers: []corev1.Container{{
 						// The log reader of the manager asks for this container by name.
 						Name:         workerContainer,

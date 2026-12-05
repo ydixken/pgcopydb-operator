@@ -2,7 +2,8 @@
 # One writer for each target instance writes the files that the sender sends.
 # Each writer then reads the files again and compares the checksums.
 # Create this Migration after the relay and before the sender.
-# The target volumes MUST NOT contain a file of the copy.
+# The directories of the target MUST NOT contain a file of the copy, and the WAL directory MUST be empty.
+# The directory names can be different from those of the sender.
 # The operator does not start the target database.
 # Proxy mode is experimental.
 # For details, see docs/operations/proxy-migration-runbook.md.
@@ -28,4 +29,6 @@ spec:
       instances:
         - name: a  # a part of the writer name: billing-target-proxy-write-a
           volumes:
-            - {name: pgdata, claimName: billing-target-data}  # the same root name
+            pgdata: {claimName: billing-target-data, directory: pg17}
+            # remove pgwal when this instance has its WAL in pg_wal in the data directory
+            pgwal: {claimName: billing-target-wal, directory: pg17_wal}

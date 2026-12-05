@@ -246,6 +246,8 @@ func (h *head) report(step string) {
 	if h.m != nil {
 		p.ChunksTotal, p.BytesTotal = h.m.NumChunks(), h.m.TotalBytes()
 		p.ChunksDone, p.BytesDone = uint64(len(h.done)), h.bytesDone
+		p.SystemIdentifier = h.m.Identity[manifest.IdentitySystemIdentifier]
+		p.ClusterState = h.m.Identity[manifest.IdentityClusterState]
 	}
 	h.mu.Unlock()
 	h.cfg.Progress(p)

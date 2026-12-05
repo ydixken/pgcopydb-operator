@@ -846,6 +846,12 @@ const (
 	ProxyLinkDial   = "dial"
 )
 
+// The spec.proxy.manual.walFiles values.
+const (
+	ProxyWALFilesRequired = "required"
+	ProxyWALFilesAll      = "all"
+)
+
 // ProxyLocalRef names an object in the namespace of the Migration.
 type ProxyLocalRef struct {
 	// +kubebuilder:validation:MinLength=1
@@ -989,20 +995,33 @@ type ProxyPeers struct {
 	Receiver ProxyPeer `json:"receiver"`
 }
 
-// ProxyVolume is one volume of a database instance.
+// ProxyVolume is one volume of a database instance and the PostgreSQL directory in it.
 type ProxyVolume struct {
-	// name is the root name both sides use for this volume, for example pgdata.
-	// The helper mounts the volume at /roots/<name>.
-	// +kubebuilder:validation:MaxLength=63
-	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
-	// +required
-	Name string `json:"name"`
-
 	// claimName is the PersistentVolumeClaim in the namespace of the Migration.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	// +required
 	ClaimName string `json:"claimName"`
+
+	// directory is the PostgreSQL directory in the volume, relative to the root of
+	// the volume, for example pg17 or pg17_wal. The copy reads and writes no file outside it.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$`
+	// +required
+	Directory string `json:"directory"`
+}
+
+// ProxyVolumes are the volumes of one database instance, by what they hold.
+// +kubebuilder:validation:XValidation:rule="!has(self.pgwal) || self.pgwal.claimName != self.pgdata.claimName || (self.pgwal.directory != self.pgdata.directory && !self.pgwal.directory.startsWith(self.pgdata.directory + '/') && !self.pgdata.directory.startsWith(self.pgwal.directory + '/'))",message="pgdata and pgwal must not name the same directory of one claim, or one inside the other"
+type ProxyVolumes struct {
+	// pgdata holds the data directory.
+	// +required
+	PGData ProxyVolume `json:"pgdata"`
+
+	// pgwal holds the WAL directory. Unset means that the WAL is in pg_wal in the data directory.
+	// +optional
+	PGWAL *ProxyVolume `json:"pgwal,omitempty"`
 }
 
 // ProxyInstance is one target instance. Each instance gets its own writer.
@@ -1013,25 +1032,17 @@ type ProxyInstance struct {
 	// +required
 	Name string `json:"name"`
 
-	// volumes are the volumes of this instance, with the root names of the sender.
-	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=16
-	// +listType=map
-	// +listMapKey=name
+	// volumes are the volumes of this instance.
 	// +required
-	Volumes []ProxyVolume `json:"volumes"`
+	Volumes ProxyVolumes `json:"volumes"`
 }
 
 // ProxyManual names the volumes for platform manual. The operator stops and
 // starts no database there, so the volumes MUST be unmounted.
 type ProxyManual struct {
 	// volumes are the volumes a sender reads.
-	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=16
-	// +listType=map
-	// +listMapKey=name
 	// +optional
-	Volumes []ProxyVolume `json:"volumes,omitempty"`
+	Volumes *ProxyVolumes `json:"volumes,omitempty"`
 
 	// instances are the target instances a receiver writes to.
 	// +kubebuilder:validation:MinItems=1
@@ -1041,30 +1052,21 @@ type ProxyManual struct {
 	// +optional
 	Instances []ProxyInstance `json:"instances,omitempty"`
 
-	// exclude drops the entries a "root:glob" pattern matches, and all below them.
+	// exclude drops from the copy of a sender the entries a "volume:glob" pattern matches, and all below them.
+	// volume is pgdata or pgwal, and the glob is relative to the directory of that volume.
 	// +kubebuilder:validation:MaxItems=64
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=512
+	// +kubebuilder:validation:items:Pattern=`^(pgdata|pgwal):.+$`
 	// +listType=atomic
 	// +optional
 	Exclude []string `json:"exclude,omitempty"`
 
-	// only keeps, in a root that has a "root:glob" pattern here, the files a pattern matches.
-	// +kubebuilder:validation:MaxItems=64
-	// +kubebuilder:validation:items:MinLength=1
-	// +kubebuilder:validation:items:MaxLength=512
-	// +listType=atomic
+	// walFiles selects what a sender takes from the WAL directory. required, the same as unset, takes the
+	// segment files from the REDO segment of the latest checkpoint up and the history files. all takes the whole directory.
+	// +kubebuilder:validation:Enum=required;all
 	// +optional
-	Only []string `json:"only,omitempty"`
-
-	// hold names files as "root:path" that the target moves into place last,
-	// when the copy is verified.
-	// +kubebuilder:validation:MaxItems=64
-	// +kubebuilder:validation:items:MinLength=1
-	// +kubebuilder:validation:items:MaxLength=512
-	// +listType=atomic
-	// +optional
-	Hold []string `json:"hold,omitempty"`
+	WALFiles string `json:"walFiles,omitempty"`
 }
 
 // ProxySpec configures one role of a proxy run. Three Migrations with the same
@@ -1507,6 +1509,14 @@ type ProxyStatus struct {
 	// sessionID is the spec.proxy.session.id this status belongs to.
 	// +optional
 	SessionID string `json:"sessionID,omitempty"`
+
+	// systemIdentifier is the database system identifier that the sender read from global/pg_control.
+	// +optional
+	SystemIdentifier string `json:"systemIdentifier,omitempty"`
+
+	// clusterState is the cluster state that the sender read: "shut down" or "shut down in recovery".
+	// +optional
+	ClusterState string `json:"clusterState,omitempty"`
 
 	// peers reports both legs of a relay.
 	// +listType=map

@@ -6,6 +6,9 @@ Latest checkpoint location:           2/34560100
 Latest checkpoint's REDO location:    2/34560010
 Latest checkpoint's REDO WAL file:    000000030000000200000034
 Latest checkpoint's TimeLineID:       3
+Latest checkpoint's PrevTimeLineID:   3
+Minimum recovery ending location:     0/0
+Min recovery ending loc's timeline:   0
 max_connections setting:              125
 max_worker_processes setting:         16
 max_wal_senders setting:              12

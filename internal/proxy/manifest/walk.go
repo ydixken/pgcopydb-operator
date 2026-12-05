@@ -19,7 +19,6 @@ package manifest
 import (
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -27,8 +26,11 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/ydixken/pgcopydb-operator/internal/proxy/pgcontrol"
 )
 
 const (
@@ -37,27 +39,28 @@ const (
 	maxChunkSize = math.MaxInt32
 	// The writer keeps its record here, so it is never part of a copy.
 	recordDir = ".pgcopydb-proxy"
+	// The WAL travels in root pgwal, so root pgdata never holds this entry of the data directory.
+	walDir = "pg_wal"
+
+	// PostgreSQL does not start without these two files of root pgdata.
+	// A writer holds them back until the commit.
+	PathVersion = "PG_VERSION"
+	PathControl = "global/pg_control"
 )
 
-// Walk records every directory and regular file under the roots. It follows
-// nothing: a symlink or special file that no Exclude drops is an error,
-// because skipping it in silence would lose it.
-func Walk(roots []RootDir, opt Options) (*Manifest, error) {
-	m := &Manifest{Version: 1, ChunkSize: opt.ChunkSize, Identity: maps.Clone(opt.Identity)}
+// Walk records every directory and regular file of the data directory and of
+// the WAL directory. It follows nothing: a symlink or special file that is in
+// the copy is an error, because skipping it in silence would lose it.
+func Walk(pgdata, pgwal string, opt Options) (*Manifest, error) {
+	m := &Manifest{
+		Version: Version, ChunkSize: opt.ChunkSize,
+		Roots: []string{RootPGData, RootPGWAL}, Identity: maps.Clone(opt.Identity),
+	}
 	if m.ChunkSize == 0 {
 		m.ChunkSize = defaultChunkSize
 	}
 	if m.ChunkSize < 0 || m.ChunkSize > maxChunkSize {
 		return nil, fmt.Errorf("manifest: chunk size %d is out of range", m.ChunkSize)
-	}
-	if len(roots) == 0 {
-		return nil, errors.New("manifest: no roots")
-	}
-	for _, r := range roots {
-		if r.Name == "" || strings.Contains(r.Name, ":") || slices.Contains(m.Roots, r.Name) {
-			return nil, fmt.Errorf("manifest: root name %q is empty, repeated or holds a colon", r.Name)
-		}
-		m.Roots = append(m.Roots, r.Name)
 	}
 	validGlob := func(p string) bool {
 		_, err := path.Match(p, "")
@@ -67,16 +70,18 @@ func Walk(roots []RootDir, opt Options) (*Manifest, error) {
 	if err != nil {
 		return nil, err
 	}
-	only, err := byRoot(m.Roots, opt.Only, "only", validGlob)
-	if err != nil {
-		return nil, err
-	}
 	held, err := byRoot(m.Roots, opt.Held, "held", fs.ValidPath)
 	if err != nil {
 		return nil, err
 	}
-	for _, r := range roots {
-		entries, err := walkRoot(r, exclude[r.Name], only[r.Name], held[r.Name])
+	for _, r := range []struct {
+		name, dir string
+		keep      func(rel string) bool
+	}{
+		{RootPGData, pgdata, func(rel string) bool { return rel != walDir }},
+		{RootPGWAL, pgwal, opt.WAL},
+	} {
+		entries, err := walkRoot(r.name, r.dir, exclude[r.name], held[r.name], r.keep)
 		if err != nil {
 			return nil, err
 		}
@@ -115,25 +120,26 @@ func matchAny(patterns []string, name string) bool {
 	})
 }
 
-func walkRoot(r RootDir, exclude, only, held []string) ([]Entry, error) {
+// walkRoot records one root. keep, when set, says which paths the root takes at all.
+func walkRoot(name, dir string, exclude, held []string, keep func(rel string) bool) ([]Entry, error) {
 	var entries []Entry
-	err := filepath.WalkDir(r.Dir, func(p string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if p == r.Dir {
+		if p == dir {
 			if !d.IsDir() {
-				return fmt.Errorf("%s is not a directory", r.Dir)
+				return fmt.Errorf("%s is not a directory", dir)
 			}
 			return nil
 		}
-		rel, err := filepath.Rel(r.Dir, p)
+		rel, err := filepath.Rel(dir, p)
 		if err != nil {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
 		// A skipped directory takes its content along, so a match on a parent drops the children.
-		if rel == recordDir || matchAny(exclude, rel) {
+		if rel == recordDir || (keep != nil && !keep(rel)) || matchAny(exclude, rel) {
 			if d.IsDir() {
 				return fs.SkipDir
 			}
@@ -147,7 +153,7 @@ func walkRoot(r RootDir, exclude, only, held []string) ([]Entry, error) {
 		if err != nil {
 			return err
 		}
-		e := Entry{Root: r.Name, Path: rel, Mode: uint32(info.Mode().Perm())}
+		e := Entry{Root: name, Path: rel, Mode: uint32(info.Mode().Perm())}
 		switch {
 		case info.IsDir():
 			e.Dir = true
@@ -160,25 +166,13 @@ func walkRoot(r RootDir, exclude, only, held []string) ([]Entry, error) {
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("manifest: root %s: %w", r.Name, err)
-	}
-	if len(only) > 0 {
-		keep := map[string]bool{}
-		for _, e := range entries {
-			if e.Dir || !matchAny(only, e.Path) {
-				continue
-			}
-			for p := e.Path; p != "."; p = path.Dir(p) {
-				keep[p] = true
-			}
-		}
-		entries = slices.DeleteFunc(entries, func(e Entry) bool { return !keep[e.Path] })
+		return nil, fmt.Errorf("manifest: root %s: %w", name, err)
 	}
 	// A held path that names no file would let the target start without its gate.
 	for _, h := range held {
 		i := slices.IndexFunc(entries, func(e Entry) bool { return e.Path == h })
 		if i < 0 || entries[i].Dir {
-			return nil, fmt.Errorf("manifest: held path %s:%s is not a file of the copy", r.Name, h)
+			return nil, fmt.Errorf("manifest: held path %s:%s is not a file of the copy", name, h)
 		}
 		entries[i].Held = true
 	}
@@ -254,26 +248,43 @@ func (m *Manifest) Locate(id uint64) (entry int, offset int64, length int, err e
 	return 0, 0, 0, fmt.Errorf("manifest: chunk %d is out of range", id)
 }
 
-// Validate checks a manifest that came from the network. Every path a writer
-// derives from it stays inside a known root and outside the writer's record.
-func (m *Manifest) Validate() error {
-	if m.Version != 1 {
+// validateHead checks what a manifest says about the copy as a whole: its
+// shape, and the stopped database that it comes from.
+func (m *Manifest) validateHead() error {
+	if m.Version != Version {
 		return fmt.Errorf("manifest: unsupported version %d", m.Version)
 	}
 	if m.ChunkSize <= 0 || m.ChunkSize > maxChunkSize {
 		return fmt.Errorf("manifest: chunk size %d is out of range", m.ChunkSize)
 	}
-	for i, r := range m.Roots {
-		if r == "" || slices.Contains(m.Roots[:i], r) {
-			return fmt.Errorf("manifest: root name %q is empty or repeated", r)
-		}
+	if !slices.Equal(m.Roots, []string{RootPGData, RootPGWAL}) {
+		return fmt.Errorf("manifest: roots are %q, want %s and %s", m.Roots, RootPGData, RootPGWAL)
+	}
+	if id, err := strconv.ParseUint(m.Identity[IdentitySystemIdentifier], 10, 64); err != nil || id == 0 {
+		return fmt.Errorf("manifest: identity %s is %q, want a decimal number that is not 0",
+			IdentitySystemIdentifier, m.Identity[IdentitySystemIdentifier])
+	}
+	if state := m.Identity[IdentityClusterState]; state != pgcontrol.StateShutDown && state != pgcontrol.StateShutDownInRecovery {
+		return fmt.Errorf("manifest: identity %s is %q, want %q or %q",
+			IdentityClusterState, state, pgcontrol.StateShutDown, pgcontrol.StateShutDownInRecovery)
+	}
+	return nil
+}
+
+// Validate checks a manifest that came from the network. Every path a writer
+// derives from it stays inside a known root and outside the writer's record,
+// and the two files that let PostgreSQL start are held back.
+func (m *Manifest) Validate() error {
+	if err := m.validateHead(); err != nil {
+		return err
 	}
 	var next, total uint64
-	prevRoot, prevPath := -1, ""
+	prevRoot, prevPath, gates := -1, "", 0
 	for i := range m.Entries {
 		e := &m.Entries[i]
 		at := fmt.Sprintf("manifest: entry %d (%s:%q)", i, e.Root, e.Path)
 		root := slices.Index(m.Roots, e.Root)
+		gate := e.Root == RootPGData && (e.Path == PathVersion || e.Path == PathControl)
 		switch {
 		case root < 0:
 			return fmt.Errorf("%s: unknown root", at)
@@ -281,12 +292,17 @@ func (m *Manifest) Validate() error {
 			return fmt.Errorf("%s: path is absolute, empty or not clean", at)
 		case e.Path == recordDir || strings.HasPrefix(e.Path, recordDir+"/"):
 			return fmt.Errorf("%s: path is inside the record directory", at)
+		case e.Root == RootPGData && (e.Path == walDir || strings.HasPrefix(e.Path, walDir+"/")):
+			return fmt.Errorf("%s: path is inside %s, which travels in root %s", at, walDir, RootPGWAL)
 		case root < prevRoot || (root == prevRoot && e.Path <= prevPath):
 			return fmt.Errorf("%s: entries are not sorted or repeat", at)
 		case e.Mode > 0o777:
 			return fmt.Errorf("%s: mode %o holds more than permission bits", at, e.Mode)
 		case e.Size < 0 || (e.Dir && (e.Size != 0 || e.Held)):
 			return fmt.Errorf("%s: bad size or held directory", at)
+		case e.Held != gate:
+			return fmt.Errorf("%s: held is %v, and the held files are exactly %s and %s of root %s",
+				at, e.Held, PathVersion, PathControl, RootPGData)
 		// The sum stays below 2^63, so neither the bytes nor the chunk ids can wrap.
 		case uint64(e.Size) > math.MaxInt64-total:
 			return fmt.Errorf("%s: total size overflows", at)
@@ -296,6 +312,12 @@ func (m *Manifest) Validate() error {
 		prevRoot, prevPath = root, e.Path
 		total += uint64(e.Size)
 		next += e.Chunks
+		if gate {
+			gates++
+		}
+	}
+	if gates != 2 {
+		return fmt.Errorf("manifest: %s and %s must both be files of root %s", PathVersion, PathControl, RootPGData)
 	}
 	return nil
 }

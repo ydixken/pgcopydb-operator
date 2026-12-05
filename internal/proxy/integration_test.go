@@ -71,8 +71,18 @@ const (
 	stepVerify = "verify"
 
 	recordDir = ".pgcopydb-proxy"
-	heldFile  = "global/pg_control"
 	bigFile   = "base/16384/big"
+
+	// The control file of the source is a sample of the reader package: a
+	// PostgreSQL 14 that was shut down with its REDO location in redoSegment.
+	controlSample = "pgcontrol/testdata/pg14-shutdown.control"
+	sampleSystem  = "7715852956029782674"
+	stateShutDown = "shut down"
+	oldSegment    = "000000010000000300000001"
+	redoSegment   = "000000010000000300000002"
+	nextSegment   = "000000010000000300000003"
+	historyFile   = "00000002.history"
+	archiveStatus = "archive_status"
 )
 
 // keys is the material of one session, loaded for every role.
@@ -101,62 +111,148 @@ func newKeys(t *testing.T, id string) *keys {
 	return k
 }
 
-// newSource writes two roots of about 3 MiB: nested directories, an empty
-// directory, empty files, a read-only file and sizes around the chunk borders.
-func newSource(t *testing.T) []manifest.RootDir {
-	t.Helper()
-	roots := []manifest.RootDir{{Name: "data", Dir: t.TempDir()}, {Name: "wal", Dir: t.TempDir()}}
-	random := rand.NewChaCha8([32]byte{1})
-	dir := func(root int, name string, mode fs.FileMode) {
-		p := filepath.Join(roots[root].Dir, filepath.FromSlash(name))
-		if err := errors.Join(os.MkdirAll(p, 0o700), os.Chmod(p, mode)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	file := func(root int, name string, size int, mode fs.FileMode) {
-		data := make([]byte, size)
-		_, _ = random.Read(data) // it never fails
-		p := filepath.Join(roots[root].Dir, filepath.FromSlash(name))
-		// The umask must not decide the mode, so it is set again.
-		if err := errors.Join(os.WriteFile(p, data, 0o600), os.Chmod(p, mode)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	dir(0, "global", 0o700)
-	dir(0, "base/1", 0o700)
-	dir(0, "base/16384", 0o750)
-	dir(0, "base/empty", 0o755)
-	file(0, "PG_VERSION", 3, 0o600)
-	file(0, heldFile, 8192, 0o600)
-	file(0, "base/1/1259", 5*chunkSize+123, 0o600)
-	file(0, "base/1/exact", 2*chunkSize, 0o640)
-	file(0, "base/1/none", 0, 0o600)
-	file(0, bigFile, 1<<20+17, 0o600)
-	file(0, "base/16384/short", chunkSize-1, 0o644)
-	file(0, "base/16384/readonly", chunkSize+1, 0o400)
-	dir(1, "archive_status", 0o700)
-	file(1, "000000010000000000000001", 1<<20, 0o600)
-	file(1, "000000010000000000000002", 512<<10+1, 0o600)
-	file(1, "archive_status/000000010000000000000001.done", 0, 0o600)
-	return roots
+// side is the volumes of one database instance and the PostgreSQL directory in
+// each, as a helper pod sees them.
+type side struct {
+	dataVolume, dataDirectory string
+	walVolume, walDirectory   string // empty when the WAL is in pg_wal in the data directory
 }
 
-// snapshot maps every path under the roots to its mode and content. The
-// record of a writer is left out, it is not part of the copy.
-func snapshot(t *testing.T, roots []manifest.RootDir) map[string]string {
+// newSide makes the volumes. The directories in them are the business of the test.
+func newSide(t *testing.T, dataDirectory, walDirectory string) side {
+	t.Helper()
+	s := side{dataVolume: t.TempDir(), dataDirectory: dataDirectory}
+	if walDirectory != "" {
+		s.walVolume, s.walDirectory = t.TempDir(), walDirectory
+	}
+	return s
+}
+
+// newTarget makes the empty volumes of a target. Its directories have other
+// names than those of the source, and the writer has to make them.
+func newTarget(t *testing.T, walVolume bool) side {
+	t.Helper()
+	if walVolume {
+		return newSide(t, "db/pg17", "db/pg17_wal")
+	}
+	return newSide(t, "db/pg17", "")
+}
+
+// oneVolume makes a side whose WAL directory is beside its data directory in
+// one volume. A helper pod mounts such a volume at both of its paths.
+func oneVolume(t *testing.T, dataDirectory, walDirectory string) side {
+	t.Helper()
+	volume := t.TempDir()
+	return side{dataVolume: volume, dataDirectory: dataDirectory, walVolume: volume, walDirectory: walDirectory}
+}
+
+func (s side) dataDir() string {
+	return filepath.Join(s.dataVolume, filepath.FromSlash(s.dataDirectory))
+}
+
+func (s side) walDir() string {
+	if s.walVolume == "" {
+		return filepath.Join(s.dataDir(), "pg_wal")
+	}
+	return filepath.Join(s.walVolume, filepath.FromSlash(s.walDirectory))
+}
+
+func (s side) volumes() []string {
+	if s.walVolume == "" {
+		return []string{s.dataVolume}
+	}
+	return []string{s.dataVolume, s.walVolume}
+}
+
+// newSource makes the volumes of a source and fills them.
+func newSource(t *testing.T, walVolume bool) side {
+	t.Helper()
+	if walVolume {
+		return fillSource(t, newSide(t, "pg17", "pg17_wal"))
+	}
+	return fillSource(t, newSide(t, "pg17", ""))
+}
+
+// fillSource writes a stopped database of about 5 MiB: nested directories, an
+// empty directory, empty files, a read-only file and sizes around the chunk
+// borders. With a WAL volume its pg_wal is a link, as initdb --waldir leaves it.
+func fillSource(t *testing.T, src side) side {
+	t.Helper()
+	random := rand.NewChaCha8([32]byte{1})
+	dir := func(name string, mode fs.FileMode) {
+		if err := errors.Join(os.MkdirAll(name, 0o700), os.Chmod(name, mode)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file := func(name string, size int, mode fs.FileMode) {
+		data := make([]byte, size)
+		_, _ = random.Read(data) // it never fails
+		// The umask must not decide the mode, so it is set again.
+		if err := errors.Join(os.WriteFile(name, data, 0o600), os.Chmod(name, mode)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data := func(name string) string { return filepath.Join(src.dataDir(), filepath.FromSlash(name)) }
+	wal := func(name string) string { return filepath.Join(src.walDir(), filepath.FromSlash(name)) }
+	dir(data("global"), 0o700)
+	dir(data("base/1"), 0o700)
+	dir(data("base/16384"), 0o750)
+	dir(data("base/empty"), 0o755)
+	dir(data("pg_replslot"), 0o700)
+	file(data("PG_VERSION"), 3, 0o600)
+	control, err := os.ReadFile(filepath.FromSlash(controlSample))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(data("global/pg_control"), control, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file(data("base/1/1259"), 5*chunkSize+123, 0o600)
+	file(data("base/1/exact"), 2*chunkSize, 0o640)
+	file(data("base/1/none"), 0, 0o600)
+	file(data(bigFile), 1<<20+17, 0o600)
+	file(data("base/16384/short"), chunkSize-1, 0o644)
+	file(data("base/16384/readonly"), chunkSize+1, 0o400)
+
+	dir(wal(archiveStatus), 0o700)
+	if src.walVolume != "" {
+		if err := os.Symlink(src.walDir(), data("pg_wal")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file(wal(oldSegment), 1<<20, 0o600)
+	file(wal(redoSegment), 1<<20, 0o600)
+	file(wal(nextSegment), 512<<10+1, 0o600)
+	file(wal(historyFile), 41, 0o600)
+	file(wal(redoSegment+".partial"), 100, 0o600)
+	file(wal(archiveStatus+"/"+oldSegment+".done"), 0, 0o600)
+	// A volume holds more than the PostgreSQL directory, and the copy must not see it.
+	for _, volume := range src.volumes() {
+		dir(filepath.Join(volume, "lost+found"), 0o700)
+		file(filepath.Join(volume, "lost+found", "junk"), 100, 0o600)
+	}
+	return src
+}
+
+// snapshot maps every path of the two roots of a side to its mode and content.
+// The directory of a root is no path of it, and neither is pg_wal in the data directory.
+func snapshot(t *testing.T, s side) map[string]string {
 	t.Helper()
 	out := map[string]string{}
-	for _, r := range roots {
-		err := filepath.WalkDir(r.Dir, func(p string, d fs.DirEntry, err error) error {
-			if err != nil || p == r.Dir {
+	for root, dir := range map[string]string{manifest.RootPGData: s.dataDir(), manifest.RootPGWAL: s.walDir()} {
+		err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || p == dir {
 				return err
 			}
-			rel, err := filepath.Rel(r.Dir, p)
+			rel, err := filepath.Rel(dir, p)
 			if err != nil {
 				return err
 			}
-			if rel == recordDir {
-				return fs.SkipDir
+			if root == manifest.RootPGData && rel == "pg_wal" {
+				if d.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
 			}
 			info, err := d.Info()
 			if err != nil {
@@ -171,7 +267,7 @@ func snapshot(t *testing.T, roots []manifest.RootDir) map[string]string {
 				sum := sha256.Sum256(data)
 				value += " " + hex.EncodeToString(sum[:])
 			}
-			out[r.Name+":"+filepath.ToSlash(rel)] = value
+			out[root+":"+filepath.ToSlash(rel)] = value
 			return nil
 		})
 		if err != nil {
@@ -179,6 +275,17 @@ func snapshot(t *testing.T, roots []manifest.RootDir) map[string]string {
 		}
 	}
 	return out
+}
+
+// selected takes out of the snapshot of a source what the default WAL
+// selection leaves behind: everything but the segments from the REDO segment up
+// and the history files.
+func selected(source map[string]string) map[string]string {
+	maps.DeleteFunc(source, func(p string, _ string) bool {
+		name, isWAL := strings.CutPrefix(p, manifest.RootPGWAL+":")
+		return isWAL && name != redoSegment && name != nextSegment && name != historyFile
+	})
+	return source
 }
 
 // task is a role that runs until it ends or the test stops it.
@@ -328,16 +435,17 @@ type topology struct{ senderListens, receiverListens bool }
 
 // rig is one session with its source, its writers and its relay.
 type rig struct {
-	t    *testing.T
-	keys *keys
-	src  []manifest.RootDir
-	opts manifest.Options
+	t      *testing.T
+	keys   *keys
+	src    side
+	want   map[string]string // what every target holds after the copy
+	allWAL bool              // the sender takes the whole WAL directory
 
 	relayCfg relay.Config
 	relay    *relay.Relay
 	relayRun *task
 
-	writerRoots [][]manifest.RootDir
+	targets     []side
 	writerAddrs []string
 	writerRuns  []*task
 
@@ -346,22 +454,30 @@ type rig struct {
 	headHook             func(wire.Progress) // runs inside the head, before it goes on
 }
 
-// newRig makes the keys and the source and starts the writers. The relay and
-// the links come with connect, or from the test itself.
+// newRig makes a source with a WAL volume and starts the writers. Every second
+// target has no WAL volume, so one copy fills both layouts of a target.
 func newRig(t *testing.T, id string, writers int) *rig {
 	t.Helper()
+	src := newSource(t, true)
+	targets := make([]side, writers)
+	for i := range targets {
+		targets[i] = newTarget(t, i%2 == 0)
+	}
+	r := newRigFor(t, id, src, targets...)
+	r.want = selected(snapshot(t, src))
+	return r
+}
+
+// newRigFor makes the keys and starts one writer per target. The relay and the
+// links come with connect, or from the test itself.
+func newRigFor(t *testing.T, id string, src side, targets ...side) *rig {
+	t.Helper()
 	r := &rig{
-		t: t, keys: newKeys(t, id), src: newSource(t),
-		opts:       manifest.Options{ChunkSize: chunkSize},
+		t: t, keys: newKeys(t, id), src: src, targets: targets,
 		relayCfg:   relay.Config{Listen: loopback, JournalDir: t.TempDir()},
 		headEvents: newEvents(),
 	}
-	for i := range writers {
-		roots := make([]manifest.RootDir, 0, len(r.src))
-		for _, root := range r.src {
-			roots = append(roots, manifest.RootDir{Name: root.Name, Dir: t.TempDir()})
-		}
-		r.writerRoots = append(r.writerRoots, roots)
+	for i := range targets {
 		r.writerAddrs = append(r.writerAddrs, loopback)
 		r.writerRuns = append(r.writerRuns, nil)
 		r.startWriter(i)
@@ -372,7 +488,11 @@ func newRig(t *testing.T, id string, writers int) *rig {
 // startWriter binds the address of the writer before it, so a head finds it again.
 func (r *rig) startWriter(i int) {
 	r.t.Helper()
-	w, err := write.New(write.Config{Listen: r.writerAddrs[i], Keys: r.keys.writer, Session: r.keys.id, Roots: r.writerRoots[i]})
+	w, err := write.New(write.Config{
+		Listen: r.writerAddrs[i], Keys: r.keys.writer, Session: r.keys.id,
+		PGDataVolume: r.targets[i].dataVolume, PGDataDirectory: r.targets[i].dataDirectory,
+		PGWALVolume: r.targets[i].walVolume, PGWALDirectory: r.targets[i].walDirectory,
+	})
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -434,9 +554,11 @@ func (r *rig) dialLinks(topo topology) {
 
 func (r *rig) startHead() *task {
 	r.t.Helper()
+	// A copy, because a writer that starts again writes its address while the head reads the list.
+	writers := slices.Clone(r.writerAddrs)
 	return start(r.t, func(ctx context.Context) error {
 		return receive.Run(ctx, receive.Config{
-			Link: r.headLink, Keys: r.keys.receiver, Session: r.keys.id, Writers: r.writerAddrs,
+			Link: r.headLink, Keys: r.keys.receiver, Session: r.keys.id, Writers: writers,
 			Facts:    map[string]string{"side": "target"},
 			RetryFor: retryFor,
 			Progress: func(p wire.Progress) {
@@ -449,21 +571,26 @@ func (r *rig) startHead() *task {
 	})
 }
 
-func (r *rig) startSender(l link.Link, progress func(wire.Progress)) *task {
-	r.t.Helper()
-	return start(r.t, func(ctx context.Context) error {
-		return send.Run(ctx, send.Config{
-			Link: l, Keys: r.keys.sender, Session: r.keys.id, Channels: dataChannels,
-			Roots: r.src, Manifest: r.opts,
-			Facts:    map[string]string{"side": "source"},
-			Progress: progress, RetryFor: retryFor,
-		})
-	})
+// senderConfig is a sender of the source of the rig that makes one attempt.
+func (r *rig) senderConfig(l link.Link) send.Config {
+	return send.Config{
+		Link: l, Keys: r.keys.sender, Session: r.keys.id, Channels: dataChannels,
+		PGDataVolume: r.src.dataVolume, PGDataDirectory: r.src.dataDirectory,
+		PGWALVolume: r.src.walVolume, PGWALDirectory: r.src.walDirectory,
+		AllWAL: r.allWAL, ChunkSize: chunkSize,
+		Facts: map[string]string{"side": "source"},
+	}
 }
 
-// finish waits for the end of the copy, stops the servers and compares every
-// writer with the source.
-func (r *rig) finish(sender, head *task) {
+func (r *rig) startSender(l link.Link, progress func(wire.Progress)) *task {
+	r.t.Helper()
+	cfg := r.senderConfig(l)
+	cfg.Progress, cfg.RetryFor = progress, retryFor
+	return start(r.t, func(ctx context.Context) error { return send.Run(ctx, cfg) })
+}
+
+// wait waits for the end of the copy and stops the servers.
+func (r *rig) wait(sender, head *task) {
 	r.t.Helper()
 	if err := sender.wait(r.t, "sender"); err != nil {
 		r.t.Fatalf("sender: %v", err)
@@ -482,9 +609,42 @@ func (r *rig) finish(sender, head *task) {
 			r.t.Errorf("relay: %v", err)
 		}
 	}
-	want := snapshot(r.t, r.src)
-	for i, roots := range r.writerRoots {
-		equalTrees(r.t, fmt.Sprintf("writer %d", i), want, snapshot(r.t, roots))
+}
+
+// finish waits for the end of the copy and compares every target with what
+// the copy must hold.
+func (r *rig) finish(sender, head *task) {
+	r.t.Helper()
+	r.wait(sender, head)
+	for i, target := range r.targets {
+		name := fmt.Sprintf("writer %d", i)
+		equalTrees(r.t, name, r.want, snapshot(r.t, target))
+		committed(r.t, name, target)
+	}
+}
+
+// committed checks what a writer leaves around the copy: its record at the top
+// of the data volume and nowhere else, and no symbolic link at all.
+func committed(t *testing.T, name string, target side) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(target.dataVolume, recordDir, "committed")); err != nil {
+		t.Errorf("%s: %v", name, err)
+	}
+	for _, volume := range target.volumes() {
+		err := filepath.WalkDir(volume, func(p string, d fs.DirEntry, err error) error {
+			switch {
+			case err != nil:
+				return err
+			case d.Type()&fs.ModeSymlink != 0:
+				t.Errorf("%s: %s is a symbolic link", name, p)
+			case d.Name() == recordDir && p != filepath.Join(target.dataVolume, recordDir):
+				t.Errorf("%s: a record at %s", name, p)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -505,16 +665,16 @@ func equalTrees(t *testing.T, name string, want, got map[string]string) {
 	}
 }
 
-// empty fails unless the roots of a writer hold nothing at all.
+// empty fails unless the volumes of a writer hold nothing at all.
 func (r *rig) empty(writer int) {
 	r.t.Helper()
-	for _, root := range r.writerRoots[writer] {
-		entries, err := os.ReadDir(root.Dir)
+	for _, volume := range r.targets[writer].volumes() {
+		entries, err := os.ReadDir(volume)
 		if err != nil {
 			r.t.Fatal(err)
 		}
 		if len(entries) > 0 {
-			r.t.Errorf("writer %d: root %s holds %d entries, want none", writer, root.Name, len(entries))
+			r.t.Errorf("writer %d: volume %s holds %d entries, want none", writer, volume, len(entries))
 		}
 	}
 }
@@ -530,10 +690,67 @@ func TestCopy(t *testing.T) {
 			t.Parallel()
 			r := newRig(t, "copy", 3)
 			r.connect(topo)
-			sender := r.startSender(r.senderLink, nil)
+			senderEvents := newEvents()
+			sender := r.startSender(r.senderLink, senderEvents.add)
 			r.finish(sender, r.startHead())
+			// Both sides name the database: the sender from its first line, the head with every line.
+			reports := senderEvents.list()
+			if first := reports[0]; first.Step != "walk" || first.Attempt != 0 || first.ChunksTotal == 0 || first.ChunksDone != 0 {
+				t.Errorf("the first report of the sender is %+v", first)
+			}
+			for _, p := range append(reports, r.headEvents.list()...) {
+				if p.SystemIdentifier != sampleSystem || p.ClusterState != stateShutDown {
+					t.Errorf("the %s report %+v does not name the database", p.Role, p)
+				}
+			}
 		})
 	}
+}
+
+// The WAL travels in a root of its own, so each side keeps it where it wants.
+func TestCopyBetweenLayouts(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ source, target, allWAL bool }{
+		"WAL volume to WAL volume":         {source: true, target: true},
+		"WAL volume to pg_wal":             {source: true},
+		"pg_wal to WAL volume":             {target: true},
+		"pg_wal to pg_wal":                 {},
+		"the whole WAL volume to pg_wal":   {source: true, allWAL: true},
+		"the whole pg_wal to a WAL volume": {target: true, allWAL: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			src := newSource(t, tc.source)
+			r := newRigFor(t, "layouts", src, newTarget(t, tc.target))
+			r.allWAL, r.want = tc.allWAL, snapshot(t, src)
+			_, whole := r.want[manifest.RootPGWAL+":"+archiveStatus+"/"+oldSegment+".done"]
+			if !tc.allWAL {
+				r.want = selected(r.want)
+			}
+			if _, old := r.want[manifest.RootPGWAL+":"+oldSegment]; !whole || old != tc.allWAL || len(r.want) < 15 {
+				t.Fatalf("the test expects the wrong WAL files: %v", slices.Sorted(maps.Keys(r.want)))
+			}
+			r.connect(topology{})
+			r.finish(r.startSender(r.senderLink, nil), r.startHead())
+			// The writer made the directory of each root, with the mode that PostgreSQL accepts.
+			for _, dir := range []string{r.targets[0].dataDir(), r.targets[0].walDir()} {
+				if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
+					t.Errorf("%s: mode %v (%v), want 0700", dir, info.Mode().Perm(), err)
+				}
+			}
+		})
+	}
+}
+
+// One claim can hold both directories. Its helper pod then has that one volume
+// at both mounts, so both volume flags of a helper lead to the same volume.
+func TestCopyWithinOneVolume(t *testing.T) {
+	t.Parallel()
+	src := fillSource(t, oneVolume(t, "pg17", "pg17_wal"))
+	r := newRigFor(t, "one-volume", src, oneVolume(t, "db/pg17", "db/pg17_wal"))
+	r.want = selected(snapshot(t, src))
+	r.connect(topology{})
+	r.finish(r.startSender(r.senderLink, nil), r.startHead())
 }
 
 // interrupted is a copy that the test has stopped in the middle.
@@ -636,13 +853,13 @@ func TestWriterEmptied(t *testing.T) {
 	t.Parallel()
 	c := interrupt(t, "emptied", topology{}, func(c *interrupted) {
 		_ = c.writerRuns[2].stop()
-		for _, root := range c.writerRoots[2] {
-			entries, err := os.ReadDir(root.Dir)
+		for _, volume := range c.targets[2].volumes() {
+			entries, err := os.ReadDir(volume)
 			if err != nil {
 				t.Fatal(err)
 			}
 			for _, e := range entries {
-				if err := os.RemoveAll(filepath.Join(root.Dir, e.Name())); err != nil {
+				if err := os.RemoveAll(filepath.Join(volume, e.Name())); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -660,7 +877,7 @@ func TestChangedFileIsSentAgain(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, "verify", 3)
 	r.connect(topology{})
-	target := filepath.Join(r.writerRoots[1][0].Dir, filepath.FromSlash(bigFile))
+	target := filepath.Join(r.targets[1].dataDir(), filepath.FromSlash(bigFile))
 	changed := false
 	// The head reports "verify" after every chunk is acknowledged and before it asks the writers.
 	r.headHook = func(p wire.Progress) {
@@ -701,11 +918,11 @@ func TestChangedFileIsSentAgain(t *testing.T) {
 	}
 }
 
+// No option asks for it: the two files without which PostgreSQL does not start
+// are held back on every target until the verification passed.
 func TestHeldFilesArriveAtCommit(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, "held", 3)
-	const walFile = "000000010000000000000002"
-	r.opts.Held = []string{"data:" + heldFile, "wal:" + walFile}
 	r.connect(topology{})
 	checks := 0
 	// Every report but the last comes before the head asks for the commit.
@@ -714,12 +931,12 @@ func TestHeldFilesArriveAtCommit(t *testing.T) {
 			return
 		}
 		checks++
-		for i, roots := range r.writerRoots {
-			for root, name := range map[int]string{0: heldFile, 1: walFile} {
-				if _, err := os.Lstat(filepath.Join(roots[root].Dir, filepath.FromSlash(name))); !errors.Is(err, fs.ErrNotExist) {
+		for i, target := range r.targets {
+			for _, name := range []string{manifest.PathControl, manifest.PathVersion} {
+				if _, err := os.Lstat(filepath.Join(target.dataDir(), filepath.FromSlash(name))); !errors.Is(err, fs.ErrNotExist) {
 					t.Errorf("step %s: writer %d has %s in place before the commit (%v)", p.Step, i, name, err)
 				}
-				if _, err := os.Lstat(filepath.Join(roots[root].Dir, recordDir, "held", filepath.FromSlash(name))); err != nil {
+				if _, err := os.Lstat(filepath.Join(target.dataVolume, recordDir, "held", filepath.FromSlash(name))); err != nil {
 					t.Errorf("step %s: writer %d: %v", p.Step, i, err)
 				}
 			}
@@ -745,9 +962,7 @@ func TestForeignMaterial(t *testing.T) {
 	foreign := start(t, func(ctx context.Context) error {
 		return receive.Run(ctx, receive.Config{Link: r.headLink, Keys: other.receiver, Session: r.keys.id, Writers: r.writerAddrs})
 	})
-	once := send.Config{
-		Link: r.senderLink, Keys: r.keys.sender, Session: r.keys.id, Channels: dataChannels, Roots: r.src, Manifest: r.opts,
-	}
+	once := r.senderConfig(r.senderLink)
 	err := send.Run(context.Background(), once)
 	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); !ok {
 		t.Errorf("sender: %v, want a certificate verification error", err)
@@ -771,7 +986,7 @@ func TestForeignMaterial(t *testing.T) {
 		t.Errorf("session %s: %+v, want no pairing", other.id, st)
 	}
 	_ = head.stop()
-	for i := range r.writerRoots {
+	for i := range r.targets {
 		r.empty(i)
 	}
 }
@@ -877,80 +1092,134 @@ func run(line string, values ...string) *command {
 	return c
 }
 
-func (c *command) wait(t *testing.T, name string) {
+// end waits for the command and returns its exit code.
+func (c *command) end(t *testing.T, name string) int {
 	t.Helper()
 	select {
 	case <-c.done:
 	case <-time.After(waitFor):
 		t.Fatalf("%s is still running after %s", name, waitFor)
 	}
-	if c.code != 0 {
+	return c.code
+}
+
+func (c *command) wait(t *testing.T, name string) {
+	t.Helper()
+	if c.end(t, name) != 0 {
 		t.Fatalf("%s: exit code %d: %s", name, c.code, c.stderr.String())
 	}
 }
 
-func TestCLI(t *testing.T) {
+// cliKeys makes the keys of the session "cli". The servers of a test end with
+// the signal a pod gets, so it also keeps that signal from ending the test binary.
+func cliKeys(t *testing.T) string {
+	t.Helper()
 	keysDir := filepath.Join(t.TempDir(), "keys")
 	run("keygen --session cli --out %s", keysDir).wait(t, "keygen")
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGTERM)
+	t.Cleanup(func() { signal.Stop(signals) })
+	return keysDir
+}
 
-	src := newSource(t)
-	want := snapshot(t, src)
-	// Made after the snapshot: the exclude must keep it out of the copy.
-	if err := os.Mkdir(filepath.Join(src[1].Dir, "lost+found"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(src[1].Dir, "lost+found", "junk"), []byte("junk"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	relayAddr := freeAddr(t)
-	config := filepath.Join(t.TempDir(), "relay.json")
+// relayFile writes the configuration of a relay that listens for both peers of the session "cli".
+func relayFile(t *testing.T, keysDir string) (addr, config string) {
+	t.Helper()
+	addr, config = freeAddr(t), filepath.Join(t.TempDir(), "relay.json")
 	file := fmt.Sprintf(`{"listen": %q, "journalDir": %q, "sessions": [{"id": "cli", "keyDir": %q, "channels": 2,
-		"sender": {"mode": "listen"}, "receiver": {"mode": "listen"}}]}`, relayAddr, t.TempDir(), filepath.Join(keysDir, "relay"))
+		"sender": {"mode": "listen"}, "receiver": {"mode": "listen"}}]}`, addr, t.TempDir(), filepath.Join(keysDir, "relay"))
 	if err := os.WriteFile(config, []byte(file), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return addr, config
+}
 
-	// The servers end with the signal a pod gets. The channel keeps it from ending the test binary.
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGTERM)
-	defer signal.Stop(signals)
+func TestCLI(t *testing.T) {
+	keysDir := cliKeys(t)
 
-	servers := map[string]*command{"relay": run("relay --config %s", config)}
-	writers := [2]string{freeAddr(t), freeAddr(t)}
-	var targets [len(writers)][]manifest.RootDir
-	for i, addr := range writers {
-		targets[i] = []manifest.RootDir{{Name: "data", Dir: t.TempDir()}, {Name: "wal", Dir: t.TempDir()}}
-		servers[fmt.Sprintf("writer %d", i)] = run("write --session cli --keys %s --listen %s --root data=%s --root wal=%s",
-			keysDir, addr, targets[i][0].Dir, targets[i][1].Dir)
-	}
-	head := run("receive --session cli --keys %s --link-mode dial --link-address %s --writer %s --writer %s"+
-		" --fact side=target --retry-for 2m", keysDir, relayAddr, writers[0], writers[1])
-	sender := run("send --session cli --keys %s --link-mode dial --link-address %s --channels 2 --chunk-size 32768"+
-		" --root data=%s --root wal=%s --exclude wal:lost+found --hold data:global/pg_control"+
-		" --identity system=1 --fact side=source --retry-for 2m", keysDir, relayAddr, src[0].Dir, src[1].Dir)
-	sender.wait(t, "send")
-	head.wait(t, "receive")
+	// The arguments of send and of write are those of the Jobs that the operator builds, in their order.
+	const excludes = " --exclude pgdata:postmaster.opts --exclude pgdata:pg_replslot/*"
+	for name, tc := range map[string]struct {
+		source  bool   // the source has a WAL volume
+		targets []bool // for each writer: the target has a WAL volume
+		options string // of send, between the volumes and the chunk size
+	}{
+		"the WAL that a start needs, from a WAL volume": {true, []bool{true, false}, " --accept-state shut-down" + excludes},
+		"the whole WAL directory, from pg_wal":          {false, []bool{true}, " --wal-files all" + excludes},
+	} {
+		t.Run(name, func(t *testing.T) {
+			src := newSource(t, tc.source)
+			want := snapshot(t, src)
+			if !strings.Contains(tc.options, "--wal-files all") {
+				want = selected(want)
+			}
+			// Made after the snapshot: the excludes must keep them out of the copy.
+			for _, name := range []string{"postmaster.opts", "pg_replslot/slot/state"} {
+				name = filepath.Join(src.dataDir(), filepath.FromSlash(name))
+				if err := errors.Join(os.MkdirAll(filepath.Dir(name), 0o700), os.WriteFile(name, []byte("left behind"), 0o600)); err != nil {
+					t.Fatal(err)
+				}
+			}
 
-	for name, c := range map[string]*command{"send": sender, "receive": head} {
-		lines := bytes.Split(bytes.TrimSpace(c.stdout.Bytes()), []byte("\n"))
-		var last wire.Progress
-		if err := json.Unmarshal(lines[len(lines)-1], &last); err != nil {
-			t.Fatalf("%s: last progress line %q: %v", name, lines[len(lines)-1], err)
-		}
-		if last.Step != "done" || last.ChunksTotal == 0 || last.ChunksDone != last.ChunksTotal || last.BytesDone != last.BytesTotal {
-			t.Errorf("%s: last progress line is %+v, want a finished copy", name, last)
-		}
-	}
+			relayAddr, config := relayFile(t, keysDir)
+			volumes := func(s side) (string, []string) {
+				if s.walVolume == "" {
+					return " --pgdata-volume %s --pgdata-directory %s", []string{s.dataVolume, s.dataDirectory}
+				}
+				return " --pgdata-volume %s --pgdata-directory %s --pgwal-volume %s --pgwal-directory %s",
+					[]string{s.dataVolume, s.dataDirectory, s.walVolume, s.walDirectory}
+			}
 
-	if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
-	for name, c := range servers {
-		c.wait(t, name)
-	}
-	for i, roots := range targets {
-		equalTrees(t, fmt.Sprintf("writer %d", i), want, snapshot(t, roots))
+			servers := map[string]*command{"relay": run("relay --config %s", config)}
+			targets := make([]side, len(tc.targets))
+			receive := "receive --session cli --keys %s --link-mode dial --link-address %s"
+			addrs := append(make([]string, 0, 2+len(tc.targets)), keysDir, relayAddr)
+			for i, walVolume := range tc.targets {
+				targets[i] = newTarget(t, walVolume)
+				addr := freeAddr(t)
+				flags, values := volumes(targets[i])
+				servers[fmt.Sprintf("writer %d", i)] = run("write --session cli --keys %s --listen %s"+flags,
+					append([]string{keysDir, addr}, values...)...)
+				receive, addrs = receive+" --writer %s", append(addrs, addr)
+			}
+			head := run(receive+" --fact side=target --retry-for 2m", addrs...)
+			flags, values := volumes(src)
+			sender := run("send --session cli --keys %s --link-mode dial --link-address %s --channels 2"+flags+tc.options+
+				" --chunk-size 32768 --retry-for 2m", append([]string{keysDir, relayAddr}, values...)...)
+			sender.wait(t, "send")
+			head.wait(t, "receive")
+
+			for name, c := range map[string]*command{"send": sender, "receive": head} {
+				lines := bytes.Split(bytes.TrimSpace(c.stdout.Bytes()), []byte("\n"))
+				var first, last wire.Progress
+				if err := errors.Join(json.Unmarshal(lines[0], &first), json.Unmarshal(lines[len(lines)-1], &last)); err != nil {
+					t.Fatalf("%s: progress lines %q and %q: %v", name, lines[0], lines[len(lines)-1], err)
+				}
+				if last.Step != "done" || last.ChunksTotal == 0 || last.ChunksDone != last.ChunksTotal || last.BytesDone != last.BytesTotal {
+					t.Errorf("%s: last progress line is %+v, want a finished copy", name, last)
+				}
+				// The operator copies these two fields of a line into the status of the Migration.
+				for _, p := range []wire.Progress{first, last} {
+					if p.SystemIdentifier != sampleSystem || p.ClusterState != stateShutDown {
+						t.Errorf("%s: the progress line %+v does not name the database", name, p)
+					}
+				}
+				if name == "send" && (first.Step != "walk" || first.Attempt != 0 || first.BytesTotal != last.BytesTotal) {
+					t.Errorf("send: first progress line is %+v, want the walk", first)
+				}
+			}
+
+			if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
+				t.Fatal(err)
+			}
+			for name, c := range servers {
+				c.wait(t, name)
+			}
+			for i, target := range targets {
+				equalTrees(t, fmt.Sprintf("writer %d", i), want, snapshot(t, target))
+				committed(t, fmt.Sprintf("writer %d", i), target)
+			}
+		})
 	}
 
 	installed := filepath.Join(t.TempDir(), "manager")
@@ -974,5 +1243,41 @@ func TestCLI(t *testing.T) {
 	if !bytes.Equal(gotBinary, wantBinary) || info.Mode().Perm() != 0o755 {
 		t.Errorf("install wrote %d bytes with mode %v, want the %d bytes of this binary with mode 0755",
 			len(gotBinary), info.Mode().Perm(), len(wantBinary))
+	}
+}
+
+// A writer that refuses its target answers the head and serves on. Its own log
+// stays empty: the message is the last line of the head, which names the writer.
+func TestCLIWriterRefusal(t *testing.T) {
+	keysDir := cliKeys(t)
+	src, target := newSource(t, false), newTarget(t, false)
+	stale := filepath.Join(target.walDir(), historyFile)
+	if err := errors.Join(os.MkdirAll(target.walDir(), 0o700), os.WriteFile(stale, nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	relayAddr, config := relayFile(t, keysDir)
+	writerAddr := freeAddr(t)
+	server := run("relay --config %s", config)
+	writer := run("write --session cli --keys %s --listen %s --pgdata-volume %s --pgdata-directory %s",
+		keysDir, writerAddr, target.dataVolume, target.dataDirectory)
+	head := run("receive --session cli --keys %s --link-mode dial --link-address %s --writer %s --retry-for 2m", keysDir, relayAddr, writerAddr)
+	sender := run("send --session cli --keys %s --link-mode dial --link-address %s --channels 2 --pgdata-volume %s --pgdata-directory %s"+
+		" --retry-for 2m", keysDir, relayAddr, src.dataVolume, src.dataDirectory)
+
+	// The operator copies the last line of the receive Job into the status of the receiver.
+	refusal := "receive: writer " + writerAddr + ": write: the WAL directory of the target is not empty: the target has no record and must be pruned\n"
+	for c, want := range map[*command]string{head: "manager proxy receive: " + refusal, sender: "manager proxy send: send: receiver: " + refusal} {
+		if code := c.end(t, want); code != 1 || c.stderr.String() != want {
+			t.Errorf("exit code %d and stderr %q, want 1 and %q", code, &c.stderr, want)
+		}
+	}
+	if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	server.wait(t, "relay")
+	writer.wait(t, "writer")
+	// docs/troubleshooting.md sends the reader to the log of the receive Job for this reason.
+	if writer.stdout.Len() != 0 || writer.stderr.Len() != 0 {
+		t.Errorf("writer: stdout %q and stderr %q, want an empty log", &writer.stdout, &writer.stderr)
 	}
 }
