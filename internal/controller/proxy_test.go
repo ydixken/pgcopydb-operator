@@ -514,8 +514,8 @@ var _ = Describe("Proxy mode reconcile", func() {
 		Expect(got.Finalizers).To(BeEmpty())
 	})
 
-	It("fails a platform other than manual with PlatformUnsupported", func() {
-		m := validProxyMigration("proxy-platform", v1beta1.ProxyRoleSender)
+	It("fails a platform that does not run for the role with PlatformUnsupported", func() {
+		m := validProxyMigration("proxy-platform", v1beta1.ProxyRoleReceiver)
 		m.Spec.Proxy.Platform, m.Spec.Proxy.Manual = v1beta1.ProxyPlatformCrunchyPGO, nil
 		m.Spec.Proxy.ClusterRef = &v1beta1.ProxyLocalRef{Name: "src-cluster"}
 		create(m)

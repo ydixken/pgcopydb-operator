@@ -159,6 +159,13 @@ func TestScanProxyLog(t *testing.T) {
 }
 
 func TestValidateProxy(t *testing.T) {
+	// managed turns the manual fixture of the role into the managed one, then applies change.
+	managed := func(change func(*v1beta1.ProxySpec), name ...string) func(*v1beta1.Migration) {
+		return func(m *v1beta1.Migration) {
+			*m = *managedProxyMigration(append(name, "m")[0], m.Spec.Proxy.Role)
+			change(m.Spec.Proxy)
+		}
+	}
 	cases := []struct {
 		name   string
 		role   string
@@ -167,7 +174,21 @@ func TestValidateProxy(t *testing.T) {
 	}{
 		{"sender", v1beta1.ProxyRoleSender, func(*v1beta1.Migration) {}, ""},
 		{"receiver", v1beta1.ProxyRoleReceiver, func(*v1beta1.Migration) {}, ""},
-		{"platform", v1beta1.ProxyRoleReceiver, func(m *v1beta1.Migration) { m.Spec.Proxy.Platform = v1beta1.ProxyPlatformPerconaPG }, reasonPlatformUnsupported},
+		{"crunchy-pgo receiver", v1beta1.ProxyRoleReceiver, func(m *v1beta1.Migration) { m.Spec.Proxy.Platform = v1beta1.ProxyPlatformCrunchyPGO }, reasonPlatformUnsupported},
+		{"percona-pg sender", v1beta1.ProxyRoleSender, func(m *v1beta1.Migration) { m.Spec.Proxy.Platform = v1beta1.ProxyPlatformPerconaPG }, reasonPlatformUnsupported},
+		{"unknown platform", v1beta1.ProxyRoleSender, func(m *v1beta1.Migration) { m.Spec.Proxy.Platform = "cnpg" }, reasonPlatformUnsupported},
+		{"managed sender", v1beta1.ProxyRoleSender, managed(func(*v1beta1.ProxySpec) {}), ""},
+		{"managed sender from a replica", v1beta1.ProxyRoleSender, managed(func(p *v1beta1.ProxySpec) { p.SourceInstance = v1beta1.ProxySourceReplica }), ""},
+		{"managed receiver", v1beta1.ProxyRoleReceiver, managed(func(*v1beta1.ProxySpec) {}), ""},
+		{"managed without clusterRef", v1beta1.ProxyRoleSender, managed(func(p *v1beta1.ProxySpec) { p.ClusterRef = nil }), reasonInvalidSpec},
+		{"managed with manual", v1beta1.ProxyRoleReceiver, managed(func(p *v1beta1.ProxySpec) { p.Manual = &v1beta1.ProxyManual{} }), reasonInvalidSpec},
+		{"managed without link", v1beta1.ProxyRoleSender, managed(func(p *v1beta1.ProxySpec) { p.Link = nil }), reasonInvalidSpec},
+		{"managed with takeover", v1beta1.ProxyRoleSender, managed(func(p *v1beta1.ProxySpec) { p.Link.Takeover = &v1beta1.ProxyTakeover{Service: "s"} }), reasonTakeoverUnsupported},
+		{"percona-pg without recreateStanza", v1beta1.ProxyRoleReceiver, managed(func(p *v1beta1.ProxySpec) { p.PostCopy.RecreateStanza = false }), reasonInvalidSpec},
+		{"sourceInstance on a manual sender", v1beta1.ProxyRoleSender, func(m *v1beta1.Migration) { m.Spec.Proxy.SourceInstance = v1beta1.ProxySourcePrimary }, reasonInvalidSpec},
+		{"sourceInstance on a receiver", v1beta1.ProxyRoleReceiver, managed(func(p *v1beta1.ProxySpec) { p.SourceInstance = v1beta1.ProxySourceReplica }), reasonInvalidSpec},
+		{"unknown sourceInstance", v1beta1.ProxyRoleSender, managed(func(p *v1beta1.ProxySpec) { p.SourceInstance = "standby" }), reasonInvalidSpec},
+		{"managed sender with a long name", v1beta1.ProxyRoleSender, managed(func(*v1beta1.ProxySpec) {}, strings.Repeat("m", 53)), reasonInvalidSpec},
 		{"takeover", v1beta1.ProxyRoleReceiver, func(m *v1beta1.Migration) { m.Spec.Proxy.Link.Takeover = &v1beta1.ProxyTakeover{Service: "s"} }, reasonTakeoverUnsupported},
 		{"no link", v1beta1.ProxyRoleSender, func(m *v1beta1.Migration) { m.Spec.Proxy.Link = nil }, reasonInvalidSpec},
 		{"dial without address", v1beta1.ProxyRoleReceiver, func(m *v1beta1.Migration) { m.Spec.Proxy.Link.Address = "" }, reasonInvalidSpec},
