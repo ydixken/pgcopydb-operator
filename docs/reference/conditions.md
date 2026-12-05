@@ -300,6 +300,7 @@ A wait has no time limit.
 | `ClusterNotFound` | of the step | The cluster object in `spec.proxy.clusterRef` does not exist. |
 | `PlatformNotInstalled` | of the step | The cluster does not have the API of the database operator. |
 | `ClaimedByOtherSession` | of the step | The cluster object has the claim annotation of a different session. This applies to each step. |
+| `SessionAlreadyCompleted` | of the step | A different Migration of the session completed the copy on the cluster object. This Migration stops nothing and copies nothing. Delete it. |
 | `ClusterNotInitialized` | `Validated` | The target has no system identifier in its status. |
 | `ExecUnavailable` | of the step | The step runs a command in a database pod, and the manager has no pod exec. |
 | `SourcePaused`, `StoppingSource` | `SourceStopped` | The source does not stop, or it is not fully stopped. |
@@ -308,6 +309,7 @@ A wait has no time limit.
 | `WaitingForTransactions`, `WaitingForReplay` | `SourceStopped` | The primary has an open transaction, or the replica did not replay the last commit. |
 | `StoppingReplica` | `SourceStopped` | The pod of the replica is not gone. |
 | `SynchronousModeUnsupported`, `TargetUnmanaged`, `BackupRunning` | `TargetStopped` | The target is in a state in which the stop does not work. |
+| `TargetAlreadyStarted` | `TargetStopped` | The target has the claim of this session and is not stopped. A receiver of this session started it with the copied data, or a person started it. The operator does not stop it again. |
 | `StoppingTarget`, `FreezingTarget` | `TargetStopped` | The target is not fully stopped, or the freeze is not in effect. |
 | `Emptying` | `TargetEmptied` | The empty Jobs run. |
 | `CloneRunning` | `CloneCompleted` | The send Job or the receive Job runs. The message gives the step of the helper. |
@@ -329,6 +331,7 @@ These reasons end a run with `Failed=True`:
 - `PlatformUnsupported`, `TakeoverUnsupported` and `InvalidSpec`: the spec cannot run.
   `InvalidSpec` also applies when the name of a helper Job or of the full backup is longer than 63 characters.
 - `SessionAlreadyCompleted`: only in the step `validate`.
+  In a later step up to `copy`, it is a wait.
 - `PostgresVersionUnsupported`, `StandbyClusterUnsupported`, `VolumesUnsupported`, `InstanceNotFound` and `UpstreamNotOwned`: only in the steps `validate` and `approve-downtime`.
   The operator stopped and changed nothing at that time.
 - `ClusterReplaced`: in each step after `validate`.

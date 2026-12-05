@@ -56,6 +56,7 @@ It does not change the StatefulSets, the pods or the claims.
 - In step `start-target` it sets `spec.unmanaged` to `false`.
   Then it waits until the Percona operator applied that change, and sets `spec.pause` to `false`.
 - In step `release-target` it deletes the claim annotation and adds the annotation `pgcopydb-operator.io/proxy-completed` with the session id.
+  It does the same when you delete the receiver after step `copy`.
 
 The receiver sets the freeze only after it saw the stop.
 If the two fields change together, the Percona operator does not stop the database.
@@ -152,6 +153,12 @@ Set `spec.unmanaged` to `false`.
 The Percona operator ignores a stop during a backup.
 Wait for the backup, or delete the `PerconaPGBackup` that the message names.
 
+`TargetAlreadyStarted`: the cluster has the claim annotation of this session, and `spec.pause` is not `true`.
+This session stopped the cluster before.
+Then a receiver of this session started the target with the copied data, or a person set `spec.pause` back.
+The operator does not stop that target again.
+Delete this Migration, and use a new session id for a new copy.
+
 `StoppingTarget`: the message lists what is not stopped.
 The list can contain the upstream `PostgresCluster` without `spec.shutdown`, a StatefulSet with replicas, a pod, and the annotation `leader` on `Endpoints/billing-ha`.
 Patroni deletes that annotation when the leader stops correctly.
@@ -209,8 +216,12 @@ In a later step the same reason is a wait.
 ## Deletion and a new Migration
 
 If you delete the Migration before it is complete, the receiver deletes its helper Jobs and the claim annotation.
-It does not start the target.
-`spec.pause` and `spec.unmanaged` stay `true`.
+It does not start the target, and it does not stop the target.
+`spec.pause` and `spec.unmanaged` stay as they are.
+
+If you delete the Migration after step `copy`, the receiver also adds the annotation `pgcopydb-operator.io/proxy-completed`.
+The copy is complete on the volumes then, and the session cannot continue.
+Thus a Migration with the same session id does not stop the target again, also after you started it by hand.
 
 > [!warning]
 > After step `empty-target` the volumes of the target do not contain a complete database.
@@ -237,4 +248,5 @@ The new Migration finds the stopped and frozen cluster, adds its claim, and does
 
 A session that is complete leaves the annotation `pgcopydb-operator.io/proxy-completed` on the cluster object.
 A new Migration with that session id fails with `SessionAlreadyCompleted` and stops nothing.
+A Migration of that session that is in a step up to `copy` waits with the same reason, and it stops nothing.
 A second copy into the same cluster needs a new session id.

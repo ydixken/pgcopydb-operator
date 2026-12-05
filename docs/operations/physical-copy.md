@@ -346,6 +346,9 @@ When you delete a sender Migration or a receiver Migration, the operator first d
 Then it deletes the claim annotation of the session from the cluster object.
 If a different Migration of the session continues the copy, that Migration keeps the claim, and the operator releases the cluster when you delete it.
 A Migration that failed in its step `validate` does not continue a copy.
+
+When you delete a receiver after its step `copy`, the operator also adds the annotation `pgcopydb-operator.io/proxy-completed`.
+The target has the copied data then, so no Migration of that session stops it again.
 The operator does not change these states when you delete a Migration:
 
 - `spec.shutdown` of the source stays as it is.

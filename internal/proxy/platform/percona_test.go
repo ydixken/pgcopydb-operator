@@ -423,6 +423,31 @@ func TestPerconaStopResumed(t *testing.T) {
 	writes.want(perconaClaimOnly)
 }
 
+// A target with the claim of the session and without the stop is one that Start
+// made. A second receiver of the session, with its stored approval, must not stop it.
+func TestPerconaStopOfAStartedTarget(t *testing.T) {
+	ctx := context.Background()
+	p, writes, _ := perconaTarget(t)
+	d := p.Deps
+	perconaFixture(t, d, perconaA, perconaB)
+	perconaEdit(t, d, perconaClusterGVK, perconaClaim(testSession))
+
+	for range 2 {
+		wait, err := p.Stop(ctx)
+		perconaWantWait(t, wait, err, perconaReasonStarted, testSession, "does not stop it again", "a new session id")
+	}
+	writes.want()
+	if pg := fetch(t, d, perconaClusterGVK); perconaFlag(pg, "pause") {
+		t.Error("spec.pause is true on the target that runs the copied data")
+	}
+
+	// Without the claim the cluster is one that no Migration of the session touched: the stop is its first effect.
+	perconaEdit(t, d, perconaClusterGVK, perconaClaim(""))
+	wait, err := p.Stop(ctx)
+	perconaWantWait(t, wait, err, perconaReasonStopping)
+	writes.want(perconaClaimAndPause)
+}
+
 func TestPerconaStopWithoutInstances(t *testing.T) {
 	p, writes, _ := perconaTarget(t)
 	perconaFixture(t, p.Deps)

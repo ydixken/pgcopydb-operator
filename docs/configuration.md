@@ -909,7 +909,7 @@ The value is always `spec.proxy.session.id`.
 | Annotation | Object | Meaning |
 |---|---|---|
 | `pgcopydb-operator.io/proxy-claim` | The cluster object | This session uses the cluster. A Migration of a different session waits with the reason `ClaimedByOtherSession`. |
-| `pgcopydb-operator.io/proxy-completed` | The cluster object | This session completed on the cluster. A new Migration with this session id fails with the reason `SessionAlreadyCompleted`. |
+| `pgcopydb-operator.io/proxy-completed` | The cluster object | This session completed its copy on the cluster. The operator also writes the annotation when you delete a receiver after its step `copy`. A new Migration with this session id fails with the reason `SessionAlreadyCompleted`. |
 | `pgcopydb-operator.io/proxy-held` | The StatefulSet of a replica | This session set the StatefulSet to zero replicas. |
 
 A new copy to the same cluster or from the same cluster needs a new session id.

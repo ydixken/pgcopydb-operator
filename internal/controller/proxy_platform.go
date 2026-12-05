@@ -283,6 +283,20 @@ func proxySteps(p *v1beta1.ProxySpec) []platformStep {
 	return proxyReceiverSteps
 }
 
+// proxyCopyDone reports a run that is past step copy. The copy is then on the
+// target for good: no Migration of the session can resume it, and none may
+// stop or empty a cluster of the session again.
+func proxyCopyDone(m *v1beta1.Migration) bool {
+	if m.Status.Proxy == nil {
+		return false
+	}
+	steps := proxySteps(m.Spec.Proxy)
+	at := func(name string) int {
+		return slices.IndexFunc(steps, func(s platformStep) bool { return s.name == name })
+	}
+	return at(m.Status.Proxy.Step) > at(proxyStepCopy)
+}
+
 // proxyDeps builds what a connector works with in one pass.
 func (r *MigrationReconciler) proxyDeps(m *v1beta1.Migration, facts map[string]string) platform.Deps {
 	return platform.Deps{
@@ -416,7 +430,7 @@ func proxyWaitFor(err error, step platformStep) *platform.Wait {
 
 // describe reads the cluster object in every pass and keeps the answer in
 // run.info. After step validate it ends a run whose cluster object was replaced.
-// It holds a run whose cluster another session holds.
+// It holds a run whose session completed elsewhere, or whose cluster another session holds.
 func (run *proxyRun) describe(ctx context.Context, step platformStep) (*platform.Wait, error) {
 	m, st := run.m, run.m.Status.Proxy
 	var err error
@@ -444,6 +458,16 @@ func (run *proxyRun) describe(ctx context.Context, step platformStep) (*platform
 	if uid := st.Facts[platform.FactClusterUID]; step.name != proxyStepValidate && uid != string(run.info.UID) {
 		return nil, &proxyTerminal{reasonClusterReplaced, fmt.Sprintf(
 			"%s %s has uid %s, and this run started on uid %s: the cluster object was replaced", run.info.Kind, ref, run.info.UID, uid)}
+	}
+	// The marker is not the one of this run, which writes it only after its own copy. Stored approvals must not stop a migrated database.
+	if run.info.Completed == session && !proxyCopyDone(m) {
+		msg := fmt.Sprintf("proxy session %q completed on %s %s already: this Migration stops nothing and copies nothing. "+
+			"A new copy needs a new session id", session, run.info.Kind, ref)
+		if step.name == proxyStepValidate {
+			return nil, &proxyTerminal{reasonSessionAlreadyCompleted, msg}
+		}
+		// After its first step a run waits: only a failed helper Job and a replaced cluster object end it.
+		return &platform.Wait{Reason: reasonSessionAlreadyCompleted, Message: msg}, nil
 	}
 	// The steps of the frame wait as the steps of a connector do: an empty Job or a writer must not touch volumes that another session holds.
 	if run.info.Claim != "" && run.info.Claim != session {
@@ -481,10 +505,6 @@ func (run *proxyRun) validate(ctx context.Context) (*platform.Wait, error) {
 	r, m, info := run.r, run.m, run.info
 	p, st := m.Spec.Proxy, m.Status.Proxy
 	ref := fmt.Sprintf("%s %s/%s", info.Kind, m.Namespace, p.ClusterRef.Name)
-	if info.Completed == p.Session.ID {
-		return nil, &proxyTerminal{reasonSessionAlreadyCompleted, fmt.Sprintf(
-			"proxy session %q completed on %s already: a new copy needs a new session id", p.Session.ID, ref)}
-	}
 	st.Facts[platform.FactClusterUID] = string(info.UID)
 	st.Facts[platform.FactClusterKind] = info.Kind
 	st.Facts[platform.FactPostgresVersion] = strconv.Itoa(info.PostgresVersion)
@@ -856,7 +876,12 @@ func (run *proxyRun) fullBackup(ctx context.Context) (*platform.Wait, error) {
 // releaseProxyPlatform runs the deletion of a managed sender or receiver: the
 // helpers go first, then the cluster gets back what this session took, unless
 // another Migration of the session goes on with it.
-func (r *MigrationReconciler) releaseProxyPlatform(ctx context.Context, m *v1beta1.Migration) (ctrl.Result, error) {
+func (r *MigrationReconciler) releaseProxyPlatform(ctx context.Context, cached *v1beta1.Migration) (ctrl.Result, error) {
+	// Not cached: the step decides if the session is released as completed.
+	m := &v1beta1.Migration{}
+	if err := r.uncached().Get(ctx, client.ObjectKeyFromObject(cached), m); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
 	if !controllerutil.ContainsFinalizer(m, proxyReleaseFinalizer) {
 		return ctrl.Result{}, nil
 	}
@@ -893,13 +918,20 @@ func (r *MigrationReconciler) releaseProxyPlatform(ctx context.Context, m *v1bet
 		log.Info("proxy release waits for the helper pods", "pods", pods)
 		return ctrl.Result{RequeueAfter: pollInterval}, nil
 	}
-	sibling, err := r.proxySibling(ctx, m)
-	if err != nil {
-		return ctrl.Result{}, err
+	completed, sibling := meta.IsStatusConditionTrue(m.Status.Conditions, v1beta1.ConditionComplete), ""
+	if m.Spec.Proxy.Role == v1beta1.ProxyRoleReceiver {
+		// After the copy the target is started, by the run or by hand. The marker keeps every Migration of the session from a second stop.
+		completed = proxyCopyDone(m)
+	}
+	// A completed session has nothing to resume, so no sibling goes on with it.
+	if !completed {
+		if sibling, err = r.proxySibling(ctx, m); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	// A sibling owns the stop, the freeze and the claim now.
 	if sibling == "" && m.Spec.Proxy.ClusterRef != nil {
-		wait, err := r.releaseProxyCluster(ctx, m)
+		wait, err := r.releaseProxyCluster(ctx, m, completed)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -919,7 +951,7 @@ func (r *MigrationReconciler) releaseProxyPlatform(ctx context.Context, m *v1bet
 
 // releaseProxyCluster calls Release of the connector. A cluster object or a
 // kind that does not exist has nothing to give back.
-func (r *MigrationReconciler) releaseProxyCluster(ctx context.Context, m *v1beta1.Migration) (*platform.Wait, error) {
+func (r *MigrationReconciler) releaseProxyCluster(ctx context.Context, m *v1beta1.Migration, completed bool) (*platform.Wait, error) {
 	facts := map[string]string{}
 	if m.Status.Proxy != nil && m.Status.Proxy.Facts != nil {
 		facts = m.Status.Proxy.Facts
@@ -932,7 +964,6 @@ func (r *MigrationReconciler) releaseProxyCluster(ctx context.Context, m *v1beta
 	if err != nil {
 		return nil, err
 	}
-	completed := meta.IsStatusConditionTrue(m.Status.Conditions, v1beta1.ConditionComplete)
 	var wait *platform.Wait
 	if source != nil {
 		wait, err = source.Release(ctx, completed)

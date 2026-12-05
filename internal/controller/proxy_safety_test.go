@@ -25,6 +25,7 @@ import (
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -32,6 +33,7 @@ import (
 
 	v1beta1 "github.com/ydixken/pgcopydb-operator/api/v1beta1"
 	"github.com/ydixken/pgcopydb-operator/internal/proxy/platform"
+	"github.com/ydixken/pgcopydb-operator/internal/proxy/platform/platformtest"
 )
 
 // Each spec states what a session must never do to a database, so it fails on
@@ -109,6 +111,162 @@ var _ = Describe("Proxy mode on a managed platform, what a session must never do
 		finishJob(ctx, name+"-proxy-receive", true)
 		r.Logs = receiveLog(name)
 	}
+
+	Describe("a target that runs the copied data", func() {
+		// started takes a receiver with the real Percona connector to step wait-healthy: the
+		// target is started on the copied data. It returns the manifest of that receiver under another name.
+		started := func(name, cluster string) (stored func(string) *v1beta1.Migration) {
+			GinkgoHelper()
+			clusterUID := string(proxyPerconaCluster(ctx, cluster, nil).GetUID())
+			stored = func(migration string) *v1beta1.Migration {
+				m := managedProxyMigration(migration, v1beta1.ProxyRoleReceiver)
+				m.Spec.Proxy.ClusterRef.Name = cluster
+				m.Spec.Proxy.Approvals.StopTarget, m.Spec.Proxy.Approvals.DataLoss = clusterUID, clusterUID
+				return m
+			}
+			create(stored(name))
+			to := func(step string) {
+				GinkgoHelper()
+				until(proxyPerconaManager(name, nil), name, step)
+				once(proxyPerconaManager(name, nil), name)
+			}
+			to(proxyStepStopTarget)
+			proxyPerconaOperator(ctx, cluster)
+			proxyPerconaScale(ctx, cluster, false)
+			to(proxyStepFreezeTarget)
+			proxyPerconaOperator(ctx, cluster)
+			to(proxyStepEmptyTarget)
+			for _, instance := range proxyPerconaInstances(cluster) {
+				finishJob(ctx, name+"-proxy-empty-"+instance, true)
+			}
+			to(proxyStepCopy)
+			finishJob(ctx, name+"-proxy-receive", true)
+			to(proxyStepStartTarget)
+			proxyPerconaOperator(ctx, cluster)
+			until(proxyPerconaManager(name, nil), name, proxyStepWaitHealthy)
+			proxyPerconaOperator(ctx, cluster)
+			proxyPerconaScale(ctx, cluster, true)
+			pause, unmanaged, annotations := proxyPerconaSwitches(ctx, cluster)
+			Expect([]bool{pause, unmanaged}).To(Equal([]bool{false, false}), "the target runs on the copied data")
+			Expect(annotations).To(Equal(map[string]string{platform.AnnotationClaim: testProxySession}))
+			return stored
+		}
+		// running proves that nobody stopped, froze or claimed the target again.
+		running := func(cluster string) {
+			GinkgoHelper()
+			pause, unmanaged, annotations := proxyPerconaSwitches(ctx, cluster)
+			Expect([]bool{pause, unmanaged}).To(Equal([]bool{false, false}), "the target that runs the copied data was stopped or frozen again")
+			Expect(annotations).To(Equal(map[string]string{platform.AnnotationCompleted: testProxySession}))
+		}
+
+		It("is not stopped again when its receiver is deleted after the start and the same manifest is applied again", func() {
+			const name, cluster = "sf-again", "sf-again-db"
+			stored := started(name, cluster)
+
+			// The receiver waits in a step after the start (health, stanza, status, full backup). It is deleted and applied again.
+			remove(proxyPerconaManager(name, nil), name)
+			running(cluster)
+
+			create(stored("sf-again-2"))
+			var got *v1beta1.Migration
+			for range 6 {
+				got = once(proxyPerconaManager("sf-again-2", nil), "sf-again-2")
+			}
+			expectRejected(got, reasonSessionAlreadyCompleted, true)
+			running(cluster)
+		})
+
+		It("is not stopped by a second receiver of the session, while the first one runs and after it completed", func() {
+			const name, second, cluster = "sf-twice", "sf-twice-2", "sf-twice-db"
+			stored := started(name, cluster)
+
+			create(stored(second))
+			got := until(proxyPerconaManager(second, nil), second, proxyStepStopTarget)
+			for range 3 {
+				got = once(proxyPerconaManager(second, nil), second)
+			}
+			c := expectCondition(got, conditionTargetStopped, metav1.ConditionFalse, "TargetAlreadyStarted")
+			Expect(c.Message).To(ContainSubstring("does not stop"))
+			pause, _, annotations := proxyPerconaSwitches(ctx, cluster)
+			Expect(pause).To(BeFalse(), "the second receiver stopped the target that the first one started")
+			Expect(annotations).To(Equal(map[string]string{platform.AnnotationClaim: testProxySession}))
+
+			// The first receiver completes: the claim goes, and the second one must still stop nothing.
+			exec := &platformtest.Exec{Answer: platformtest.SQL(map[string]map[string]string{
+				cluster + "-a-0": {proxyPerconaRoleSQL: "f|" + testProxyIdentifier, proxyPerconaReplicaSQL: "2"},
+				cluster + "-b-0": {proxyPerconaRoleSQL: "t|" + testProxyIdentifier},
+				cluster + "-c-0": {proxyPerconaRoleSQL: "t|" + testProxyIdentifier},
+			})}
+			until(proxyPerconaManager(name, exec), name, proxyStepCompleted)
+			running(cluster)
+			for range 4 {
+				got = once(proxyPerconaManager(second, nil), second)
+			}
+			running(cluster)
+			Expect(got.Status.Proxy.Step).To(Equal(proxyStepStopTarget))
+			c = expectCondition(got, conditionTargetStopped, metav1.ConditionFalse, reasonSessionAlreadyCompleted)
+			Expect(c.Message).To(ContainSubstring("completed on PerconaPGCluster " + testNS + "/" + cluster))
+			Expect(meta.IsStatusConditionTrue(got.Status.Conditions, v1beta1.ConditionFailed)).To(BeFalse(), "after its first step a run waits")
+		})
+	})
+
+	It("releases a receiver that is deleted after its copy as completed, in the first step after the copy too", func() {
+		m := approved("sf-done", v1beta1.ProxyRoleReceiver)
+		create(m)
+		f := newFakePlatform("PerconaPGCluster")
+		r := managedReconciler(f)
+		copied(r, f, m.Name)
+		until(r, m.Name, proxyStepRemoveHelpers)
+		remove(r, m.Name)
+		Expect(f.calls[len(f.calls)-1]).To(Equal("Release(true)@remove-helpers"),
+			"the copy is on the target: a person starts it by hand, and the session must not stop it again")
+	})
+
+	It("releases a receiver that is deleted after its copy as completed, also when a sibling exists", func() {
+		first := approved("sf-over", v1beta1.ProxyRoleReceiver)
+		create(first)
+		f := newFakePlatform("PerconaPGCluster")
+		f.waits["Healthy"] = &platform.Wait{Reason: "WaitingForReplicas", Message: "one replica does not stream"}
+		r := managedReconciler(f)
+		copied(r, f, first.Name)
+		until(r, first.Name, proxyStepWaitHealthy)
+		// It cannot resume a copy that is done, so it must not keep the completed marker from the cluster.
+		create(sibling("sf-over-2", first))
+		remove(r, first.Name)
+		Expect(f.calls[len(f.calls)-1]).To(Equal("Release(true)@wait-healthy"))
+	})
+
+	It("holds every Migration that did not finish the copy itself, once the session completed on the cluster object", func() {
+		late := approved("sf-late", v1beta1.ProxyRoleReceiver)
+		create(late)
+		f := newFakePlatform("PerconaPGCluster")
+		f.waits["Stop"] = &platform.Wait{Reason: "StoppingTarget", Message: "3 pods are left"}
+		r := managedReconciler(f)
+		until(r, late.Name, proxyStepStopTarget)
+		once(r, late.Name)
+		Expect(f.calls).To(Equal([]string{callStopTarget}))
+
+		f.info.Completed = testProxySession
+		var got *v1beta1.Migration
+		for range 3 {
+			got = once(r, late.Name)
+		}
+		Expect(f.calls).To(Equal([]string{callStopTarget}), "no step method runs for a session that completed")
+		c := expectCondition(got, conditionTargetStopped, metav1.ConditionFalse, reasonSessionAlreadyCompleted)
+		Expect(c.Message).To(ContainSubstring("a new session id"))
+		Expect(meta.IsStatusConditionTrue(got.Status.Conditions, v1beta1.ConditionFailed)).To(BeFalse())
+
+		// The Migration that wrote the marker goes on: a status write that failed after its release must not hold it.
+		own := approved("sf-own", v1beta1.ProxyRoleReceiver)
+		create(own)
+		f = newFakePlatform("PerconaPGCluster")
+		r = managedReconciler(f)
+		copied(r, f, own.Name)
+		until(r, own.Name, proxyStepReleaseTarget)
+		f.info.Completed = testProxySession
+		until(r, own.Name, proxyStepCompleted)
+		Expect(once(r, own.Name).Status.Phase).To(Equal(v1beta1.PhaseCompleted))
+	})
 
 	It("does not start the target while a pod of another Migration mounts a claim of an instance", func() {
 		// The failed receiver of the session. Its writers serve until someone stops them.

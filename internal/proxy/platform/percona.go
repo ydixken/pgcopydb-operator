@@ -37,6 +37,7 @@ const (
 	perconaReasonSynchronousMode    = "SynchronousModeUnsupported"
 	perconaReasonUnmanaged          = "TargetUnmanaged"
 	perconaReasonStopping           = "StoppingTarget"
+	perconaReasonStarted            = "TargetAlreadyStarted"
 	perconaReasonFreezing           = "FreezingTarget"
 	perconaReasonUnfreezing         = "Unfreezing"
 	perconaReasonWaitingForLeader   = "WaitingForLeader"
@@ -112,6 +113,7 @@ func (p *percona) perconaEndpoints(ctx context.Context, suffix string) (*corev1.
 
 // Stop sets spec.pause with the claim of this session, and is done when the
 // upstream object has the stop, no instance runs, and Patroni gave up the leader key.
+// It never stops a target that this session started.
 func (p *percona) Stop(ctx context.Context) (*Wait, error) {
 	obj, up, _, err := p.perconaObjects(ctx)
 	if err != nil {
@@ -127,6 +129,13 @@ func (p *percona) Stop(ctx context.Context) (*Wait, error) {
 	}
 	switch {
 	case !perconaFlag(obj, "pause"):
+		// Stop writes the claim and the stop in one patch, so a claimed cluster that is not stopped is one that Start or a person started.
+		if obj.GetAnnotations()[AnnotationClaim] == p.Session {
+			return &Wait{perconaReasonStarted, fmt.Sprintf(
+				"PerconaPGCluster %s carries the claim of proxy session %q, and spec.pause is not true: this session stopped the cluster before, "+
+					"and the start after its copy or a person lifted that stop. The operator does not stop it again, because it can run "+
+					"the copied data. A new copy needs a new session id", p.Cluster, p.Session)}, nil
+		}
 		if wait, err := p.perconaStopBlocked(ctx); wait != nil || err != nil {
 			return wait, err
 		}

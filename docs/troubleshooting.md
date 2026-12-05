@@ -1473,6 +1473,9 @@ The operator did not stop or change the cluster.
 
 Fix the cause, delete the Migration, and create it again.
 After the first stop or change, the reasons of the first five items do not end a run.
+`SessionAlreadyCompleted` ends a run only in the step `validate`.
+In a later step up to `copy`, the Migration waits with that reason: a different Migration of the session completed the copy.
+Delete the Migration that waits.
 The step then waits with that reason.
 
 ### A proxy sender does not stop the source
