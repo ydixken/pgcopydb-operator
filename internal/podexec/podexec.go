@@ -184,12 +184,17 @@ func (r *cancelReadCloser) Close() error {
 
 // InPod runs argv in the pod's pgcopydb container and returns stdout.
 func (e *Exec) InPod(ctx context.Context, namespace, pod string, argv []string) ([]byte, error) {
+	return e.InContainer(ctx, namespace, pod, containerName, argv)
+}
+
+// InContainer runs argv in one container of the pod and returns stdout.
+func (e *Exec) InContainer(ctx context.Context, namespace, pod, container string, argv []string) ([]byte, error) {
 	ctx, cancel := e.bounded(ctx)
 	defer cancel()
 	req := e.clientset.CoreV1().RESTClient().Post().
 		Resource("pods").Namespace(namespace).Name(pod).SubResource("exec").
 		VersionedParams(&corev1.PodExecOptions{
-			Container: containerName,
+			Container: container,
 			Command:   argv,
 			Stdout:    true,
 			Stderr:    true,
