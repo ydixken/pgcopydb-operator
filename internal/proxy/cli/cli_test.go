@@ -130,9 +130,18 @@ func TestMainUsage(t *testing.T) {
 		"send with the text of a state": {
 			argv(send+data+"--accept-state %s", "shut down"), `--accept-state "shut down" is neither`,
 		},
-		"write with WAL files":       {argv(write + data + "--wal-files all"), noFlag + "wal-files"},
-		"write with a state":         {argv(write + data + "--accept-state shut-down"), noFlag + "accept-state"},
-		"receive with a data volume": {argv("receive --pgdata-volume /nowhere"), noFlag + "pgdata-volume"},
+		"send with a heartbeat interval of zero": {
+			argv(send + data + "--heartbeat-interval 0"), "--heartbeat-interval 0s is below 1ms",
+		},
+		"receive with a negative heartbeat interval": {
+			argv("receive --session usage --keys /nowhere --link-mode dial --link-address 127.0.0.1:1 --writer 127.0.0.1:1 --heartbeat-interval -1s"),
+			"--heartbeat-interval -1s is below 1ms",
+		},
+		// A writer takes the interval of the head.
+		"write with a heartbeat interval": {argv(write + data + "--heartbeat-interval 5s"), noFlag + "heartbeat-interval"},
+		"write with WAL files":            {argv(write + data + "--wal-files all"), noFlag + "wal-files"},
+		"write with a state":              {argv(write + data + "--accept-state shut-down"), noFlag + "accept-state"},
+		"receive with a data volume":      {argv("receive --pgdata-volume /nowhere"), noFlag + "pgdata-volume"},
 		"receive without writer": {
 			argv("receive --session usage --keys %s --link-mode dial --link-address 127.0.0.1:1", keys), "--writer is required",
 		},

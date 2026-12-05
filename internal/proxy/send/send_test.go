@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -47,6 +48,8 @@ const (
 	// The identifier of the control file samples, which the fixture uses too.
 	testSystem = "7715852956029782674"
 	roleSender = "sender"
+	// headBeat is the heartbeat interval that the fake head names, in milliseconds.
+	headBeat = 15000
 )
 
 // fakeLink reaches the fake head over loopback. The channel number travels as
@@ -94,8 +97,9 @@ type fixture struct {
 
 	ln     net.Listener
 	tls    *tls.Config
-	ctrl   chan *tls.Conn // one per attempt of the sender
-	frames chan frame     // every frame of every data channel
+	ctrl   chan *tls.Conn  // one per attempt of the sender
+	frames chan frame      // every frame of every data channel
+	beats  [4]atomic.Int64 // heartbeats of the sender, by channel
 	wg     sync.WaitGroup
 
 	mu       sync.Mutex
@@ -192,10 +196,18 @@ func (f *fixture) serve(raw net.Conn) {
 		f.ctrl <- conn
 		return
 	}
+	// A heartbeat of the head comes back on every data channel, and the sender must take it.
+	if err := wire.WriteAck(conn, wire.HeartbeatID, wire.AckOK); err != nil {
+		return
+	}
 	for {
 		id, data, sum, err := wire.ReadChunk(conn, nil)
 		if err != nil {
 			return
+		}
+		if id == wire.HeartbeatID {
+			f.beats[channel].Add(1)
+			continue
 		}
 		f.frames <- frame{channel, id, data, sum}
 	}
@@ -278,20 +290,32 @@ func (f *fixture) read(conn *tls.Conn, typ string) *wire.Envelope {
 	if err := conn.SetReadDeadline(time.Now().Add(wait)); err != nil {
 		f.t.Fatal(err)
 	}
-	e, err := wire.ReadMessage(conn)
-	if err != nil {
-		f.t.Fatalf("read %q: %v", typ, err)
+	for {
+		e, err := wire.ReadMessage(conn)
+		if err != nil {
+			f.t.Fatalf("read %q: %v", typ, err)
+		}
+		if e.Type == wire.TypeHeartbeat {
+			f.beats[0].Add(1)
+			if typ == wire.TypeHeartbeat {
+				return e
+			}
+			continue
+		}
+		if e.Type != typ {
+			f.t.Fatalf("got %q (%+v), want %q", e.Type, e, typ)
+		}
+		return e
 	}
-	if e.Type != typ {
-		f.t.Fatalf("got %q (%+v), want %q", e.Type, e, typ)
-	}
-	return e
 }
 
+// write sends a heartbeat ahead of every message, so the sender meets one at every step.
 func (f *fixture) write(conn *tls.Conn, e *wire.Envelope) {
 	f.t.Helper()
-	if err := wire.WriteMessage(conn, e); err != nil {
-		f.t.Fatalf("write %q: %v", e.Type, err)
+	for _, msg := range []*wire.Envelope{{Type: wire.TypeHeartbeat}, e} {
+		if err := wire.WriteMessage(conn, msg); err != nil {
+			f.t.Fatalf("write %q: %v", e.Type, err)
+		}
 	}
 }
 
@@ -299,7 +323,7 @@ func (f *fixture) write(conn *tls.Conn, e *wire.Envelope) {
 func (f *fixture) open(conn *tls.Conn) *manifest.Manifest {
 	f.t.Helper()
 	f.read(conn, msgHello)
-	f.write(conn, &wire.Envelope{Type: msgHello, Session: testSession})
+	f.write(conn, &wire.Envelope{Type: msgHello, Session: testSession, Heartbeat: headBeat})
 	m := f.read(conn, msgManifest).Manifest
 	if m == nil {
 		f.t.Fatal("manifest message without a manifest")
@@ -412,10 +436,11 @@ func TestRunCopiesEverything(t *testing.T) {
 	conn := f.attempt()
 
 	hello := f.read(conn, msgHello)
-	if hello.Session != testSession || hello.Channels != 3 || hello.Facts["side"] != "source" {
+	if hello.Session != testSession || hello.Channels != 3 || hello.Facts["side"] != "source" ||
+		hello.Heartbeat != wire.DefaultHeartbeat.Milliseconds() {
 		t.Errorf("hello is %+v", hello)
 	}
-	f.write(conn, &wire.Envelope{Type: msgHello, Facts: map[string]string{"side": "target"}})
+	f.write(conn, &wire.Envelope{Type: msgHello, Facts: map[string]string{"side": "target"}, Heartbeat: headBeat})
 	m := f.read(conn, msgManifest).Manifest
 	if err := m.Validate(); err != nil {
 		t.Fatal(err)
@@ -847,4 +872,66 @@ func TestRunEndsWithContext(t *testing.T) {
 	case <-time.After(wait):
 		t.Fatal("the sender did not return")
 	}
+}
+
+// While the head works on its answer, nothing of the copy moves. Every channel
+// of the sender must still carry a byte within every interval.
+func TestHeartbeatsOnEveryChannel(t *testing.T) {
+	f := newFixture(t)
+	result := f.run(func(cfg *Config) { cfg.Heartbeat = 20 * time.Millisecond })
+	conn := f.attempt()
+	m := f.open(conn)
+	for range 3 {
+		f.read(conn, wire.TypeHeartbeat)
+	}
+	for deadline := time.Now().Add(wait); ; time.Sleep(5 * time.Millisecond) {
+		counts := []int64{f.beats[1].Load(), f.beats[2].Load(), f.beats[3].Load()}
+		if slices.Min(counts) >= 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("heartbeats on the data channels: %v, want 3 on each", counts)
+		}
+	}
+	// The heartbeats went between the frames of no chunk: the copy still passes.
+	f.write(conn, &wire.Envelope{Type: msgReady})
+	f.round(conn, m, all(m)...)
+	f.write(conn, &wire.Envelope{Type: msgReceived, OK: true})
+	f.finish(conn)
+	if err := result(); err != nil {
+		t.Fatal(err)
+	}
+	f.settle()
+}
+
+// A head that sends nothing is gone, also when no connection broke. The
+// attempt must end after the silence that the interval of the head allows.
+func TestSilentHeadEndsTheAttempt(t *testing.T) {
+	f := newFixture(t)
+	result := f.run(nil)
+	conn := f.attempt()
+	f.read(conn, msgHello)
+	start := time.Now()
+	f.write(conn, &wire.Envelope{Type: msgHello, Session: testSession, Heartbeat: 100})
+	err := result()
+	if !errors.Is(err, wire.ErrSilent) || isFatal(err) {
+		t.Fatalf("got %v, want the silence of the head as an error that a new attempt may follow", err)
+	}
+	if took, limit := time.Since(start), wire.Silence(100*time.Millisecond); took < limit || took > 5*limit {
+		t.Errorf("the attempt ended after %s, want it after the %s that the head may be silent", took, limit)
+	}
+}
+
+// A head of a version without heartbeats would let the connections go idle.
+// The sender must name the cause and must not try again.
+func TestHeadWithoutHeartbeats(t *testing.T) {
+	f := newFixture(t)
+	result := f.run(func(cfg *Config) { cfg.RetryFor = time.Minute })
+	conn := f.attempt()
+	f.read(conn, msgHello)
+	f.write(conn, &wire.Envelope{Type: msgHello, Session: testSession})
+	if told := f.read(conn, msgError); !strings.Contains(told.Error, "same version") {
+		t.Errorf("the head was told %q, want the version mismatch", told.Error)
+	}
+	wantFatal(t, result(), "same version")
 }

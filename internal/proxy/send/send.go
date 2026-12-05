@@ -29,11 +29,13 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ydixken/pgcopydb-operator/internal/proxy/link"
@@ -98,6 +100,8 @@ type Config struct {
 	Attest   func(ctx context.Context, m *manifest.Manifest) (map[string]string, error)
 	Progress func(wire.Progress)
 	RetryFor time.Duration // 0: one attempt
+	// Heartbeat is how often every connection carries a byte of this side. 0: wire.DefaultHeartbeat.
+	Heartbeat time.Duration
 }
 
 type sender struct {
@@ -121,6 +125,10 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	if cfg.PGDataVolume == "" || cfg.PGDataDirectory == "" || (cfg.PGWALVolume == "") != (cfg.PGWALDirectory == "") {
 		return errors.New("send: the data volume needs its directory, and a WAL volume comes with its directory or not at all")
+	}
+	// The interval travels in milliseconds.
+	if cfg.Heartbeat != 0 && cfg.Heartbeat < time.Millisecond {
+		return fmt.Errorf("send: heartbeat interval %s, want 0 for the default or at least 1ms", cfg.Heartbeat)
 	}
 	s, err := scan(cfg)
 	if err != nil {
@@ -156,6 +164,9 @@ func newSender(cfg Config, m *manifest.Manifest, dirs map[string]string, d pgcon
 	m.Identity[manifest.IdentityClusterState] = d.State
 	if s.cfg.Attest == nil {
 		s.cfg.Attest = s.unchanged
+	}
+	if s.cfg.Heartbeat == 0 {
+		s.cfg.Heartbeat = wire.DefaultHeartbeat
 	}
 	return s, nil
 }
@@ -240,15 +251,18 @@ func (s *sender) unchanged(context.Context, *manifest.Manifest) (map[string]stri
 type conv struct {
 	*sender
 	cancel context.CancelCauseFunc
-	ctrl   *tls.Conn
+	ctrl   net.Conn
 	msgs   chan *wire.Envelope // from the reader. Closed when it ends, then readErr is set
 	// readErr is why the reader ended.
 	readErr error
+	// silent is how long the head may send nothing on a connection, in nanoseconds. Its hello sets it.
+	silent atomic.Int64
 
 	opening sync.WaitGroup // the data channels open while the control channel talks
-	data    []*tls.Conn
+	data    []net.Conn
+	dataMu  []sync.Mutex // a chunk frame is three writes, and no heartbeat may come between them
 	dataErr []error
-	wg      sync.WaitGroup // the reader, and the close of every connection
+	wg      sync.WaitGroup // the reader, the heartbeats, and the close of every connection
 
 	mu    sync.Mutex // guards acked and p. Progress is called under it, so reports keep their order
 	acked []bool
@@ -261,14 +275,19 @@ func (s *sender) attempt(ctx context.Context, n int) error {
 		sender:  s,
 		cancel:  cancel,
 		msgs:    make(chan *wire.Envelope),
-		data:    make([]*tls.Conn, s.cfg.Channels),
+		data:    make([]net.Conn, s.cfg.Channels),
+		dataMu:  make([]sync.Mutex, s.cfg.Channels),
 		dataErr: make([]error, s.cfg.Channels),
 		acked:   make([]bool, s.m.NumChunks()),
 		p:       s.progress(n, ""),
 	}
 	// The head learns the channel count from the hello, so it may pair the data channels late.
 	for i := range c.data {
-		c.opening.Go(func() { c.data[i], c.dataErr[i] = c.dial(actx, i+1) })
+		c.opening.Go(func() {
+			if c.data[i], c.dataErr[i] = c.dial(actx, i+1); c.dataErr[i] == nil {
+				c.keep(actx, i)
+			}
+		})
 	}
 	err := c.mark("connect", nil, nil)
 	if err == nil {
@@ -281,9 +300,11 @@ func (s *sender) attempt(ctx context.Context, n int) error {
 			err = cause
 		} else if err != nil && !isFatal(err) {
 			// The head may have said why before it closed, and its fatal answer must not be retried.
-			_ = c.ctrl.SetReadDeadline(time.Now().Add(grace))
+			// A read deadline cannot end the wait: the next heartbeat of the head moves it.
+			stop := time.AfterFunc(grace, func() { _ = c.ctrl.Close() })
 			for range c.msgs {
 			}
+			stop.Stop()
 			if isFatal(c.readErr) {
 				err = c.readErr
 			}
@@ -300,7 +321,7 @@ func (s *sender) attempt(ctx context.Context, n int) error {
 
 // dial opens one channel and runs TLS on it. The attempt owns the connection:
 // the end of its context closes it, which unblocks any reader or writer.
-func (c *conv) dial(ctx context.Context, channel int) (*tls.Conn, error) {
+func (c *conv) dial(ctx context.Context, channel int) (net.Conn, error) {
 	raw, err := c.cfg.Link.Open(ctx, uint16(channel))
 	if err != nil {
 		return nil, err
@@ -315,7 +336,29 @@ func (c *conv) dial(ctx context.Context, channel int) (*tls.Conn, error) {
 		_ = conn.Close()
 		return nil, err
 	}
-	return conn, nil
+	return wire.Guard{Conn: conn, Limit: &c.silent}, nil
+}
+
+// beat sends a heartbeat every interval, so no connection of the attempt is
+// idle in the direction of the head.
+func (c *conv) beat(ctx context.Context, send func() error) {
+	c.wg.Go(func() { wire.Beat(ctx, c.cfg.Heartbeat, send) })
+}
+
+// keep holds data channel k+1 in use in both directions while no chunk moves.
+func (c *conv) keep(ctx context.Context, k int) {
+	conn := c.data[k]
+	c.beat(ctx, func() error {
+		c.dataMu[k].Lock()
+		defer c.dataMu[k].Unlock()
+		return wire.WriteChunk(conn, wire.HeartbeatID, nil, [sha256.Size]byte{})
+	})
+	c.wg.Go(func() {
+		// Only heartbeats come back. A channel that ends in another way fails its next write.
+		if _, err := io.Copy(io.Discard, conn); errors.Is(err, wire.ErrSilent) {
+			c.cancel(fmt.Errorf("send: data channel %d: %w", k+1, err))
+		}
+	})
 }
 
 // read takes every control message off the wire, so an ack or an error of the
@@ -326,6 +369,13 @@ func (c *conv) read(ctx context.Context) {
 		e, err := wire.ReadMessage(c.ctrl)
 		switch {
 		case err != nil:
+		case e.Type == wire.TypeHeartbeat:
+			continue
+		case e.Type == msgHello:
+			// Set here, so the read of the next message has the limit.
+			if every, ok := e.Interval(); ok {
+				c.silent.Store(int64(wire.Silence(every)))
+			}
 		case e.Type == msgError:
 			err = &wire.Fatal{Err: fmt.Errorf("send: receiver: %s", e.Error)}
 		case e.Type == msgAck:
@@ -419,7 +469,10 @@ func (c *conv) mark(step string, ok, bad []uint64) error {
 }
 
 func (c *conv) converse(ctx context.Context) error {
-	hello := &wire.Envelope{Type: msgHello, Session: c.cfg.Session, Channels: c.cfg.Channels, Facts: c.cfg.Facts}
+	hello := &wire.Envelope{
+		Type: msgHello, Session: c.cfg.Session, Channels: c.cfg.Channels, Facts: c.cfg.Facts,
+		Heartbeat: c.cfg.Heartbeat.Milliseconds(),
+	}
 	if err := wire.WriteMessage(c.ctrl, hello); err != nil {
 		return err
 	}
@@ -430,6 +483,12 @@ func (c *conv) converse(ctx context.Context) error {
 	if e.Session != "" && e.Session != c.cfg.Session {
 		return c.abort(fmt.Errorf("send: receiver is in session %q, want %q", e.Session, c.cfg.Session))
 	}
+	if _, ok := e.Interval(); !ok {
+		return c.abort(errors.New("send: the receiver names no heartbeat interval, so it has another version: " +
+			"the send Job and the receive Job must run the same version of the operator"))
+	}
+	// A receiver without heartbeats would take this message for a step of the conversation, so it starts here.
+	c.beat(ctx, func() error { return wire.WriteMessage(c.ctrl, &wire.Envelope{Type: wire.TypeHeartbeat}) })
 	if err := wire.WriteMessage(c.ctrl, &wire.Envelope{Type: msgManifest, Manifest: c.m}); err != nil {
 		return err
 	}
@@ -560,7 +619,7 @@ func (c *conv) sendChunks(ids []uint64) error {
 		wg.Go(func() {
 			buf := make([]byte, c.m.ChunkSize)
 			for i := k; i < len(ids); i += n {
-				if err := c.sendChunk(c.data[k], ids[i], buf); err != nil {
+				if err := c.sendChunk(k, ids[i], buf); err != nil {
 					// A failed round ends the attempt, and the close stops the other channels.
 					once.Do(func() {
 						first = err
@@ -579,7 +638,7 @@ func (c *conv) sendChunks(ids []uint64) error {
 
 // sendChunk reads a chunk once, hashes it and writes the frame. A file that
 // cannot give the chunk is fatal: the manifest is fixed, so a retry reads the same.
-func (c *conv) sendChunk(w io.Writer, id uint64, buf []byte) error {
+func (c *conv) sendChunk(k int, id uint64, buf []byte) error {
 	entry, offset, length, err := c.m.Locate(id)
 	if err != nil {
 		return &wire.Fatal{Err: err}
@@ -594,5 +653,8 @@ func (c *conv) sendChunk(w io.Writer, id uint64, buf []byte) error {
 	if err = errors.Join(err, f.Close()); err != nil {
 		return &wire.Fatal{Err: fmt.Errorf("send: read chunk %d of %s:%s: %w", id, e.Root, e.Path, err)}
 	}
-	return wire.WriteChunk(w, id, payload, sha256.Sum256(payload))
+	sum := sha256.Sum256(payload)
+	c.dataMu[k].Lock()
+	defer c.dataMu[k].Unlock()
+	return wire.WriteChunk(c.data[k], id, payload, sum)
 }

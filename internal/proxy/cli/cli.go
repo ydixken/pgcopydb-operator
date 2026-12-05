@@ -31,6 +31,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/ydixken/pgcopydb-operator/internal/proxy/link"
 	"github.com/ydixken/pgcopydb-operator/internal/proxy/pgcontrol"
@@ -196,6 +197,20 @@ func (f linkFlags) open(id string, role wire.Role, peer *session.Peer) (link.Lin
 	return link.New(link.Config{Mode: *f.mode, Address: *f.address, Session: id, Role: role, Key: peer.RelayKey()})
 }
 
+// heartbeatFlag registers the interval of the heartbeats of send and receive.
+func heartbeatFlag(fs *flag.FlagSet) *time.Duration {
+	return fs.Duration("heartbeat-interval", wire.DefaultHeartbeat,
+		"how often every connection carries a byte in each direction. Set it below the idle limit of the load balancer on the path")
+}
+
+// checkHeartbeat refuses an interval that cannot travel: the peer gets it in milliseconds.
+func checkHeartbeat(interval time.Duration) error {
+	if interval < time.Millisecond {
+		return usageError{fmt.Errorf("--heartbeat-interval %s is below 1ms", interval)}
+	}
+	return nil
+}
+
 // progress prints every report as one JSON line. The operator reads the last line of the Job log.
 func progress(stdout io.Writer) func(wire.Progress) {
 	var mu sync.Mutex
@@ -223,6 +238,7 @@ func runSend(ctx context.Context, fs *flag.FlagSet, args []string, stdout io.Wri
 	channels := fs.Int("channels", 4, "data channels")
 	chunkSize := fs.Int64("chunk-size", 64<<20, "chunk size in bytes")
 	retryFor := fs.Duration("retry-for", 0, "how long a failed attempt may be followed by a new one, 0 is one attempt")
+	heartbeat := heartbeatFlag(fs)
 	vf := registerVolumes(fs)
 	walFiles := fs.String("wal-files", "required", "required: the WAL files that a start of the copy needs. all: the whole WAL directory")
 	acceptState := fs.String("accept-state", "", "shut-down or shut-down-in-recovery: the only cluster state to accept. Empty accepts both")
@@ -232,7 +248,7 @@ func runSend(ctx context.Context, fs *flag.FlagSet, args []string, stdout io.Wri
 	if err := parse(fs, args, "session", "keys", "link-mode", "link-address", "pgdata-volume", "pgdata-directory"); err != nil {
 		return err
 	}
-	if err := vf.check(); err != nil {
+	if err := errors.Join(vf.check(), checkHeartbeat(*heartbeat)); err != nil {
 		return err
 	}
 	if *walFiles != "required" && *walFiles != "all" {
@@ -267,6 +283,7 @@ func runSend(ctx context.Context, fs *flag.FlagSet, args []string, stdout io.Wri
 		Facts:           facts,
 		Progress:        progress(stdout),
 		RetryFor:        *retryFor,
+		Heartbeat:       *heartbeat,
 	})
 	return errors.Join(err, l.Close())
 }
@@ -275,9 +292,13 @@ func runReceive(ctx context.Context, fs *flag.FlagSet, args []string, stdout io.
 	id, keys := peerFlags(fs)
 	lf := registerLink(fs)
 	retryFor := fs.Duration("retry-for", 0, "how long a failed attempt may be followed by a new one, 0 is one attempt")
+	heartbeat := heartbeatFlag(fs)
 	writers := list(fs, "writer", "ADDR of a writer")
 	facts := pairs(fs, "fact", "K=V, a fact for the sender")
 	if err := parse(fs, args, "session", "keys", "link-mode", "link-address", "writer"); err != nil {
+		return err
+	}
+	if err := checkHeartbeat(*heartbeat); err != nil {
 		return err
 	}
 	peer, err := session.Load(*keys, "receiver")
@@ -289,13 +310,14 @@ func runReceive(ctx context.Context, fs *flag.FlagSet, args []string, stdout io.
 		return err
 	}
 	err = receive.Run(ctx, receive.Config{
-		Link:     l,
-		Keys:     peer,
-		Session:  *id,
-		Writers:  *writers,
-		Facts:    facts,
-		Progress: progress(stdout),
-		RetryFor: *retryFor,
+		Link:      l,
+		Keys:      peer,
+		Session:   *id,
+		Writers:   *writers,
+		Facts:     facts,
+		Progress:  progress(stdout),
+		RetryFor:  *retryFor,
+		Heartbeat: *heartbeat,
 	})
 	return errors.Join(err, l.Close())
 }

@@ -21,6 +21,7 @@ package receive
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -30,6 +31,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ydixken/pgcopydb-operator/internal/proxy/link"
@@ -72,6 +74,9 @@ type Config struct {
 	Compare  func(senderFacts map[string]string) error
 	Progress func(wire.Progress)
 	RetryFor time.Duration
+	// Heartbeat is how often every connection carries a byte of this side. 0: wire.DefaultHeartbeat.
+	// The writers take the same interval.
+	Heartbeat time.Duration
 }
 
 // Run copies until every writer is committed. An error that is not a
@@ -85,6 +90,13 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	if len(cfg.Writers) == 0 {
 		return errors.New("receive: at least one writer is required")
+	}
+	if cfg.Heartbeat == 0 {
+		cfg.Heartbeat = wire.DefaultHeartbeat
+	}
+	// The interval travels in milliseconds.
+	if cfg.Heartbeat < time.Millisecond {
+		return fmt.Errorf("receive: heartbeat interval %s, want 0 for the default or at least 1ms", cfg.Heartbeat)
 	}
 	start, backoff := time.Now(), 500*time.Millisecond
 	for attempt := 1; ; attempt++ {
@@ -105,7 +117,12 @@ func Run(ctx context.Context, cfg Config) error {
 type writer struct {
 	addr string
 	ctl  net.Conn
-	data []net.Conn // index is the channel number minus one
+	in   chan *wire.Envelope // the answers on ctl
+	data []net.Conn          // index is the channel number minus one
+	// dataMu is per data connection: a chunk frame is three writes, and no heartbeat may come between them.
+	dataMu []sync.Mutex
+	// What the writer has verified in the running verification. head.mu guards both.
+	checked, checkedBytes uint64
 }
 
 // answers counts what the writers still owe for the frames of one chunk id.
@@ -125,6 +142,9 @@ type head struct {
 
 	ctl net.Conn            // control channel of the sender
 	in  chan *wire.Envelope // its messages, so an error of the sender is seen at any time
+	// How long the sender and a writer may send nothing on a connection, in nanoseconds.
+	// The hello of the sender sets the first, the interval of this head sets the second.
+	senderSilent, writerSilent atomic.Int64
 	// ctlMu keeps an ack batch and the message that follows it in order.
 	ctlMu      sync.Mutex
 	progressMu sync.Mutex
@@ -143,6 +163,9 @@ type head struct {
 	batch     []uint64 // acknowledged by every writer, not yet told to the sender
 	done      map[uint64]struct{}
 	bytesDone uint64
+	// While verifying is set, the reports of the step verify count what every writer has verified.
+	verifying             bool
+	checked, checkedBytes uint64
 }
 
 func runAttempt(ctx context.Context, cfg Config, attempt int) error {
@@ -156,6 +179,7 @@ func runAttempt(ctx context.Context, cfg Config, attempt int) error {
 		failed:    map[uint64]struct{}{},
 	}
 	h.cond = sync.NewCond(&h.mu)
+	h.writerSilent.Store(int64(wire.Silence(cfg.Heartbeat)))
 	// Closing the connections is what ends a blocked read or write.
 	stop := context.AfterFunc(ctx, h.closeAll)
 	err := h.run()
@@ -215,6 +239,12 @@ func (h *head) recv(want string) (*wire.Envelope, error) {
 	}
 }
 
+// beat sends a heartbeat every interval, so no connection of the attempt is
+// idle in the direction away from the head.
+func (h *head) beat(send func() error) {
+	h.wg.Go(func() { wire.Beat(h.ctx, h.cfg.Heartbeat, send) })
+}
+
 // readControl is the only reader of the sender's control channel.
 func (h *head) readControl() {
 	for {
@@ -223,7 +253,15 @@ func (h *head) readControl() {
 			h.cancel(fmt.Errorf("receive: control channel: %w", err))
 			return
 		}
-		if e.Type == msgError {
+		switch e.Type {
+		case wire.TypeHeartbeat:
+			continue
+		case msgHello:
+			// Set here, so the read of the next message has the limit.
+			if every, ok := e.Interval(); ok {
+				h.senderSilent.Store(int64(wire.Silence(every)))
+			}
+		case msgError:
 			h.cancel(&wire.Fatal{Err: fmt.Errorf("receive: sender: %s", e.Error)})
 			return
 		}
@@ -249,8 +287,15 @@ func (h *head) report(step string) {
 		p.SystemIdentifier = h.m.Identity[manifest.IdentitySystemIdentifier]
 		p.ClusterState = h.m.Identity[manifest.IdentityClusterState]
 	}
+	// A report of a heartbeat that comes after its verification has ended would step back.
+	late := step == msgVerify && !h.verifying
+	if step == msgVerify {
+		p.ChunksDone, p.BytesDone = h.checked, h.checkedBytes
+	}
 	h.mu.Unlock()
-	h.cfg.Progress(p)
+	if !late {
+		h.cfg.Progress(p)
+	}
 }
 
 // setDone keeps the progress counters in step with the acknowledged set. The caller holds mu.
@@ -283,7 +328,7 @@ func (h *head) run() error {
 	if err := ctl.HandshakeContext(h.ctx); err != nil {
 		return err
 	}
-	h.ctl = ctl
+	h.ctl = wire.Guard{Conn: ctl, Limit: &h.senderSilent}
 	h.wg.Go(h.readControl)
 
 	hello, err := h.recv(msgHello)
@@ -296,9 +341,16 @@ func (h *head) run() error {
 	if hello.Channels < 1 || hello.Channels > math.MaxUint16 {
 		return h.fatal(fmt.Errorf("receive: sender asks for %d data channels", hello.Channels))
 	}
-	if err := h.send(&wire.Envelope{Type: msgHello, Session: h.cfg.Session, Facts: h.cfg.Facts}); err != nil {
+	if _, ok := hello.Interval(); !ok {
+		return h.fatal(errors.New("receive: the sender names no heartbeat interval, so it has another version: " +
+			"the send Job and the receive Job must run the same version of the operator"))
+	}
+	answer := &wire.Envelope{Type: msgHello, Session: h.cfg.Session, Facts: h.cfg.Facts, Heartbeat: h.cfg.Heartbeat.Milliseconds()}
+	if err := h.send(answer); err != nil {
 		return err
 	}
+	// A sender without heartbeats would take this message for a step of the conversation, so it starts here.
+	h.beat(func() error { return h.send(&wire.Envelope{Type: wire.TypeHeartbeat}) })
 	if h.cfg.Compare != nil {
 		if err := h.cfg.Compare(hello.Facts); err != nil {
 			return h.fatal(err)
@@ -379,7 +431,10 @@ func (h *head) begin(channels int) ([]uint64, error) {
 		if err != nil {
 			return nil, err
 		}
-		h.writers = append(h.writers, &writer{addr: addr, ctl: ctl})
+		w := &writer{addr: addr, ctl: ctl, in: make(chan *wire.Envelope), dataMu: make([]sync.Mutex, channels)}
+		h.writers = append(h.writers, w)
+		h.wg.Go(func() { h.readWriter(w) })
+		h.beat(func() error { return wire.WriteMessage(ctl, &wire.Envelope{Type: wire.TypeHeartbeat}) })
 	}
 	answers, err := h.askAll(&wire.Envelope{Type: msgBegin, Manifest: h.m}, msgReady)
 	if err != nil {
@@ -388,6 +443,10 @@ func (h *head) begin(channels int) ([]uint64, error) {
 	var open []*writer
 	var held map[uint64]struct{}
 	for i, a := range answers {
+		if _, ok := a.Interval(); !ok {
+			return nil, h.fatal(fmt.Errorf("receive: writer %s names no heartbeat interval, so it has another version: "+
+				"the receive Job and the writer Jobs must run the same version of the operator", h.writers[i].addr))
+		}
 		if a.Committed {
 			continue
 		}
@@ -416,6 +475,11 @@ func (h *head) begin(channels int) ([]uint64, error) {
 			}
 			w.data = append(w.data, conn)
 			h.wg.Go(func() { h.readAcks(i, w, conn) })
+			h.beat(func() error {
+				w.dataMu[k-1].Lock()
+				defer w.dataMu[k-1].Unlock()
+				return wire.WriteChunk(conn, wire.HeartbeatID, nil, [sha256.Size]byte{})
+			})
 		}
 	}
 	h.mu.Lock()
@@ -438,10 +502,52 @@ func (h *head) dial(addr string, channel int) (net.Conn, error) {
 		return nil, fmt.Errorf("receive: writer %s: %w", addr, err)
 	}
 	h.track(conn)
-	if err := wire.WriteMessage(conn, &wire.Envelope{Type: msgOpen, Session: h.cfg.Session, Channel: channel}); err != nil {
+	open := &wire.Envelope{Type: msgOpen, Session: h.cfg.Session, Channel: channel, Heartbeat: h.cfg.Heartbeat.Milliseconds()}
+	if err := wire.WriteMessage(conn, open); err != nil {
 		return nil, fmt.Errorf("receive: writer %s: %w", addr, err)
 	}
-	return conn, nil
+	return wire.Guard{Conn: conn, Limit: &h.writerSilent}, nil
+}
+
+// readWriter is the only reader of the control connection of one writer. It
+// takes the heartbeats at any time, so a writer never waits for the head to read.
+func (h *head) readWriter(w *writer) {
+	for {
+		e, err := wire.ReadMessage(w.ctl)
+		if err != nil {
+			h.cancel(fmt.Errorf("receive: writer %s: %w", w.addr, err))
+			return
+		}
+		if e.Type == wire.TypeHeartbeat {
+			h.noteVerified(w, e)
+			continue
+		}
+		select {
+		case w.in <- e:
+		case <-h.ctx.Done():
+			return
+		}
+	}
+}
+
+// noteVerified takes the verification progress out of a heartbeat and reports
+// when the slowest writer has moved.
+func (h *head) noteVerified(w *writer, e *wire.Envelope) {
+	h.mu.Lock()
+	moved := false
+	if h.verifying {
+		w.checked, w.checkedBytes = max(w.checked, e.Count), max(w.checkedBytes, e.Bytes)
+		chunks, bytes := w.checked, w.checkedBytes
+		for _, other := range h.writers {
+			chunks, bytes = min(chunks, other.checked), min(bytes, other.checkedBytes)
+		}
+		moved = chunks > h.checked
+		h.checked, h.checkedBytes = max(h.checked, chunks), max(h.checkedBytes, bytes)
+	}
+	h.mu.Unlock()
+	if moved {
+		h.report(msgVerify)
+	}
 }
 
 // askAll sends one request to every writer first, so they work at the same time.
@@ -453,10 +559,13 @@ func (h *head) askAll(req *wire.Envelope, want string) ([]*wire.Envelope, error)
 	}
 	answers := make([]*wire.Envelope, 0, len(h.writers))
 	for _, w := range h.writers {
-		a, err := wire.ReadMessage(w.ctl)
+		var a *wire.Envelope
+		select {
+		case a = <-w.in:
+		case <-h.ctx.Done():
+			return nil, context.Cause(h.ctx)
+		}
 		switch {
-		case err != nil:
-			return nil, fmt.Errorf("receive: writer %s: %w", w.addr, err)
 		case a.Type == msgError:
 			return nil, h.fatal(fmt.Errorf("receive: writer %s: %s", w.addr, a.Error))
 		case a.Type != want:
@@ -494,7 +603,6 @@ func (h *head) copyAndVerify() error {
 			return err
 		}
 
-		h.report(msgVerify)
 		bad, err := h.verify()
 		if err != nil {
 			return err
@@ -533,7 +641,10 @@ func (h *head) awaitRound(count uint64) ([]uint64, error) {
 
 // verify returns the ids that any writer found bad or missing.
 func (h *head) verify() ([]uint64, error) {
+	h.setVerifying(true)
+	h.report(msgVerify)
 	answers, err := h.askAll(&wire.Envelope{Type: msgVerify}, msgVerified)
+	h.setVerifying(false)
 	if err != nil {
 		return nil, err
 	}
@@ -554,6 +665,17 @@ func (h *head) verify() ([]uint64, error) {
 	return slices.Sorted(maps.Keys(bad)), nil
 }
 
+// setVerifying starts and ends the time in which the reports count verified
+// chunks. Every verification counts from zero.
+func (h *head) setVerifying(on bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.verifying, h.checked, h.checkedBytes = on, 0, 0
+	for _, w := range h.writers {
+		w.checked, w.checkedBytes = 0, 0
+	}
+}
+
 // forward takes the frames of one sender channel and writes each to the same
 // channel of every writer. The writes block, so a slow writer slows the sender.
 func (h *head) forward(channel int) {
@@ -562,19 +684,18 @@ func (h *head) forward(channel int) {
 		h.cancel(fmt.Errorf("receive: data channel %d: %w", channel, err))
 		return
 	}
-	conn := tls.Server(raw, h.cfg.Keys.ServerTLS("sender", h.cfg.Session))
-	h.track(conn)
-	if err := conn.HandshakeContext(h.ctx); err != nil {
+	secure := tls.Server(raw, h.cfg.Keys.ServerTLS("sender", h.cfg.Session))
+	h.track(secure)
+	if err := secure.HandshakeContext(h.ctx); err != nil {
 		h.cancel(fmt.Errorf("receive: data channel %d: %w", channel, err))
 		return
 	}
-	select {
-	case <-h.streaming:
-	case <-h.ctx.Done():
-		return
-	}
+	conn := wire.Guard{Conn: secure, Limit: &h.senderSilent}
+	// Nothing else goes back to the sender on a data channel.
+	h.beat(func() error { return wire.WriteAck(conn, wire.HeartbeatID, wire.AckOK) })
 	var buf []byte
 	for {
+		// The read starts before the writers are open, so the heartbeats of the sender do not pile up.
 		id, payload, sum, err := wire.ReadChunk(conn, buf)
 		if err == io.EOF {
 			// The sender closed the channel between two frames. The control channel tells why.
@@ -585,6 +706,14 @@ func (h *head) forward(channel int) {
 			return
 		}
 		buf = payload
+		if id == wire.HeartbeatID {
+			continue
+		}
+		select {
+		case <-h.streaming:
+		case <-h.ctx.Done():
+			return
+		}
 		if length, err := h.locate(id); err != nil || length != uint64(len(payload)) {
 			h.cancel(h.fatal(fmt.Errorf("receive: frame of chunk %d with %d bytes does not fit the manifest", id, len(payload))))
 			return
@@ -603,7 +732,10 @@ func (h *head) forward(channel int) {
 		h.frames++
 		h.mu.Unlock()
 		for _, w := range h.writers {
-			if err := wire.WriteChunk(w.data[channel-1], id, payload, sum); err != nil {
+			w.dataMu[channel-1].Lock()
+			err := wire.WriteChunk(w.data[channel-1], id, payload, sum)
+			w.dataMu[channel-1].Unlock()
+			if err != nil {
 				h.cancel(fmt.Errorf("receive: writer %s: %w", w.addr, err))
 				return
 			}
@@ -618,6 +750,9 @@ func (h *head) readAcks(i int, w *writer, conn net.Conn) {
 		if err != nil {
 			h.cancel(fmt.Errorf("receive: writer %s: %w", w.addr, err))
 			return
+		}
+		if id == wire.HeartbeatID {
+			continue
 		}
 		h.mu.Lock()
 		a := h.pending[id]

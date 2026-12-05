@@ -56,6 +56,9 @@ const (
 	fileSeg     = "000000010000000300000002"
 	gateContent = "control"
 
+	// headBeat is the heartbeat interval that the fake head names, in milliseconds.
+	headBeat = 15000
+
 	prune       = ": the target has no record and must be pruned"
 	walNotEmpty = "write: the WAL directory of the target is not empty" + prune
 )
@@ -159,6 +162,7 @@ type site struct {
 	keys      string
 	data, wal string // the mounts of the volumes. wal is empty when the WAL goes to pg_wal
 	progress  func(wire.Progress)
+	pace      func() // runs before the verification reads a chunk
 }
 
 // newSite makes a target with a WAL volume.
@@ -180,7 +184,10 @@ func newPlainSite(t *testing.T) *site {
 }
 
 func (s *site) config() Config {
-	cfg := Config{Listen: "127.0.0.1:0", Session: testSession, PGDataVolume: s.data, PGDataDirectory: dataDir, Progress: s.progress}
+	cfg := Config{
+		Listen: "127.0.0.1:0", Session: testSession, PGDataVolume: s.data, PGDataDirectory: dataDir,
+		Progress: s.progress, VerifyPace: s.pace,
+	}
 	if s.wal != "" {
 		cfg.PGWALVolume, cfg.PGWALDirectory = s.wal, walDir
 	}
@@ -239,6 +246,11 @@ func (s *site) start(t *testing.T) (w *Writer, stop func()) {
 // dial is the fake head: one TLS connection to the writer that starts with open.
 func (s *site) dial(t *testing.T, w *Writer, role, sessionID string, channel int) net.Conn {
 	t.Helper()
+	return s.open(t, w, role, &wire.Envelope{Type: msgOpen, Session: sessionID, Channel: channel, Heartbeat: headBeat})
+}
+
+func (s *site) open(t *testing.T, w *Writer, role string, open *wire.Envelope) net.Conn {
+	t.Helper()
 	peer, err := session.Load(s.keys, role)
 	if err != nil {
 		t.Fatal(err)
@@ -252,8 +264,28 @@ func (s *site) dial(t *testing.T, w *Writer, role, sessionID string, channel int
 		t.Fatal(err)
 	}
 	// The writer may have turned the certificate down already, the next read shows it.
-	_ = wire.WriteMessage(conn, &wire.Envelope{Type: msgOpen, Session: sessionID, Channel: channel})
+	_ = wire.WriteMessage(conn, open)
 	return conn
+}
+
+// answer reads the next message of the writer that is no heartbeat.
+func answer(conn net.Conn) (*wire.Envelope, error) {
+	for {
+		e, err := wire.ReadMessage(conn)
+		if err != nil || e.Type != wire.TypeHeartbeat {
+			return e, err
+		}
+	}
+}
+
+// ack reads the next answer to a chunk, past the heartbeats of the writer.
+func ack(conn net.Conn) (id uint64, status byte, err error) {
+	for {
+		id, status, err = wire.ReadAck(conn)
+		if err != nil || id != wire.HeartbeatID {
+			return id, status, err
+		}
+	}
 }
 
 func (s *site) head(t *testing.T, w *Writer, channel int) net.Conn {
@@ -261,12 +293,15 @@ func (s *site) head(t *testing.T, w *Writer, channel int) net.Conn {
 	return s.dial(t, w, roleReceiver, testSession, channel)
 }
 
+// call sends a heartbeat ahead of the request, so the writer meets one at every step.
 func call(t *testing.T, conn net.Conn, e *wire.Envelope) *wire.Envelope {
 	t.Helper()
-	if err := wire.WriteMessage(conn, e); err != nil {
-		t.Fatal(err)
+	for _, msg := range []*wire.Envelope{{Type: wire.TypeHeartbeat}, e} {
+		if err := wire.WriteMessage(conn, msg); err != nil {
+			t.Fatal(err)
+		}
 	}
-	out, err := wire.ReadMessage(conn)
+	out, err := answer(conn)
 	if err != nil {
 		t.Fatalf("answer to %s: %v", e.Type, err)
 	}
@@ -283,12 +318,16 @@ func want(t *testing.T, conn net.Conn, e *wire.Envelope, typ string) *wire.Envel
 	return out
 }
 
+// put sends a heartbeat ahead of the chunk, so the writer meets one between any two frames.
 func put(t *testing.T, conn net.Conn, id uint64, payload []byte, sum [32]byte) byte {
 	t.Helper()
+	if err := wire.WriteChunk(conn, wire.HeartbeatID, nil, [32]byte{}); err != nil {
+		t.Fatal(err)
+	}
 	if err := wire.WriteChunk(conn, id, payload, sum); err != nil {
 		t.Fatal(err)
 	}
-	got, status, err := wire.ReadAck(conn)
+	got, status, err := ack(conn)
 	if err != nil {
 		t.Fatalf("ack of chunk %d: %v", id, err)
 	}
@@ -684,12 +723,12 @@ func TestVerifyAndCommit(t *testing.T) {
 	ready := want(t, next, begin(f), msgReady)
 	equal(t, "after the failed verify", ready.Chunks, slices.DeleteFunc(all(f), func(id uint64) bool { return id == 2 }))
 	// It also ends what the previous head connection was doing.
-	if _, err := wire.ReadMessage(control); err == nil {
+	if _, err := answer(control); err == nil {
 		t.Fatal("the previous control connection is still open")
 	}
 	payload := f.chunk(t, 2)
 	if err := wire.WriteChunk(data, 2, payload, sha256.Sum256(payload)); err == nil {
-		if _, _, err := wire.ReadAck(data); err == nil {
+		if _, _, err := ack(data); err == nil {
 			t.Fatal("a data connection of the previous attempt got an ack")
 		}
 	}
@@ -793,7 +832,7 @@ func TestChannelsWriteAtTheSameTime(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				if got, status, err := wire.ReadAck(conn); err != nil || got != id || status != wire.AckOK {
+				if got, status, err := ack(conn); err != nil || got != id || status != wire.AckOK {
 					t.Errorf("chunk %d: ack %d, status %d, %v", id, got, status, err)
 					return
 				}
@@ -827,6 +866,21 @@ func TestRejects(t *testing.T) {
 		data := s.dial(t, w, roleReceiver, "s2", 1)
 		if _, _, err := wire.ReadAck(data); err == nil {
 			t.Fatal("a data connection of another session is served")
+		}
+	})
+	// A head of a version without heartbeats would let the connections go idle.
+	t.Run("head without heartbeats", func(t *testing.T) {
+		conn := s.open(t, w, roleReceiver, &wire.Envelope{Type: msgOpen, Session: testSession})
+		out, err := wire.ReadMessage(conn)
+		if err != nil || out.Type != msgError || !strings.Contains(out.Error, "same version") {
+			t.Fatalf("got %+v, %v, want an error message that names the version", out, err)
+		}
+		if _, err := wire.ReadMessage(conn); err == nil {
+			t.Fatal("the connection is still open")
+		}
+		data := s.open(t, w, roleReceiver, &wire.Envelope{Type: msgOpen, Session: testSession, Channel: 1})
+		if _, _, err := wire.ReadAck(data); err == nil {
+			t.Fatal("a data connection without heartbeats is served")
 		}
 	})
 	t.Run("certificate of the wrong role", func(t *testing.T) {
@@ -915,5 +969,109 @@ func TestNew(t *testing.T) {
 	if conn, err := net.Dial("tcp", w.Addr().String()); err == nil {
 		_ = conn.Close()
 		t.Fatal("the listener is open after Run returned")
+	}
+}
+
+// fast is a head that names a heartbeat interval of 20 ms.
+func (s *site) fast(t *testing.T, w *Writer, channel int) net.Conn {
+	t.Helper()
+	return s.open(t, w, roleReceiver, &wire.Envelope{Type: msgOpen, Session: testSession, Channel: channel, Heartbeat: 20})
+}
+
+// A writer that works on a request, or that waits for one, sends nothing of
+// the copy. Its connections must still carry a byte within every interval.
+func TestHeartbeats(t *testing.T) {
+	f, s := source(t), newSite(t)
+	w, _ := s.start(t)
+	control, data := s.fast(t, w, 0), s.fast(t, w, 1)
+	for range 3 {
+		if e, err := wire.ReadMessage(control); err != nil || e.Type != wire.TypeHeartbeat || e.Count != 0 {
+			t.Fatalf("control connection: got %+v, %v, want a heartbeat without progress", e, err)
+		}
+		if id, _, err := wire.ReadAck(data); err != nil || id != wire.HeartbeatID {
+			t.Fatalf("data connection: got an answer for chunk %d, %v, want a heartbeat", id, err)
+		}
+	}
+	// The heartbeats change nothing in the conversation: the ready answer names the interval, and the copy passes.
+	if ready := want(t, control, begin(f), msgReady); ready.Heartbeat != 20 {
+		t.Errorf("ready names the heartbeat interval %d, want the 20 of the head", ready.Heartbeat)
+	}
+	f.send(t, data, all(f)...)
+	if v := want(t, control, &wire.Envelope{Type: msgVerify}, msgVerified); !v.OK {
+		t.Fatalf("verify: %+v", v)
+	}
+	want(t, control, &wire.Envelope{Type: msgCommit}, msgCommitted)
+}
+
+// The verification of a large copy takes minutes. The heartbeats of the
+// writer tell the head how far it is.
+func TestHeartbeatsCarryTheVerifyProgress(t *testing.T) {
+	f, s := source(t), newSite(t)
+	step := make(chan struct{})
+	s.pace = func() { <-step }
+	w, _ := s.start(t)
+	control, data := s.fast(t, w, 0), s.fast(t, w, 1)
+	want(t, control, begin(f), msgReady)
+	f.send(t, data, all(f)...)
+	if err := wire.WriteMessage(control, &wire.Envelope{Type: msgVerify}); err != nil {
+		t.Fatal(err)
+	}
+	// Four chunks pass, and the verification waits before the fifth.
+	const passed = 4
+	var bytes uint64
+	for id := range uint64(passed) {
+		step <- struct{}{}
+		bytes += uint64(len(f.chunk(t, id)))
+	}
+	var last wire.Envelope
+	for last.Count != passed {
+		e, err := wire.ReadMessage(control)
+		if err != nil || e.Type != wire.TypeHeartbeat || e.Count < last.Count || e.Count > passed {
+			t.Fatalf("got %+v, %v after a heartbeat with %d chunks, want heartbeats that count up to %d", e, err, last.Count, passed)
+		}
+		last = *e
+	}
+	if last.Bytes != bytes {
+		t.Errorf("the heartbeat counts %d bytes for %d chunks, want %d", last.Bytes, passed, bytes)
+	}
+	// The writer reads while it verifies, so the heartbeats of the head do not fill the connection.
+	// This one is larger than the buffers of a connection, and its write ends only when the writer has read it.
+	large := &wire.Envelope{Type: wire.TypeHeartbeat, Error: strings.Repeat("x", 16<<20)}
+	if err := wire.WriteMessage(control, large); err != nil {
+		t.Fatalf("a heartbeat for a writer that verifies: %v", err)
+	}
+	close(step)
+	if v, err := answer(control); err != nil || v.Type != msgVerified || !v.OK {
+		t.Fatalf("verify: %+v, %v", v, err)
+	}
+	// No verification runs now, so a heartbeat carries no progress.
+	for range 2 {
+		if e, err := wire.ReadMessage(control); err != nil || e.Type != wire.TypeHeartbeat || e.Count != 0 || e.Bytes != 0 {
+			t.Fatalf("after the verification: got %+v, %v, want a heartbeat without progress", e, err)
+		}
+	}
+}
+
+// A head that sends nothing is gone, also when no connection broke. The
+// writer must close its connections after the silence that the interval of the head allows.
+func TestSilentHeadIsDropped(t *testing.T) {
+	s := newSite(t)
+	w, _ := s.start(t)
+	start := time.Now()
+	for channel := range 2 {
+		conn := s.open(t, w, roleReceiver, &wire.Envelope{Type: msgOpen, Session: testSession, Channel: channel, Heartbeat: 100})
+		// The heartbeats of the writer come until it closes the connection.
+		var err error
+		if channel == 0 {
+			_, err = answer(conn)
+		} else {
+			_, _, err = ack(conn)
+		}
+		if ne, ok := errors.AsType[net.Error](err); err == nil || ok && ne.Timeout() {
+			t.Fatalf("channel %d: got %v, want the writer to close the connection", channel, err)
+		}
+	}
+	if took, limit := time.Since(start), wire.Silence(100*time.Millisecond); took < limit || took > 5*limit {
+		t.Errorf("the writer closed the connections after %s, want it after the %s that the head may be silent", took, limit)
 	}
 }

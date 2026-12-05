@@ -42,6 +42,8 @@ type Envelope struct {
 	Channel   int                `json:"channel,omitempty"`
 	Channels  int                `json:"channels,omitempty"`
 	Count     uint64             `json:"count,omitempty"`
+	Bytes     uint64             `json:"bytes,omitempty"`
+	Heartbeat int64              `json:"heartbeat,omitempty"` // the interval of the side that sends the message, in milliseconds
 	Facts     map[string]string  `json:"facts,omitempty"`
 	Manifest  *manifest.Manifest `json:"manifest,omitempty"`
 	Chunks    []uint64           `json:"chunks,omitempty"`

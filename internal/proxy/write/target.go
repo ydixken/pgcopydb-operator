@@ -84,6 +84,8 @@ type target struct {
 	committed bool
 	// verified holds from a verify without findings until the next chunk write.
 	verified atomic.Bool
+	// What the running verification has compared so far. A heartbeat of the writer reads both.
+	checked, checkedBytes atomic.Uint64
 
 	mu       sync.Mutex // guards the fields below and the mode change in open
 	log      *os.File
@@ -455,6 +457,8 @@ func (t *target) store(id uint64, payload []byte, sum digest) byte {
 // shortcut: one goroutine hashes everything, read the files in parallel when verify is the slow step.
 func (t *target) verify(ctx context.Context) ([]uint64, error) {
 	t.verified.Store(false)
+	t.checked.Store(0)
+	t.checkedBytes.Store(0)
 	var bad []uint64
 	var buf []byte
 	for i := range t.m.Entries {
@@ -486,6 +490,8 @@ func (t *target) verify(ctx context.Context) ([]uint64, error) {
 			if !ok || openErr != nil {
 				bad = append(bad, e.FirstChunk+k)
 			}
+			t.checked.Add(1)
+			t.checkedBytes.Add(uint64(n))
 		}
 		if openErr == nil {
 			if err := f.Close(); err != nil {

@@ -27,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -47,6 +48,8 @@ const (
 	testSystem   = "7715852956029782674"
 	testState    = "shut down in recovery"
 	roleReceiver = "receiver"
+	// peerBeat is the heartbeat interval that the fake sender names, in milliseconds.
+	peerBeat = 15000
 )
 
 // env holds the key material and the manifest of one test.
@@ -227,6 +230,8 @@ type fakeSender struct {
 	ctl  *tls.Conn
 	data []*tls.Conn
 	msgs chan *wire.Envelope // closed when the control channel ends
+	// beats counts the heartbeats of the head: index 0 is the control channel, then the data channels.
+	beats [3]atomic.Int64
 }
 
 func (e *env) take(channel int) *tls.Conn {
@@ -248,6 +253,14 @@ func (e *env) take(channel int) *tls.Conn {
 // connect opens the control channel and says hello.
 func (e *env) connect(sessionID string, channels int) *fakeSender {
 	e.t.Helper()
+	return e.connectWith(&wire.Envelope{
+		Type: msgHello, Session: sessionID, Channels: channels, Facts: map[string]string{"side": "source"}, Heartbeat: peerBeat,
+	})
+}
+
+// connectWith opens the control channel and says the given hello.
+func (e *env) connectWith(hello *wire.Envelope) *fakeSender {
+	e.t.Helper()
 	s := &fakeSender{e: e, ctl: e.take(0), msgs: make(chan *wire.Envelope, 4096)}
 	go func() {
 		defer close(s.msgs)
@@ -256,11 +269,36 @@ func (e *env) connect(sessionID string, channels int) *fakeSender {
 			if err != nil {
 				return
 			}
+			if msg.Type == wire.TypeHeartbeat {
+				s.beats[0].Add(1)
+				continue
+			}
 			s.msgs <- msg
 		}
 	}()
-	s.send(&wire.Envelope{Type: msgHello, Session: sessionID, Channels: channels, Facts: map[string]string{"side": "source"}})
+	s.send(hello)
 	return s
+}
+
+// open takes data channel k and counts the heartbeats that the head sends back on it.
+func (s *fakeSender) open(k int) {
+	s.e.t.Helper()
+	conn := s.e.take(k)
+	s.data = append(s.data, conn)
+	go func() {
+		for {
+			id, _, err := wire.ReadAck(conn)
+			if err != nil {
+				return
+			}
+			if id != wire.HeartbeatID {
+				s.e.t.Errorf("the head sent an answer for chunk %d on data channel %d, want heartbeats only", id, k)
+			}
+			if k < len(s.beats) {
+				s.beats[k].Add(1)
+			}
+		}
+	}()
 }
 
 // begin runs the conversation up to ready and opens the data channels.
@@ -272,15 +310,21 @@ func (e *env) begin(channels int) (*fakeSender, *wire.Envelope) {
 		e.t.Fatalf("hello of the head: %+v", hello)
 	}
 	for k := 1; k <= channels; k++ {
-		s.data = append(s.data, e.take(k))
+		s.open(k)
 	}
 	s.send(&wire.Envelope{Type: msgManifest, Manifest: e.m})
 	_, ready := s.until(msgReady)
 	return s, ready
 }
 
+// send puts a heartbeat ahead of every message but the hello, so the head meets one at every step.
 func (s *fakeSender) send(msg *wire.Envelope) {
 	s.e.t.Helper()
+	if msg.Type != msgHello {
+		if err := wire.WriteMessage(s.ctl, &wire.Envelope{Type: wire.TypeHeartbeat}); err != nil {
+			s.e.t.Fatal(err)
+		}
+	}
 	if err := wire.WriteMessage(s.ctl, msg); err != nil {
 		s.e.t.Fatal(err)
 	}
@@ -299,10 +343,15 @@ func (s *fakeSender) payload(id uint64) []byte {
 	return p
 }
 
+// frame puts a heartbeat ahead of every chunk, so the head meets one between any two frames.
 func (s *fakeSender) frame(channel int, id uint64) {
 	s.e.t.Helper()
 	p := s.payload(id)
-	if err := wire.WriteChunk(s.data[channel-1], id, p, sha256.Sum256(p)); err != nil {
+	err := wire.WriteChunk(s.data[channel-1], wire.HeartbeatID, nil, [sha256.Size]byte{})
+	if err == nil {
+		err = wire.WriteChunk(s.data[channel-1], id, p, sha256.Sum256(p))
+	}
+	if err != nil {
 		s.e.t.Fatal(err)
 	}
 }
@@ -366,7 +415,14 @@ type fakeWriter struct {
 	holdRead   chan struct{}                  // when set, no frame is read until it is closed
 	holdAck    chan struct{}                  // when set, no ack is written until it is closed
 	holdCommit chan struct{}                  // when set, commit waits until it is closed
+	holdVerify chan struct{}                  // when set, verify waits until it is closed
 	twice      bool                           // every answer to a frame is written two times
+	noBeat     bool                           // the ready answer names no heartbeat interval, as an older version
+	// checked is the progress that the writer reports in heartbeats before it answers a verify: chunks and bytes.
+	checked [][2]uint64
+
+	// beats counts the heartbeats of the head: index 0 is the control connection, then the data connections.
+	beats [3]atomic.Int64
 
 	mu        sync.Mutex
 	conns     []net.Conn
@@ -408,7 +464,7 @@ func (e *env) newWriter(addr string, setup ...func(*fakeWriter)) *fakeWriter {
 			_ = c.Close()
 		}
 		w.mu.Unlock()
-		for _, hold := range []chan struct{}{w.holdRead, w.holdAck, w.holdCommit} {
+		for _, hold := range []chan struct{}{w.holdRead, w.holdAck, w.holdCommit, w.holdVerify} {
 			release(hold)
 		}
 		w.wg.Wait()
@@ -453,7 +509,7 @@ func (w *fakeWriter) serve(conn net.Conn) {
 	w.opens = append(w.opens, open.Channel)
 	w.mu.Unlock()
 	if open.Channel == 0 {
-		w.control(conn)
+		w.control(conn, open.Heartbeat)
 		return
 	}
 	var buf []byte
@@ -464,6 +520,12 @@ func (w *fakeWriter) serve(conn net.Conn) {
 			return
 		}
 		buf = payload
+		if id == wire.HeartbeatID {
+			if open.Channel < len(w.beats) {
+				w.beats[open.Channel].Add(1)
+			}
+			continue
+		}
 		status := wire.AckOK
 		w.mu.Lock()
 		w.seen[id]++
@@ -478,6 +540,10 @@ func (w *fakeWriter) serve(conn net.Conn) {
 			w.acked[id] = true
 		}
 		w.mu.Unlock()
+		// A heartbeat ahead of every answer, so the head meets one between any two answers.
+		if err := wire.WriteAck(conn, wire.HeartbeatID, wire.AckOK); err != nil {
+			return
+		}
 		for range 1 + map[bool]int{true: 1}[w.twice] {
 			if err := wire.WriteAck(conn, id, status); err != nil {
 				return
@@ -486,14 +552,35 @@ func (w *fakeWriter) serve(conn net.Conn) {
 	}
 }
 
-func (w *fakeWriter) control(conn net.Conn) {
+// control answers the requests of the head. beat is the interval that the head named.
+func (w *fakeWriter) control(conn net.Conn, beat int64) {
+	if w.noBeat {
+		beat = 0
+	}
 	for {
 		req, err := wire.ReadMessage(conn)
 		if err != nil {
 			return
 		}
-		if req.Type == msgCommit {
+		if req.Type == wire.TypeHeartbeat {
+			w.beats[0].Add(1)
+			continue
+		}
+		// A heartbeat ahead of every answer. For a verify it tells how far the writer is.
+		progress := [][2]uint64{{}}
+		if req.Type == msgVerify && len(w.checked) > 0 {
+			progress = w.checked
+		}
+		for _, p := range progress {
+			if err := wire.WriteMessage(conn, &wire.Envelope{Type: wire.TypeHeartbeat, Count: p[0], Bytes: p[1]}); err != nil {
+				return
+			}
+		}
+		switch req.Type {
+		case msgCommit:
 			wait(w.holdCommit)
+		case msgVerify:
+			wait(w.holdVerify)
 		}
 		w.mu.Lock()
 		w.events = append(w.events, req.Type)
@@ -502,7 +589,7 @@ func (w *fakeWriter) control(conn net.Conn) {
 		case req.Type == msgBegin && (w.beginErr != "" || req.Manifest == nil):
 			answer = wire.Envelope{Type: msgError, Error: w.beginErr}
 		case req.Type == msgBegin:
-			answer = wire.Envelope{Type: msgReady, Chunks: slices.Sorted(maps.Keys(w.acked)), Committed: w.committed}
+			answer = wire.Envelope{Type: msgReady, Chunks: slices.Sorted(maps.Keys(w.acked)), Committed: w.committed, Heartbeat: beat}
 		case req.Type == msgVerify && len(w.verifyBad) > 0 && len(w.verifyBad[0]) > 0:
 			answer = wire.Envelope{Type: msgVerified, Chunks: w.verifyBad[0]}
 			for _, id := range w.verifyBad[0] {
@@ -1065,5 +1152,165 @@ func TestSlowWriterSlowsTheStream(t *testing.T) {
 				t.Fatalf("writer %d: frame %d is %+v", i, id, f)
 			}
 		}
+	}
+}
+
+// While the sender reads its files or the writers verify, nothing of the copy
+// moves. Every connection of the head must still carry a byte within every interval.
+func TestHeartbeatsOnEveryConnection(t *testing.T) {
+	e := newEnv(t, 4, 8)
+	w1, w2 := e.newWriter(loopback), e.newWriter(loopback)
+	cfg := e.config(w1, w2)
+	cfg.Heartbeat = 20 * time.Millisecond
+	run := e.start(cfg)
+
+	s, _ := e.begin(2)
+	counters := map[string]*[3]atomic.Int64{"the sender": &s.beats, "writer 1": &w1.beats, "writer 2": &w2.beats}
+	for deadline := time.Now().Add(testTimeout); ; time.Sleep(5 * time.Millisecond) {
+		least, where := int64(3), ""
+		for name, beats := range counters {
+			for k := range beats {
+				if n := beats[k].Load(); n < least {
+					least, where = n, fmt.Sprintf("%s, channel %d", name, k)
+				}
+			}
+		}
+		if where == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d heartbeats of the head to %s, want 3", least, where)
+		}
+	}
+	// A heartbeat went between the frames of no chunk: every writer gets every frame whole.
+	s.frame(1, 0)
+	s.frame(2, 1)
+	s.send(&wire.Envelope{Type: msgSent, Count: 2})
+	if _, received := s.until(msgReceived); !received.OK {
+		t.Fatalf("received %+v", received)
+	}
+	s.finish()
+	if err := e.result(run); err != nil {
+		t.Fatal(err)
+	}
+	for i, w := range []*fakeWriter{w1, w2} {
+		if frames, _, _ := w.got(); !slices.Equal(sortFrames(frames), []gotFrame{{0, 1, true}, {1, 2, true}}) {
+			t.Errorf("writer %d got the frames %+v", i, frames)
+		}
+	}
+}
+
+// wantSilent fails unless Run ended because a peer sent nothing for the limit
+// of a 100 ms heartbeat, with an error that a new attempt may follow.
+func (e *env) wantSilent(run *running, start time.Time, who string) {
+	e.t.Helper()
+	err := e.result(run)
+	if _, fatal := errors.AsType[*wire.Fatal](err); !errors.Is(err, wire.ErrSilent) || fatal {
+		e.t.Fatalf("Run returned %v, want the silence of %s as an error that a new attempt may follow", err, who)
+	}
+	if took, limit := time.Since(start), wire.Silence(100*time.Millisecond); took < limit || took > 5*limit {
+		e.t.Errorf("Run returned after %s, want it after the %s that %s may be silent", took, limit, who)
+	}
+}
+
+// A sender that sends nothing is gone, also when no connection broke.
+func TestSilentSenderEndsTheAttempt(t *testing.T) {
+	e := newEnv(t, 4, 4)
+	run := e.start(e.config(e.newWriter(loopback)))
+	start := time.Now()
+	s := e.connectWith(&wire.Envelope{Type: msgHello, Session: testSession, Channels: 1, Heartbeat: 100})
+	s.until(msgHello)
+	e.wantSilent(run, start, "the sender")
+}
+
+// The fake writer sends a heartbeat only with an answer, so after its ready it is silent.
+func TestSilentWriterEndsTheAttempt(t *testing.T) {
+	e := newEnv(t, 4, 4)
+	w := e.newWriter(loopback)
+	cfg := e.config(w)
+	cfg.Heartbeat = 100 * time.Millisecond
+	run := e.start(cfg)
+	start := time.Now()
+	e.begin(1)
+	e.wantSilent(run, start, "the writer")
+	if err := run.err.Error(); !strings.Contains(err, w.ln.Addr().String()) {
+		t.Errorf("the error %q does not name the writer", err)
+	}
+}
+
+// A peer of a version without heartbeats would let the connections go idle.
+// The head must name the cause to the sender and must not try again.
+func TestPeerWithoutHeartbeats(t *testing.T) {
+	t.Run("sender", func(t *testing.T) {
+		e := newEnv(t, 4, 4)
+		cfg := e.config(e.newWriter(loopback))
+		cfg.RetryFor = time.Minute
+		run := e.start(cfg)
+		s := e.connectWith(&wire.Envelope{Type: msgHello, Session: testSession, Channels: 1})
+		if _, msg := s.until(msgError); !strings.Contains(msg.Error, "the sender names no heartbeat interval") {
+			t.Errorf("the sender was told %q", msg.Error)
+		}
+		e.wantFatal(run)
+	})
+	t.Run("writer", func(t *testing.T) {
+		e := newEnv(t, 4, 4)
+		w := e.newWriter(loopback, func(w *fakeWriter) { w.noBeat = true })
+		cfg := e.config(w)
+		cfg.RetryFor = time.Minute
+		run := e.start(cfg)
+		s := e.connect(testSession, 1)
+		s.until(msgHello)
+		s.send(&wire.Envelope{Type: msgManifest, Manifest: e.m})
+		if _, msg := s.until(msgError); !strings.Contains(msg.Error, "writer "+w.ln.Addr().String()+" names no heartbeat interval") {
+			t.Errorf("the sender was told %q", msg.Error)
+		}
+		e.wantFatal(run)
+	})
+}
+
+// During the verification the reports count what the slowest writer has
+// verified, so the progress of a long verification moves.
+func TestVerifyReportsTheSlowestWriter(t *testing.T) {
+	// Chunks of 4 bytes: 5 chunks in 18 bytes.
+	e := newEnv(t, 4, 10, 8)
+	hold := make(chan struct{})
+	w1 := e.newWriter(loopback, func(w *fakeWriter) { w.holdVerify, w.checked = hold, [][2]uint64{{2, 8}, {5, 18}} })
+	w2 := e.newWriter(loopback, func(w *fakeWriter) { w.holdVerify, w.checked = hold, [][2]uint64{{1, 4}, {3, 12}} })
+	run := e.start(e.config(w1, w2))
+
+	s, _ := e.begin(1)
+	for id := range uint64(5) {
+		s.frame(1, id)
+	}
+	s.send(&wire.Envelope{Type: msgSent, Count: 5})
+	s.until(msgReceived)
+	var last wire.Progress
+	for first := true; last.ChunksDone != 3; {
+		select {
+		case p := <-e.progress:
+			if p.Step != msgVerify {
+				continue
+			}
+			if first && p.ChunksDone != 0 || p.ChunksDone < last.ChunksDone || p.BytesDone < last.BytesDone || p.ChunksTotal != 5 {
+				t.Errorf("verify report %+v after %+v", p, last)
+			}
+			first, last = false, p
+		case <-time.After(testTimeout):
+			t.Fatalf("the last verify report is %+v, want one with the 3 chunks that both writers have verified", last)
+		}
+	}
+	if last.BytesDone != 12 {
+		t.Errorf("verify report %+v, want the 12 bytes of the slowest writer", last)
+	}
+	// Both writers still verify, so the sender has no answer yet.
+	s.none()
+	close(hold)
+	s.finish()
+	if err := e.result(run); err != nil {
+		t.Fatal(err)
+	}
+	// After the verification the reports count the acknowledged chunks again.
+	if done, _ := e.lastProgress(); done.Step != msgDone || done.ChunksDone != 5 || done.BytesDone != 18 {
+		t.Errorf("last report %+v", done)
 	}
 }
