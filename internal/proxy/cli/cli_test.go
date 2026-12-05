@@ -197,6 +197,8 @@ func TestMainFailures(t *testing.T) {
 	}
 	// A relay that holds the material of a peer could read the copy.
 	peerKeys := relayConfig(t, "127.0.0.1:0", id, filepath.Join(keys, "sender"))
+	// Nothing listens here, so the one attempt of a receive ends at its first connection.
+	closed := freeAddr(t)
 	for name, tc := range map[string]struct {
 		args []string
 		want string
@@ -238,6 +240,10 @@ func TestMainFailures(t *testing.T) {
 		},
 		"receive without key material": {
 			argv("receive --session a --keys %s --link-mode dial --link-address 127.0.0.1:1 --writer 127.0.0.1:1", missing), missing,
+		},
+		"receive without a peer on the link": {
+			argv("receive --session %s --keys %s --link-mode dial --link-address %s --writer 127.0.0.1:1 --heartbeat-interval 2s", id, keys, closed),
+			"manager proxy receive: dial tcp " + closed,
 		},
 		"write without the data volume": {
 			argv("write --session %s --keys %s --listen 127.0.0.1:0 --pgdata-volume %s --pgdata-directory pg17", id, keys, missing), missing,

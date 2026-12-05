@@ -107,6 +107,34 @@ func TestGuard(t *testing.T) {
 	}
 }
 
+// deadConn is a connection that takes no read deadline.
+type deadConn struct {
+	net.Conn
+	err   error
+	reads int
+}
+
+func (c *deadConn) SetReadDeadline(time.Time) error { return c.err }
+
+func (c *deadConn) Read([]byte) (int, error) {
+	c.reads++
+	return 0, io.EOF
+}
+
+// A read without its deadline could wait for a silent peer without an end.
+func TestGuardDoesNotReadWithoutItsDeadline(t *testing.T) {
+	conn := &deadConn{err: errors.New("no deadline")}
+	var limit atomic.Int64
+	limit.Store(int64(time.Second))
+	n, err := Guard{Conn: conn, Limit: &limit}.Read(make([]byte, 1))
+	if n != 0 || !errors.Is(err, conn.err) {
+		t.Errorf("got %d bytes, %v, want the error of the deadline", n, err)
+	}
+	if conn.reads != 0 {
+		t.Errorf("the connection was read %d times, want 0", conn.reads)
+	}
+}
+
 func TestBeat(t *testing.T) {
 	t.Run("until the send fails", func(t *testing.T) {
 		sent := 0

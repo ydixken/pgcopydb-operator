@@ -848,6 +848,22 @@ func TestRunChecksConfig(t *testing.T) {
 	}
 }
 
+// The interval travels in milliseconds, so a shorter one would reach the head as no interval.
+func TestRunRefusesAHeartbeatBelowAMillisecond(t *testing.T) {
+	f := newFixture(t)
+	src := newSource(t, sampleShutDown, false)
+	f.cfg.PGDataVolume, f.cfg.PGDataDirectory = src.cfg.PGDataVolume, src.cfg.PGDataDirectory
+	f.cfg.Heartbeat = 999 * time.Microsecond
+	ctx, cancel := context.WithTimeout(t.Context(), wait)
+	defer cancel()
+	if err := Run(ctx, f.cfg); err == nil || !strings.Contains(err.Error(), "send: heartbeat interval 999µs") {
+		t.Errorf("got %v, want a refusal that names the interval", err)
+	}
+	if len(f.ctrl) != 0 {
+		t.Error("a bad config reached the head")
+	}
+}
+
 // Run reads the control file itself: the first report and the manifest name the database.
 func TestRunReadsTheControlFile(t *testing.T) {
 	f := newFixture(t)

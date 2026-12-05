@@ -1095,3 +1095,40 @@ func TestSilentHeadIsDropped(t *testing.T) {
 		t.Errorf("the writer closed the connections after %s, want it after the %s that the head may be silent", took, limit)
 	}
 }
+
+// A request that comes while the writer verifies waits for its turn. The end
+// of the writer must end that wait, or Run would never return.
+func TestRequestBehindAVerificationDoesNotOutliveTheWriter(t *testing.T) {
+	f, s := source(t), newSite(t)
+	step := make(chan struct{})
+	s.pace = func() { <-step }
+	w, stop := s.start(t)
+	control, data := s.fast(t, w, 0), s.fast(t, w, 1)
+	want(t, control, begin(f), msgReady)
+	f.send(t, data, all(f)...)
+	if err := wire.WriteMessage(control, &wire.Envelope{Type: msgVerify}); err != nil {
+		t.Fatal(err)
+	}
+	// The verification waits before its first chunk, so the commit stays behind it.
+	// It is larger than the buffers of a connection, and its write ends only when the writer has read it.
+	if err := wire.WriteMessage(control, &wire.Envelope{Type: msgCommit, Error: strings.Repeat("x", 16<<20)}); err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		stop()
+	}()
+	// The writer answers neither request. It sends heartbeats until it closes the connection.
+	e, err := answer(control)
+	if ne, ok := errors.AsType[net.Error](err); err == nil || ok && ne.Timeout() {
+		t.Fatalf("got %+v, %v, want the writer to close the connection", e, err)
+	}
+	close(step)
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return while a request waited behind the verification")
+	}
+	absent(t, s.record(markerFile))
+}

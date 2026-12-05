@@ -749,6 +749,45 @@ func TestRunRefusesBadConfig(t *testing.T) {
 	}
 }
 
+// The interval travels in milliseconds, so a shorter one would reach the peers as no interval.
+func TestRunRefusesAHeartbeatBelowAMillisecond(t *testing.T) {
+	e := newEnv(t, 4, 4)
+	w := e.newWriter(loopback)
+	cfg := e.config(w)
+	cfg.Heartbeat = 999 * time.Microsecond
+	if err := Run(t.Context(), cfg); err == nil || !strings.Contains(err.Error(), "receive: heartbeat interval 999µs") {
+		t.Errorf("got %v, want a refusal that names the interval", err)
+	}
+	if _, _, opens := w.got(); len(opens) != 0 {
+		t.Errorf("a bad config reached the writer: %v", opens)
+	}
+}
+
+// A frame that comes before the writers are open waits for them. The end of
+// the attempt must end that wait, or Run would never return.
+func TestEarlyFrameDoesNotOutliveTheAttempt(t *testing.T) {
+	e := newEnv(t, 4, 4)
+	w := e.newWriter(loopback)
+	cfg := e.config(w)
+	cfg.Heartbeat = 20 * time.Millisecond
+	run := e.start(cfg)
+	s := e.connect(testSession, 1)
+	s.until(msgHello)
+	s.open(1)
+	s.frame(1, 0)
+	// Two heartbeats of the head later it has read the frame.
+	for seen, deadline := s.beats[1].Load(), time.Now().Add(testTimeout); s.beats[1].Load() < seen+2; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the head sent no heartbeat on the data channel")
+		}
+	}
+	s.send(&wire.Envelope{Type: msgError, Error: "a file vanished"})
+	e.wantFatal(run)
+	if frames, _, opens := w.got(); len(frames) != 0 || len(opens) != 0 {
+		t.Errorf("the writer got %d frames on the connections %v, want nothing before the manifest", len(frames), opens)
+	}
+}
+
 func TestAckOnlyAfterEveryWriter(t *testing.T) {
 	e := newEnv(t, 4, 8)
 	hold := make(chan struct{})
