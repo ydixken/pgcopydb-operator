@@ -53,6 +53,8 @@ const (
 	callStopSource = "Stop@stop-source"
 	callStopTarget = "Stop@stop-target"
 	callFreeze     = "Freeze@freeze-target"
+	// The release of a run that is deleted in its step copy.
+	callReleaseAborted = "Release(false)@copy"
 )
 
 // managedProxyMigration is a proxy Migration on a managed platform that admission
@@ -836,7 +838,7 @@ var _ = Describe("Proxy mode on a managed platform", func() {
 			delete(f.waits, "Release")
 			Expect(reconcileOnce(r, m.Name)).To(Equal(ctrl.Result{}))
 			Expect(gone(m.Name)).To(BeTrue())
-			Expect(f.calls[2:]).To(Equal([]string{"Release(false)@copy", "Release(false)@copy"}), "an aborted run is not completed")
+			Expect(f.calls[2:]).To(Equal([]string{callReleaseAborted, callReleaseAborted}), "an aborted run is not completed")
 		})
 
 		It("counts a cluster object that is gone as released", func() {

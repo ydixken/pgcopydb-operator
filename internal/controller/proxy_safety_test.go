@@ -567,6 +567,29 @@ var _ = Describe("Proxy mode on a managed platform, what a session must never do
 			Expect(released(f)).To(BeTrue(), "no Migration of the session is left and Release never ran. calls: %v", f.calls)
 		})
 
+		It("is not kept back by a Migration that is deleted too", func() {
+			// The failed sender and the one that resumed its copy. Both have the finalizer, and both are deleted in one go.
+			first := approved("sf-both-a", v1beta1.ProxyRoleSender)
+			create(first)
+			f := newFakePlatform("PostgresCluster")
+			r := managedReconciler(f)
+			failed(r, first.Name, "-proxy-send")
+			second := sibling("sf-both-b", first)
+			create(second)
+			until(r, second.Name, proxyStepCopy)
+			Expect(released(f)).To(BeFalse())
+			for _, m := range []*v1beta1.Migration{first, second} {
+				Expect(k8sClient.Delete(ctx, m)).To(Succeed())
+			}
+
+			// The other one goes on with nothing, so each one releases for itself. One that left it to the other could be the last.
+			before := len(f.calls)
+			Expect(once(r, first.Name)).To(BeNil())
+			Expect(f.calls[before:]).To(Equal([]string{callReleaseAborted}), "the first one left the release to a Migration that is deleted too")
+			Expect(once(r, second.Name)).To(BeNil())
+			Expect(f.calls[before:]).To(Equal([]string{callReleaseAborted, callReleaseAborted}))
+		})
+
 		It("is kept back only by a Migration whose own release gives back as much", func() {
 			losses := []string{"the commits after the stop of the replica are missing"}
 			replica := approved("sf-mode-a", v1beta1.ProxyRoleSender)
@@ -601,6 +624,27 @@ var _ = Describe("Proxy mode on a managed platform, what a session must never do
 			remove(r, waiting.Name)
 			Expect(released(f)).To(BeFalse(), "the sender in replica mode still needs the claim. calls: %v", f.calls)
 		})
+	})
+
+	It("ends a receiver whose writer Job failed, and starts and releases nothing", func() {
+		m := approved("sf-writer", v1beta1.ProxyRoleReceiver)
+		create(m)
+		f := newFakePlatform("PerconaPGCluster")
+		r := managedReconciler(f)
+		emptied(r, f, m.Name)
+		until(r, m.Name, proxyStepCopy)
+		got := once(r, m.Name)
+		// The receive Job waits for its writers for a day. A writer that is dead must end the run.
+		writer := proxyWriterName(got, testProxyInstance)
+		finishJob(ctx, writer, false)
+		for range 3 {
+			got = once(r, m.Name)
+		}
+		c := expectCondition(got, v1beta1.ConditionFailed, metav1.ConditionTrue, reasonProxyJobFailed)
+		Expect(c.Message).To(ContainSubstring("writer Job " + writer + " failed"))
+		Expect(got.Status.Phase).To(Equal(v1beta1.PhaseFailed))
+		Expect(got.Status.Proxy.Step).To(Equal(proxyStepCopy))
+		Expect(f.calls).To(Equal([]string{callStopTarget, callFreeze}), "the target stays stopped and frozen, with its claim, for the Migration that resumes")
 	})
 
 	It("runs no step of its own while another session holds the claim of the cluster object", func() {
