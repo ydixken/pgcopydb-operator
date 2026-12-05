@@ -43,6 +43,10 @@ const (
 	testTimeout = 20 * time.Second
 	// quiet is how long a test watches for a message that must not come.
 	quiet = 200 * time.Millisecond
+
+	testSystem   = "7715852956029782674"
+	testState    = "shut down in recovery"
+	roleReceiver = "receiver"
 )
 
 // env holds the key material and the manifest of one test.
@@ -54,7 +58,8 @@ type env struct {
 	progress                 chan wire.Progress
 }
 
-// newEnv makes a copy with one file per size, in id order.
+// newEnv makes a copy with one file per size, in id order. The two held files
+// that every copy has are empty, so they take no chunk id.
 func newEnv(t *testing.T, chunkSize int64, sizes ...int64) *env {
 	t.Helper()
 	keys := t.TempDir()
@@ -62,7 +67,7 @@ func newEnv(t *testing.T, chunkSize int64, sizes ...int64) *env {
 		t.Fatal(err)
 	}
 	e := &env{t: t, link: &fakeLink{peers: map[uint16]chan net.Conn{}}, progress: make(chan wire.Progress, 4096)}
-	for role, p := range map[string]**session.Peer{"sender": &e.sender, "receiver": &e.receiver, "writer": &e.writer} {
+	for role, p := range map[string]**session.Peer{"sender": &e.sender, roleReceiver: &e.receiver, "writer": &e.writer} {
 		peer, err := session.Load(keys, role)
 		if err != nil {
 			t.Fatal(err)
@@ -70,8 +75,15 @@ func newEnv(t *testing.T, chunkSize int64, sizes ...int64) *env {
 		*p = peer
 	}
 	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "global"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]int64{manifest.PathVersion: 0, manifest.PathControl: 0}
 	for i, size := range sizes {
-		name := filepath.Join(root, fmt.Sprintf("f%02d", i))
+		files[fmt.Sprintf("f%02d", i)] = size
+	}
+	for name, size := range files {
+		name = filepath.Join(root, filepath.FromSlash(name))
 		if err := os.WriteFile(name, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -79,8 +91,15 @@ func newEnv(t *testing.T, chunkSize int64, sizes ...int64) *env {
 			t.Fatal(err)
 		}
 	}
-	m, err := manifest.Walk([]manifest.RootDir{{Name: "pgdata", Dir: root}}, manifest.Options{ChunkSize: chunkSize})
+	m, err := manifest.Walk(root, t.TempDir(), manifest.Options{
+		ChunkSize: chunkSize,
+		Held:      []string{"pgdata:" + manifest.PathVersion, "pgdata:" + manifest.PathControl},
+		Identity:  map[string]string{manifest.IdentitySystemIdentifier: testSystem, manifest.IdentityClusterState: testState},
+	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	e.m = m
@@ -145,11 +164,16 @@ func (e *env) wantFatal(run *running) {
 	}
 }
 
-// lastProgress drains the reports. Run has returned, so no more come.
+// lastProgress drains the reports. Run has returned, so no more come. Every
+// report of a head that has the manifest must name the database of the copy.
 func (e *env) lastProgress() (last wire.Progress, n int) {
+	e.t.Helper()
 	for {
 		select {
 		case p := <-e.progress:
+			if p.SystemIdentifier != testSystem || p.ClusterState != testState {
+				e.t.Errorf("report %+v does not name the database", p)
+			}
 			last, n = p, n+1
 		default:
 			return last, n
@@ -573,9 +597,22 @@ func TestCopy(t *testing.T) {
 		}
 	}
 	last, n := e.lastProgress()
-	want := wire.Progress{Role: "receiver", Step: msgDone, Attempt: 1, ChunksTotal: 5, ChunksDone: 5, BytesTotal: 18, BytesDone: 18}
+	want := wire.Progress{
+		Role: roleReceiver, Step: msgDone, Attempt: 1, ChunksTotal: 5, ChunksDone: 5, BytesTotal: 18, BytesDone: 18,
+		SystemIdentifier: testSystem, ClusterState: testState,
+	}
 	if n < 4 || last != want {
 		t.Errorf("%d progress reports, the last is %+v, want %+v", n, last, want)
+	}
+}
+
+// A head without the manifest knows no database, so its report names none.
+func TestReportBeforeTheManifest(t *testing.T) {
+	var got wire.Progress
+	h := &head{cfg: Config{Progress: func(p wire.Progress) { got = p }}, attempt: 2}
+	h.report("connect")
+	if want := (wire.Progress{Role: roleReceiver, Step: "connect", Attempt: 2}); got != want {
+		t.Errorf("got %+v, want %+v", got, want)
 	}
 }
 

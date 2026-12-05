@@ -27,12 +27,13 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
 
 	"github.com/ydixken/pgcopydb-operator/internal/proxy/link"
-	"github.com/ydixken/pgcopydb-operator/internal/proxy/manifest"
+	"github.com/ydixken/pgcopydb-operator/internal/proxy/pgcontrol"
 	"github.com/ydixken/pgcopydb-operator/internal/proxy/receive"
 	"github.com/ydixken/pgcopydb-operator/internal/proxy/send"
 	"github.com/ydixken/pgcopydb-operator/internal/proxy/session"
@@ -136,17 +137,40 @@ func pairs(fs *flag.FlagSet, name, text string) map[string]string {
 	return values
 }
 
-func rootFlag(fs *flag.FlagSet) *[]manifest.RootDir {
-	var roots []manifest.RootDir
-	fs.Func("root", "NAME=DIR, one root of the copy (repeatable)", func(s string) error {
-		name, dir, ok := strings.Cut(s, "=")
-		if !ok || name == "" || dir == "" {
-			return errors.New("want NAME=DIR")
-		}
-		roots = append(roots, manifest.RootDir{Name: name, Dir: dir})
-		return nil
-	})
-	return &roots
+// volumeFlags name the volumes of one database instance and the PostgreSQL directory in each.
+type volumeFlags struct {
+	dataVolume, dataDirectory, walVolume, walDirectory *string
+}
+
+func registerVolumes(fs *flag.FlagSet) volumeFlags {
+	return volumeFlags{
+		dataVolume:    fs.String("pgdata-volume", "", "mount of the data volume"),
+		dataDirectory: fs.String("pgdata-directory", "", "data directory in the data volume, relative to its mount"),
+		walVolume:     fs.String("pgwal-volume", "", "mount of the WAL volume, when the WAL is not in pg_wal in the data directory"),
+		walDirectory:  fs.String("pgwal-directory", "", "WAL directory in the WAL volume, relative to its mount"),
+	}
+}
+
+// check refuses half a WAL pair and a directory that could leave its volume.
+func (f volumeFlags) check() error {
+	if (*f.walVolume == "") != (*f.walDirectory == "") {
+		return usageError{errors.New("--pgwal-volume and --pgwal-directory go together")}
+	}
+	const notLocal = "--%s %q is not a path inside the volume"
+	if !filepath.IsLocal(*f.dataDirectory) {
+		return usageError{fmt.Errorf(notLocal, "pgdata-directory", *f.dataDirectory)}
+	}
+	if *f.walVolume != "" && !filepath.IsLocal(*f.walDirectory) {
+		return usageError{fmt.Errorf(notLocal, "pgwal-directory", *f.walDirectory)}
+	}
+	return nil
+}
+
+// The values of --accept-state and the cluster state that each one accepts.
+var acceptStates = map[string]string{
+	"":                      "",
+	"shut-down":             pgcontrol.StateShutDown,
+	"shut-down-in-recovery": pgcontrol.StateShutDownInRecovery,
 }
 
 // peerFlags are the flags that every role with key material has.
@@ -199,14 +223,24 @@ func runSend(ctx context.Context, fs *flag.FlagSet, args []string, stdout io.Wri
 	channels := fs.Int("channels", 4, "data channels")
 	chunkSize := fs.Int64("chunk-size", 64<<20, "chunk size in bytes")
 	retryFor := fs.Duration("retry-for", 0, "how long a failed attempt may be followed by a new one, 0 is one attempt")
-	roots := rootFlag(fs)
-	exclude := list(fs, "exclude", "ROOT:GLOB, entries to leave out")
-	only := list(fs, "only", "ROOT:GLOB, the only files to take from that root")
-	hold := list(fs, "hold", "ROOT:PATH, a file that reaches its place only at the commit")
+	vf := registerVolumes(fs)
+	walFiles := fs.String("wal-files", "required", "required: the WAL files that a start of the copy needs. all: the whole WAL directory")
+	acceptState := fs.String("accept-state", "", "shut-down or shut-down-in-recovery: the only cluster state to accept. Empty accepts both")
+	exclude := list(fs, "exclude", "ROOT:GLOB, entries to leave out. ROOT is pgdata or pgwal, and GLOB is relative to its directory")
 	identity := pairs(fs, "identity", "K=V, part of the identity of the copy")
 	facts := pairs(fs, "fact", "K=V, a fact for the receiver")
-	if err := parse(fs, args, "session", "keys", "link-mode", "link-address", "root"); err != nil {
+	if err := parse(fs, args, "session", "keys", "link-mode", "link-address", "pgdata-volume", "pgdata-directory"); err != nil {
 		return err
+	}
+	if err := vf.check(); err != nil {
+		return err
+	}
+	if *walFiles != "required" && *walFiles != "all" {
+		return usageError{fmt.Errorf("--wal-files %q is neither required nor all", *walFiles)}
+	}
+	state, ok := acceptStates[*acceptState]
+	if !ok {
+		return usageError{fmt.Errorf("--accept-state %q is neither shut-down nor shut-down-in-recovery", *acceptState)}
 	}
 	peer, err := session.Load(*keys, "sender")
 	if err != nil {
@@ -217,15 +251,22 @@ func runSend(ctx context.Context, fs *flag.FlagSet, args []string, stdout io.Wri
 		return err
 	}
 	err = send.Run(ctx, send.Config{
-		Link:     l,
-		Keys:     peer,
-		Session:  *id,
-		Channels: *channels,
-		Roots:    *roots,
-		Manifest: manifest.Options{ChunkSize: *chunkSize, Exclude: *exclude, Only: *only, Held: *hold, Identity: identity},
-		Facts:    facts,
-		Progress: progress(stdout),
-		RetryFor: *retryFor,
+		Link:            l,
+		Keys:            peer,
+		Session:         *id,
+		Channels:        *channels,
+		PGDataVolume:    *vf.dataVolume,
+		PGDataDirectory: *vf.dataDirectory,
+		PGWALVolume:     *vf.walVolume,
+		PGWALDirectory:  *vf.walDirectory,
+		AllWAL:          *walFiles == "all",
+		AcceptState:     state,
+		ChunkSize:       *chunkSize,
+		Exclude:         *exclude,
+		Identity:        identity,
+		Facts:           facts,
+		Progress:        progress(stdout),
+		RetryFor:        *retryFor,
 	})
 	return errors.Join(err, l.Close())
 }
@@ -262,15 +303,23 @@ func runReceive(ctx context.Context, fs *flag.FlagSet, args []string, stdout io.
 func runWrite(ctx context.Context, fs *flag.FlagSet, args []string, stdout io.Writer) error {
 	id, keys := peerFlags(fs)
 	listen := fs.String("listen", "", "address the head connects to")
-	roots := rootFlag(fs)
-	if err := parse(fs, args, "session", "keys", "listen", "root"); err != nil {
+	vf := registerVolumes(fs)
+	if err := parse(fs, args, "session", "keys", "listen", "pgdata-volume", "pgdata-directory"); err != nil {
+		return err
+	}
+	if err := vf.check(); err != nil {
 		return err
 	}
 	peer, err := session.Load(*keys, "writer")
 	if err != nil {
 		return err
 	}
-	w, err := write.New(write.Config{Listen: *listen, Keys: peer, Session: *id, Roots: *roots, Progress: progress(stdout)})
+	w, err := write.New(write.Config{
+		Listen: *listen, Keys: peer, Session: *id,
+		PGDataVolume: *vf.dataVolume, PGDataDirectory: *vf.dataDirectory,
+		PGWALVolume: *vf.walVolume, PGWALDirectory: *vf.walDirectory,
+		Progress: progress(stdout),
+	})
 	if err != nil {
 		return err
 	}

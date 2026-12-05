@@ -14,9 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package send is the sender role of a proxy copy. It walks the roots once,
-// offers the manifest to the receiver head, and sends every chunk the writers
-// have not acknowledged until the head reports the copy verified and committed.
+// Package send is the sender role of a proxy copy. It reads the control file
+// of a stopped database, walks its directories once, offers the manifest to
+// the receiver head, and sends every chunk until the head reports the commit.
 package send
 
 import (
@@ -32,11 +32,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/ydixken/pgcopydb-operator/internal/proxy/link"
 	"github.com/ydixken/pgcopydb-operator/internal/proxy/manifest"
+	"github.com/ydixken/pgcopydb-operator/internal/proxy/pgcontrol"
 	"github.com/ydixken/pgcopydb-operator/internal/proxy/session"
 	"github.com/ydixken/pgcopydb-operator/internal/proxy/wire"
 )
@@ -49,6 +51,8 @@ const (
 	// How long a last message to or from the head may take when an attempt ends.
 	grace = time.Second
 
+	// stepWalk is the progress step of the one report before the first attempt.
+	stepWalk = "walk"
 	// stepSend is the progress step while chunks are open.
 	stepSend = "send"
 
@@ -78,9 +82,18 @@ type Config struct {
 	Keys     *session.Peer
 	Session  string
 	Channels int // data channels, at least 1
-	Roots    []manifest.RootDir
-	Manifest manifest.Options
-	Facts    map[string]string
+	// The mount of the data volume and the PostgreSQL directory in it.
+	PGDataVolume, PGDataDirectory string
+	// The same for the WAL volume. Both are empty when the WAL is in pg_wal in the data directory.
+	PGWALVolume, PGWALDirectory string
+	// AllWAL takes the whole WAL directory, not only the files that a start of the copy needs.
+	AllWAL bool
+	// AcceptState is the one cluster state to accept, in the text of pgcontrol. Empty accepts both stopped states.
+	AcceptState string
+	ChunkSize   int64             // default 64 MiB
+	Exclude     []string          // "root:glob", relative to the directory of the root
+	Identity    map[string]string // part of the identity of the copy
+	Facts       map[string]string
 	// Attest runs before the target may start. nil means: every file still has its size and mtime.
 	Attest   func(ctx context.Context, m *manifest.Manifest) (map[string]string, error)
 	Progress func(wire.Progress)
@@ -90,12 +103,12 @@ type Config struct {
 type sender struct {
 	cfg    Config
 	m      *manifest.Manifest
-	dirs   map[string]string
-	stamps []time.Time // mtime of every file entry, read right after the walk
+	dirs   map[string]string // the local directory of each root
+	stamps []time.Time       // mtime of every file entry, read right after the walk
 }
 
-// Run copies the roots to the receiver head behind the link. It returns nil
-// once the head reports that every writer has committed.
+// Run copies a stopped database to the receiver head behind the link. It
+// returns nil once the head reports that every writer has committed.
 func Run(ctx context.Context, cfg Config) error {
 	if cfg.Link == nil || cfg.Keys == nil {
 		return errors.New("send: a link and keys are required")
@@ -106,19 +119,26 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.Channels < 1 || cfg.Channels > math.MaxUint16 {
 		return fmt.Errorf("send: %d data channels, want 1 to %d", cfg.Channels, math.MaxUint16)
 	}
-	m, err := manifest.Walk(cfg.Roots, cfg.Manifest)
+	if cfg.PGDataVolume == "" || cfg.PGDataDirectory == "" || (cfg.PGWALVolume == "") != (cfg.PGWALDirectory == "") {
+		return errors.New("send: the data volume needs its directory, and a WAL volume comes with its directory or not at all")
+	}
+	s, err := scan(cfg)
 	if err != nil {
 		return err
 	}
+	return s.run(ctx)
+}
+
+// newSender fixes what the copy is: the walked files with their mtimes, and
+// the database that the control file names.
+func newSender(cfg Config, m *manifest.Manifest, dirs map[string]string, d pgcontrol.Data) (*sender, error) {
 	if m.ChunkSize > wire.MaxChunk {
-		return fmt.Errorf("send: chunk size %d is over the frame limit of %d", m.ChunkSize, wire.MaxChunk)
+		return nil, fmt.Errorf("send: chunk size %d is over the frame limit of %d", m.ChunkSize, wire.MaxChunk)
 	}
-	s := &sender{cfg: cfg, m: m, dirs: map[string]string{}}
-	for _, r := range cfg.Roots {
-		s.dirs[r.Name] = r.Dir
-	}
+	s := &sender{cfg: cfg, m: m, dirs: dirs}
+	var err error
 	if s.stamps, err = s.fileTimes(); err != nil {
-		return err
+		return nil, err
 	}
 	// The writers resume by manifest hash alone, and a rewritten page changes neither path nor size.
 	state := sha256.New()
@@ -131,14 +151,34 @@ func Run(ctx context.Context, cfg Config) error {
 		m.Identity = map[string]string{}
 	}
 	m.Identity[stateKey] = hex.EncodeToString(state.Sum(nil))
+	// These come last, so a value of the caller under the same key never survives.
+	m.Identity[manifest.IdentitySystemIdentifier] = strconv.FormatUint(d.SystemIdentifier, 10)
+	m.Identity[manifest.IdentityClusterState] = d.State
 	if s.cfg.Attest == nil {
 		s.cfg.Attest = s.unchanged
 	}
+	return s, nil
+}
 
+// progress is the report of an attempt that has no chunk acknowledged yet.
+func (s *sender) progress(attempt int, step string) wire.Progress {
+	return wire.Progress{
+		Role: "sender", Step: step, Attempt: attempt, ChunksTotal: s.m.NumChunks(), BytesTotal: s.m.TotalBytes(),
+		SystemIdentifier: s.m.Identity[manifest.IdentitySystemIdentifier],
+		ClusterState:     s.m.Identity[manifest.IdentityClusterState],
+	}
+}
+
+// run makes attempts until the copy is committed or cannot go on.
+func (s *sender) run(ctx context.Context) error {
+	// This report comes before any peer connects, so the database is known while the sender waits.
+	if s.cfg.Progress != nil {
+		s.cfg.Progress(s.progress(0, stepWalk))
+	}
 	start, backoff := time.Now(), minBackoff
 	for attempt := 1; ; attempt++ {
 		err := s.attempt(ctx, attempt)
-		if err == nil || isFatal(err) || ctx.Err() != nil || time.Since(start) >= cfg.RetryFor {
+		if err == nil || isFatal(err) || ctx.Err() != nil || time.Since(start) >= s.cfg.RetryFor {
 			return err
 		}
 		select {
@@ -224,7 +264,7 @@ func (s *sender) attempt(ctx context.Context, n int) error {
 		data:    make([]*tls.Conn, s.cfg.Channels),
 		dataErr: make([]error, s.cfg.Channels),
 		acked:   make([]bool, s.m.NumChunks()),
-		p:       wire.Progress{Role: "sender", Attempt: n, ChunksTotal: s.m.NumChunks(), BytesTotal: s.m.TotalBytes()},
+		p:       s.progress(n, ""),
 	}
 	// The head learns the channel count from the hello, so it may pair the data channels late.
 	for i := range c.data {

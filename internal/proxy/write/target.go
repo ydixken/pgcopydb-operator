@@ -38,21 +38,44 @@ import (
 )
 
 const (
+	// The record is at the top of the data volume, outside the PostgreSQL directory,
+	// so a backup of the data directory never takes it.
 	recordDir  = ".pgcopydb-proxy"
 	heldDir    = recordDir + "/held"
 	hashFile   = recordDir + "/manifest.sha256"
 	logFile    = recordDir + "/acked.log"
 	markerFile = recordDir + "/committed"
 	recordLen  = 8 + sha256.Size
+
+	// walLink is the entry of a data directory that holds the WAL or leads to it.
+	walLink = "pg_wal"
 )
 
 type digest = [sha256.Size]byte
 
+// volumes are the open volumes of a writer and the PostgreSQL directory in each.
+type volumes struct {
+	data, wal       *os.Root // wal is nil when the WAL goes to pg_wal in the data directory
+	dataDir, walDir string   // slash separated, relative to the volume
+}
+
+// real is where a path of a root lives in the finished copy. An empty path is
+// the directory of the root.
+func (v volumes) real(root, p string) (*os.Root, string) {
+	switch {
+	case root == manifest.RootPGData:
+		return v.data, path.Join(v.dataDir, p)
+	case v.wal != nil:
+		return v.wal, path.Join(v.walDir, p)
+	}
+	return v.data, path.Join(v.dataDir, walLink, p)
+}
+
 // target is one copy on the volumes of this writer, as the last begin found it.
 type target struct {
 	m         *manifest.Manifest
-	roots     map[string]*os.Root
-	rec       *os.Root // the first root, it holds the record
+	vol       volumes
+	rec       *os.Root // the data volume, it holds the record
 	progress  func(wire.Progress)
 	attempt   int
 	chunks    uint64
@@ -71,11 +94,11 @@ type target struct {
 
 // openTarget finds the record of the copy that m names. A target without a
 // record gets the copy laid out and a new record.
-func openTarget(roots map[string]*os.Root, rec *os.Root, m *manifest.Manifest) (*target, error) {
-	t := &target{m: m, roots: roots, rec: rec, chunks: m.NumChunks(), total: m.TotalBytes(), acked: map[uint64]digest{}}
+func openTarget(vol volumes, m *manifest.Manifest) (*target, error) {
+	t := &target{m: m, vol: vol, rec: vol.data, chunks: m.NumChunks(), total: m.TotalBytes(), acked: map[uint64]digest{}}
 	hash := m.Hash()
 	want := hex.EncodeToString(hash[:])
-	have, err := rec.ReadFile(hashFile)
+	have, err := t.rec.ReadFile(hashFile)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		err = t.create(want)
@@ -94,12 +117,13 @@ func openTarget(roots map[string]*os.Root, rec *os.Root, m *manifest.Manifest) (
 	return t, nil
 }
 
-// place is where the file of an entry lives right now.
-func (t *target) place(e *manifest.Entry) string {
+// place is where the file of an entry lives right now. A held file waits in
+// the record, which is in the volume of its real path, so the commit is a rename.
+func (t *target) place(e *manifest.Entry) (*os.Root, string) {
 	if e.Held && !t.committed {
-		return heldDir + "/" + e.Path
+		return t.rec, heldDir + "/" + e.Path
 	}
-	return e.Path
+	return t.vol.real(e.Root, e.Path)
 }
 
 // free fails unless nothing lives at name. A directory may stay where the copy wants one.
@@ -112,6 +136,22 @@ func free(root *os.Root, name string, dirOK bool) error {
 		return err
 	}
 	return fmt.Errorf("write: %s exists in %s", name, root.Name())
+}
+
+// empty says if a directory holds nothing. One that is not there holds nothing.
+func empty(root *os.Root, name string) (bool, error) {
+	d, err := root.Open(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	_, err = d.Readdirnames(1)
+	if cerr := d.Close(); err == nil || err == io.EOF {
+		return err == io.EOF, cerr
+	}
+	return false, err
 }
 
 func syncDir(root *os.Root, name string) error {
@@ -149,41 +189,78 @@ type dirRef struct {
 	name string
 }
 
+// vacant runs the checks of a target without a record. They look only at the
+// record, at pg_wal, at the WAL directory and at the paths of the manifest.
+func (t *target) vacant() error {
+	const prune = "%w: the target has no record and must be pruned"
+	if err := free(t.rec, recordDir, false); err != nil {
+		return fmt.Errorf(prune, err)
+	}
+	st, err := t.vol.data.Lstat(path.Join(t.vol.dataDir, walLink))
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		return err
+	case t.vol.wal != nil && st.IsDir():
+		return errors.New("write: pg_wal in the data directory of the target is a directory, but a WAL volume is named")
+	case t.vol.wal == nil && st.Mode()&fs.ModeSymlink != 0:
+		return errors.New("write: pg_wal in the data directory of the target is a symbolic link: name the WAL volume of this instance")
+	}
+	// A segment or a history file of the earlier life of the target would change what PostgreSQL replays.
+	if ok, err := empty(t.vol.real(manifest.RootPGWAL, "")); err != nil {
+		return err
+	} else if !ok {
+		return fmt.Errorf(prune, errors.New("write: the WAL directory of the target is not empty"))
+	}
+	for i := range t.m.Entries {
+		e := &t.m.Entries[i]
+		root, name := t.vol.real(e.Root, e.Path)
+		if err := free(root, name, e.Dir); err != nil {
+			return fmt.Errorf(prune, err)
+		}
+	}
+	return nil
+}
+
 // create lays the copy out on a target without a record. Anything in the way
 // is an error before the first change, so a foreign file is never written into.
 func (t *target) create(hash string) error {
-	const prune = "%w: the target has no record and must be pruned"
-	for _, root := range t.roots {
-		if err := free(root, recordDir, false); err != nil {
-			return fmt.Errorf(prune, err)
-		}
-	}
-	for i := range t.m.Entries {
-		e := &t.m.Entries[i]
-		if err := free(t.roots[e.Root], e.Path, e.Dir); err != nil {
-			return fmt.Errorf(prune, err)
-		}
+	if err := t.vacant(); err != nil {
+		return err
 	}
 	dirty := map[dirRef]bool{}
+	// used marks a directory and its parents, so each of them is synced once.
+	used := func(root *os.Root, name string) {
+		for d := name; !dirty[dirRef{root, d}]; d = path.Dir(d) {
+			dirty[dirRef{root, d}] = true
+		}
+	}
+	// The directory of a root is no entry. One that exists keeps its mode.
+	for _, r := range t.m.Roots {
+		root, name := t.vol.real(r, "")
+		if err := root.MkdirAll(name, 0o700); err != nil {
+			return err
+		}
+		used(root, name)
+	}
 	for i := range t.m.Entries {
 		e := &t.m.Entries[i]
-		root, name := t.roots[e.Root], t.place(e)
+		root, name := t.place(e)
 		if e.Dir {
 			if err := root.Mkdir(name, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
 				return err
 			}
-			dirty[dirRef{root, name}] = true
+			used(root, name)
 		} else if err := newFile(root, name, e); err != nil {
 			return err
 		}
-		for d := path.Dir(name); !dirty[dirRef{root, d}]; d = path.Dir(d) {
-			dirty[dirRef{root, d}] = true
-		}
+		used(root, path.Dir(name))
 	}
 	// Children first: a parent may lose the bits that reaching its children takes.
 	for _, e := range slices.Backward(t.m.Entries) {
 		if e.Dir {
-			if err := t.roots[e.Root].Chmod(e.Path, fs.FileMode(e.Mode)); err != nil {
+			root, name := t.vol.real(e.Root, e.Path)
+			if err := root.Chmod(name, fs.FileMode(e.Mode)); err != nil {
 				return err
 			}
 		}
@@ -236,13 +313,14 @@ func (t *target) resume() error {
 		if !e.Held {
 			continue
 		}
-		root := t.roots[e.Root]
-		if _, err := root.Lstat(e.Path); errors.Is(err, fs.ErrNotExist) {
+		root, name := t.vol.real(e.Root, e.Path)
+		if _, err := root.Lstat(name); errors.Is(err, fs.ErrNotExist) {
 			continue
 		} else if err != nil {
 			return err
 		}
-		if err := move(root, e.Path, t.place(e)); err != nil {
+		_, held := t.place(e)
+		if err := move(root, name, held); err != nil {
 			return err
 		}
 	}
@@ -313,7 +391,7 @@ func (t *target) record(id uint64, sum digest) error {
 // its bytes still have to get in. A crash between the two mode changes leaves
 // the file at 0600, which opens it to nobody but the owner.
 func (t *target) open(e *manifest.Entry, flag int) (*os.File, error) {
-	root, name := t.roots[e.Root], t.place(e)
+	root, name := t.place(e)
 	f, err := root.OpenFile(name, flag, 0)
 	if !errors.Is(err, fs.ErrPermission) {
 		return f, err
@@ -434,7 +512,9 @@ func (t *target) commit() error {
 		if !e.Held {
 			continue
 		}
-		if err := move(t.roots[e.Root], t.place(e), e.Path); err != nil {
+		root, name := t.vol.real(e.Root, e.Path)
+		_, held := t.place(e)
+		if err := move(root, held, name); err != nil {
 			return err
 		}
 	}
