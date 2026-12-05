@@ -323,6 +323,16 @@ func TestBuildProxySendJob(t *testing.T) {
 			mounts: "keys=/keys/sender:ro pgdata=/volumes/pgdata:ro pgwal=/volumes/pgwal:ro",
 			claims: "pgdata=src-data:ro pgwal=src-wal-2:ro",
 		},
+		{
+			// A kubelet up to 1.34 never starts a pod that names one claim in two pod volumes.
+			name:   "one claim holds the two directories side by side",
+			change: func(_ *v1beta1.Migration, l *proxyLayout) { l.Volumes.PGWAL = testProxyWAL(testProxySourceClaim) },
+			args: "proxy send --session move-01 --keys /keys --link-mode listen --link-address :5432 --channels 4" +
+				" --pgdata-volume /volumes/pgdata --pgdata-directory pg17 --pgwal-volume /volumes/pgwal --pgwal-directory pg17_wal" +
+				" --retry-for 24h",
+			mounts: "keys=/keys/sender:ro pgdata=/volumes/pgdata:ro pgdata=/volumes/pgwal:ro",
+			claims: dataClaim,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -365,6 +375,10 @@ func TestBuildProxyWriterAndReceiveJobs(t *testing.T) {
 			PGWAL:  &v1beta1.ProxyVolume{ClaimName: "b-wal", Directory: "17/wal"},
 		}},
 		{Name: "c", Volumes: v1beta1.ProxyVolumes{PGData: v1beta1.ProxyVolume{ClaimName: "c-data", Directory: testProxyDataDir}}},
+		{Name: "d", Volumes: v1beta1.ProxyVolumes{
+			PGData: v1beta1.ProxyVolume{ClaimName: "d-data", Directory: testProxyDataDir},
+			PGWAL:  testProxyWAL("d-data"),
+		}},
 	}
 	writers := []struct{ args, mounts, claims string }{
 		{
@@ -383,6 +397,13 @@ func TestBuildProxyWriterAndReceiveJobs(t *testing.T) {
 			mounts: "keys=/keys/receiver:ro pgdata=/volumes/pgdata:rw",
 			claims: "pgdata=c-data:rw",
 		},
+		{
+			// One claim is one pod volume, at both mounts.
+			args: "proxy write --session move-01 --keys /keys --listen :7000 --pgdata-volume /volumes/pgdata --pgdata-directory pg17" +
+				" --pgwal-volume /volumes/pgwal --pgwal-directory pg17_wal",
+			mounts: "keys=/keys/receiver:ro pgdata=/volumes/pgdata:rw pgdata=/volumes/pgwal:rw",
+			claims: "pgdata=d-data:rw",
+		},
 	}
 	for i, inst := range instances {
 		job := buildProxyWriterJob(m, testProxyImage, inst)
@@ -396,7 +417,7 @@ func TestBuildProxyWriterAndReceiveJobs(t *testing.T) {
 	head := buildProxyMainJob(m, testProxyImage, proxyLayout{Instances: instances})
 	expectProxyPod(t, head, "proxy receive --session move-01 --keys /keys --link-mode dial --link-address relay.example:5432"+
 		" --writer m-proxy-write-a.default.svc:7000 --writer m-proxy-write-b.default.svc:7000 --writer m-proxy-write-c.default.svc:7000"+
-		" --retry-for 24h", "keys=/keys/receiver:ro", "")
+		" --writer m-proxy-write-d.default.svc:7000 --retry-for 24h", "keys=/keys/receiver:ro", "")
 }
 
 // A line of a new attempt has no manifest yet: it moves the counters and keeps

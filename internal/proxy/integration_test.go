@@ -138,6 +138,14 @@ func newTarget(t *testing.T, walVolume bool) side {
 	return newSide(t, "db/pg17", "")
 }
 
+// oneVolume makes a side whose WAL directory is beside its data directory in
+// one volume. A helper pod mounts such a volume at both of its paths.
+func oneVolume(t *testing.T, dataDirectory, walDirectory string) side {
+	t.Helper()
+	volume := t.TempDir()
+	return side{dataVolume: volume, dataDirectory: dataDirectory, walVolume: volume, walDirectory: walDirectory}
+}
+
 func (s side) dataDir() string {
 	return filepath.Join(s.dataVolume, filepath.FromSlash(s.dataDirectory))
 }
@@ -156,15 +164,20 @@ func (s side) volumes() []string {
 	return []string{s.dataVolume, s.walVolume}
 }
 
-// newSource writes a stopped database of about 5 MiB: nested directories, an
-// empty directory, empty files, a read-only file and sizes around the chunk
-// borders. With walVolume its pg_wal is a link, as initdb --waldir leaves it.
+// newSource makes the volumes of a source and fills them.
 func newSource(t *testing.T, walVolume bool) side {
 	t.Helper()
-	src := newSide(t, "pg17", "")
 	if walVolume {
-		src = newSide(t, "pg17", "pg17_wal")
+		return fillSource(t, newSide(t, "pg17", "pg17_wal"))
 	}
+	return fillSource(t, newSide(t, "pg17", ""))
+}
+
+// fillSource writes a stopped database of about 5 MiB: nested directories, an
+// empty directory, empty files, a read-only file and sizes around the chunk
+// borders. With a WAL volume its pg_wal is a link, as initdb --waldir leaves it.
+func fillSource(t *testing.T, src side) side {
+	t.Helper()
 	random := rand.NewChaCha8([32]byte{1})
 	dir := func(name string, mode fs.FileMode) {
 		if err := errors.Join(os.MkdirAll(name, 0o700), os.Chmod(name, mode)); err != nil {
@@ -202,7 +215,7 @@ func newSource(t *testing.T, walVolume bool) side {
 	file(data("base/16384/readonly"), chunkSize+1, 0o400)
 
 	dir(wal(archiveStatus), 0o700)
-	if walVolume {
+	if src.walVolume != "" {
 		if err := os.Symlink(src.walDir(), data("pg_wal")); err != nil {
 			t.Fatal(err)
 		}
@@ -727,6 +740,17 @@ func TestCopyBetweenLayouts(t *testing.T) {
 			}
 		})
 	}
+}
+
+// One claim can hold both directories. Its helper pod then has that one volume
+// at both mounts, so both volume flags of a helper lead to the same volume.
+func TestCopyWithinOneVolume(t *testing.T) {
+	t.Parallel()
+	src := fillSource(t, oneVolume(t, "pg17", "pg17_wal"))
+	r := newRigFor(t, "one-volume", src, oneVolume(t, "db/pg17", "db/pg17_wal"))
+	r.want = selected(snapshot(t, src))
+	r.connect(topology{})
+	r.finish(r.startSender(r.senderLink, nil), r.startHead())
 }
 
 // interrupted is a copy that the test has stopped in the middle.

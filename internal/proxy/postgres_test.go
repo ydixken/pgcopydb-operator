@@ -63,7 +63,7 @@ func pgRun(t *testing.T, name string, args ...string) string {
 
 // initdb makes a cluster that listens on its socket only and keeps old WAL
 // segments, so the test can see that a copy leaves them behind.
-func initdb(t *testing.T, s side, sock, port string, options ...string) *postgres {
+func initdb(t *testing.T, s side, sock string, options ...string) *postgres {
 	t.Helper()
 	args := append([]string{"-A", "trust", "-U", pgUser, "--no-sync", "-D", s.dataDir()}, options...)
 	if s.walVolume != "" {
@@ -79,7 +79,7 @@ func initdb(t *testing.T, s side, sock, port string, options ...string) *postgre
 	if err := errors.Join(err, conf.Close()); err != nil {
 		t.Fatal(err)
 	}
-	return &postgres{side: s, sock: sock, port: port}
+	return &postgres{side: s, sock: sock, port: "5491"}
 }
 
 // start starts the server and waits until it takes connections. The log is
@@ -252,7 +252,7 @@ func TestCopyOfStoppedPostgres(t *testing.T) {
 	}
 
 	t.Run("pg_wal in the data directory to a WAL volume", func(t *testing.T) {
-		source := initdb(t, newSide(t, "pg", ""), socketDir(t), "5491")
+		source := initdb(t, newSide(t, "pg", ""), socketDir(t))
 		source.start(t)
 		source.fill(t)
 		// A server that crashed leaves the state of a server that runs. Its directory is no source of a copy.
@@ -277,7 +277,7 @@ func TestCopyOfStoppedPostgres(t *testing.T) {
 	})
 
 	t.Run("a WAL volume on timeline 2 to pg_wal", func(t *testing.T) {
-		source := initdb(t, newSide(t, "pg", "pg_wal"), socketDir(t), "5491", "--wal-segsize=1")
+		source := initdb(t, newSide(t, "pg", "pg_wal"), socketDir(t), "--wal-segsize=1")
 		source.start(t)
 		source.fill(t)
 		source.stop(t, "fast")
@@ -309,12 +309,28 @@ func TestCopyOfStoppedPostgres(t *testing.T) {
 		started.sql(t, "INSERT INTO t VALUES (0, 'written on the copy')")
 	})
 
+	// One claim can hold the WAL directory beside the data directory, with pg_wal a
+	// link to it. Both volume flags of a helper then name that one volume.
+	t.Run("one volume with the WAL directory beside the data directory", func(t *testing.T) {
+		source := initdb(t, oneVolume(t, "pg17", "pg17_wal"), socketDir(t), "--wal-segsize=1")
+		source.start(t)
+		source.fill(t)
+		rows := source.sql(t, "SELECT count(*) FROM t")
+		source.stop(t, "fast")
+
+		started := copyAndStart(t, source, oneVolume(t, "db/pg17", "db/pg17_wal"), pgcontrol.StateShutDown)
+		if got := started.sql(t, "SELECT count(*) FROM t"); got != rows {
+			t.Errorf("the copy has %s rows, want %s", got, rows)
+		}
+		started.sql(t, "INSERT INTO t VALUES (0, 'written on the copy')")
+	})
+
 	t.Run("a standby that was stopped cleanly", func(t *testing.T) {
 		if _, err := exec.LookPath("pg_basebackup"); err != nil {
 			t.Skip("no pg_basebackup in the PATH: it makes the standby")
 		}
 		sock := socketDir(t)
-		primary := initdb(t, newSide(t, "pg", ""), sock, "5491", "--wal-segsize=1")
+		primary := initdb(t, newSide(t, "pg", ""), sock, "--wal-segsize=1")
 		primary.start(t)
 		primary.fill(t)
 		standby := &postgres{side: newSide(t, "pg", "pg_wal"), sock: sock, port: "5492"}
