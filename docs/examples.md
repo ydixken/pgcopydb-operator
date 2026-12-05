@@ -17,7 +17,7 @@ The proxy examples 14 to 16 are the sender and the receiver for the platforms th
 | [09-all-databases](examples/09-all-databases.yaml) | Clone-only whole-instance copy, roles implied | Both endpoints permit superuser access and target schemas are empty |
 | [10-live-rehearsal](examples/10-live-rehearsal.yaml) | A timed `compare data` run while a live migration streams | You must size the write-downtime window of the cutover |
 | [11-proxy-relay](examples/11-proxy-relay.yaml) | Proxy mode, the relay Migration of a session | You copy the files of a stopped database (experimental) |
-| [12-proxy-sender](examples/12-proxy-sender.yaml) | Proxy mode, the sender that reads the source volumes | You have the relay Migration and the receiver of the session |
+| [12-proxy-sender](examples/12-proxy-sender.yaml) | Proxy mode, the sender that reads the data directory and the WAL directory of the source | You have the relay Migration and the receiver of the session |
 | [13-proxy-receiver](examples/13-proxy-receiver.yaml) | Proxy mode, the receiver with one writer for each instance | You have the relay Migration of the session |
 | [14-proxy-sender-crunchy](examples/14-proxy-sender-crunchy.yaml) | Proxy mode, a sender that stops a Crunchy PGO cluster and copies its primary | The source is a `PostgresCluster` of Crunchy PGO (experimental) |
 | [15-proxy-sender-crunchy-replica](examples/15-proxy-sender-crunchy-replica.yaml) | Proxy mode, a sender that stops one replica while the primary runs | The source is read-only and must continue to run |

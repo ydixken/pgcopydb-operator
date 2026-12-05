@@ -27,6 +27,7 @@ import (
 	"maps"
 	"net"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"time"
@@ -56,10 +57,14 @@ const (
 
 // Config describes one writer.
 type Config struct {
-	Listen   string
-	Keys     *session.Peer // loaded with role "writer"
-	Session  string
-	Roots    []manifest.RootDir
+	Listen  string
+	Keys    *session.Peer // loaded with role "writer"
+	Session string
+	// The mount of the data volume and the PostgreSQL directory in it.
+	PGDataVolume, PGDataDirectory string
+	// The same for the WAL volume. Both are empty when the WAL goes to pg_wal in the data directory.
+	PGWALVolume, PGWALDirectory string
+
 	Progress func(wire.Progress)
 }
 
@@ -68,10 +73,10 @@ type head struct{ cancel context.CancelFunc }
 
 // Writer serves the head of one session.
 type Writer struct {
-	cfg   Config
-	ln    net.Listener
-	tls   *tls.Config
-	roots map[string]*os.Root
+	cfg Config
+	ln  net.Listener
+	tls *tls.Config
+	vol volumes
 
 	headMu sync.Mutex
 	head   *head // the control connection that ran the last begin
@@ -82,8 +87,8 @@ type Writer struct {
 	cur *target
 }
 
-// New opens the roots and binds the listener. Every later file access goes
-// through os.Root, so no path of a manifest and no symlink leaves a root.
+// New opens the volumes and binds the listener. Every later file access goes
+// through os.Root, so no path of a manifest and no symlink leaves a volume.
 func New(cfg Config) (*Writer, error) {
 	if cfg.Keys == nil {
 		return nil, errors.New("write: no key material")
@@ -91,19 +96,19 @@ func New(cfg Config) (*Writer, error) {
 	if err := session.ValidID(cfg.Session); err != nil {
 		return nil, err
 	}
-	if len(cfg.Roots) == 0 {
-		return nil, errors.New("write: no roots")
+	if cfg.PGDataVolume == "" || cfg.PGDataDirectory == "" || (cfg.PGWALVolume == "") != (cfg.PGWALDirectory == "") {
+		return nil, errors.New("write: the data volume needs its directory, and a WAL volume comes with its directory or not at all")
 	}
-	w := &Writer{cfg: cfg, tls: cfg.Keys.ServerTLS("receiver", cfg.Session), roots: map[string]*os.Root{}}
-	for _, r := range cfg.Roots {
-		if r.Name == "" || w.roots[r.Name] != nil {
-			return nil, errors.Join(fmt.Errorf("write: root name %q is empty or repeated", r.Name), w.close())
-		}
-		root, err := os.OpenRoot(r.Dir)
-		if err != nil {
+	w := &Writer{cfg: cfg, tls: cfg.Keys.ServerTLS("receiver", cfg.Session)}
+	w.vol.dataDir, w.vol.walDir = filepath.ToSlash(cfg.PGDataDirectory), filepath.ToSlash(cfg.PGWALDirectory)
+	var err error
+	if w.vol.data, err = os.OpenRoot(cfg.PGDataVolume); err != nil {
+		return nil, err
+	}
+	if cfg.PGWALVolume != "" {
+		if w.vol.wal, err = os.OpenRoot(cfg.PGWALVolume); err != nil {
 			return nil, errors.Join(err, w.close())
 		}
-		w.roots[r.Name] = root
 	}
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
@@ -122,8 +127,9 @@ func (w *Writer) close() error {
 		errs = append(errs, w.cur.log.Close())
 		w.cur = nil
 	}
-	for _, root := range w.roots {
-		errs = append(errs, root.Close())
+	errs = append(errs, w.vol.data.Close())
+	if w.vol.wal != nil {
+		errs = append(errs, w.vol.wal.Close())
 	}
 	return errors.Join(errs...)
 }
@@ -224,11 +230,6 @@ func (w *Writer) begin(ctx context.Context, h *head, m *manifest.Manifest) (*wir
 	if err := m.Validate(); err != nil {
 		return nil, err
 	}
-	for _, r := range m.Roots {
-		if w.roots[r] == nil {
-			return nil, fmt.Errorf("write: this writer has no root %q", r)
-		}
-	}
 	w.headMu.Lock()
 	if w.head != nil && w.head != h {
 		w.head.cancel()
@@ -247,7 +248,7 @@ func (w *Writer) begin(ctx context.Context, h *head, m *manifest.Manifest) (*wir
 		_ = w.cur.log.Close()
 		w.cur = nil
 	}
-	t, err := openTarget(w.roots, w.roots[w.cfg.Roots[0].Name], m)
+	t, err := openTarget(w.vol, m)
 	if err != nil {
 		return nil, err
 	}

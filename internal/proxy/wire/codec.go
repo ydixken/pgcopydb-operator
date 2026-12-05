@@ -174,4 +174,8 @@ type Progress struct {
 	ChunksDone  uint64 `json:"chunksDone"`
 	BytesTotal  uint64 `json:"bytesTotal"`
 	BytesDone   uint64 `json:"bytesDone"`
+	// What the sender read from global/pg_control. The identifier is a string,
+	// because a 64-bit number does not survive every JSON reader.
+	SystemIdentifier string `json:"systemIdentifier,omitempty"`
+	ClusterState     string `json:"clusterState,omitempty"`
 }
