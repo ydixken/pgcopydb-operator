@@ -1,4 +1,4 @@
-// Package pgcontrol reads physical cluster facts from PostgreSQL 17 pg_controldata output.
+// Package pgcontrol reads physical cluster facts from a global/pg_control file, or from pg_controldata output.
 package pgcontrol
 
 import (
@@ -13,14 +13,20 @@ import (
 
 var walFileName = regexp.MustCompile(`^[0-9A-F]{24}$`)
 
-// Data holds the checkpoint, on-disk layout and startup settings reported by pg_controldata.
+// Data holds the checkpoint, on-disk layout and startup settings of a control file.
+// State is the text that pg_controldata prints.
 type Data struct {
 	SystemIdentifier uint64
 	State            string
 	Timeline         uint32
+	PrevTimeline     uint32
 	CheckpointLSN    uint64
 	RedoLSN          uint64
 	RedoWALFile      string
+
+	// Recovery of a cluster in state "shut down in recovery" must replay to this position.
+	MinRecoveryLSN      uint64
+	MinRecoveryTimeline uint32
 
 	ControlVersion        uint32
 	CatalogVersion        uint32
@@ -51,6 +57,9 @@ func Parse(output string) (Data, error) {
 		"Database system identifier":           decimal(&d.SystemIdentifier),
 		"Database cluster state":               text(&d.State),
 		"Latest checkpoint's TimeLineID":       decimal(&d.Timeline),
+		"Latest checkpoint's PrevTimeLineID":   decimal(&d.PrevTimeline),
+		"Minimum recovery ending location":     lsn(&d.MinRecoveryLSN),
+		"Min recovery ending loc's timeline":   decimal(&d.MinRecoveryTimeline),
 		"Latest checkpoint location":           lsn(&d.CheckpointLSN),
 		"Latest checkpoint's REDO location":    lsn(&d.RedoLSN),
 		"Latest checkpoint's REDO WAL file":    text(&d.RedoWALFile),

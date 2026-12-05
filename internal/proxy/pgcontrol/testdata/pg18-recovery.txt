@@ -1,0 +1,51 @@
+pg_control version number:            1800
+Catalog version number:               202506291
+Database system identifier:           7715852962749762290
+Database cluster state:               shut down in recovery
+pg_control last modified:             Sat Dec  5 16:10:12 2026
+Latest checkpoint location:           B/200080
+Latest checkpoint's REDO location:    B/200028
+Latest checkpoint's REDO WAL file:    000000010000000B00000002
+Latest checkpoint's TimeLineID:       1
+Latest checkpoint's PrevTimeLineID:   1
+Latest checkpoint's full_page_writes: on
+Latest checkpoint's NextXID:          0:753
+Latest checkpoint's NextOID:          24576
+Latest checkpoint's NextMultiXactId:  1
+Latest checkpoint's NextMultiOffset:  0
+Latest checkpoint's oldestXID:        744
+Latest checkpoint's oldestXID's DB:   1
+Latest checkpoint's oldestActiveXID:  753
+Latest checkpoint's oldestMultiXid:   1
+Latest checkpoint's oldestMulti's DB: 1
+Latest checkpoint's oldestCommitTsXid:0
+Latest checkpoint's newestCommitTsXid:0
+Time of latest checkpoint:            Sat Dec  5 16:10:12 2026
+Fake LSN counter for unlogged rels:   0/3E8
+Minimum recovery ending location:     B/811400
+Min recovery ending loc's timeline:   1
+Backup start location:                0/0
+Backup end location:                  0/0
+End-of-backup record required:        no
+wal_level setting:                    replica
+wal_log_hints setting:                off
+max_connections setting:              110
+max_worker_processes setting:         9
+max_wal_senders setting:              11
+max_prepared_xacts setting:           3
+max_locks_per_xact setting:           70
+track_commit_timestamp setting:       off
+Maximum data alignment:               8
+Database block size:                  8192
+Blocks per segment of large relation: 131072
+WAL block size:                       8192
+Bytes per WAL segment:                1048576
+Maximum length of identifiers:        64
+Maximum columns in an index:          32
+Maximum size of a TOAST chunk:        1996
+Size of a large-object chunk:         2048
+Date/time type storage:               64-bit integers
+Float8 argument passing:              by value
+Data page checksum version:           1
+Default char data signedness:         signed
+Mock authentication nonce:            b685f6cd0eb2a092dea44188dab62bd26c48d4dfb14e9734013008df24a085a9
