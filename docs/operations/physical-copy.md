@@ -87,6 +87,10 @@ The sender opens one control channel and `transfer.channels` data channels.
 The relay pairs each channel of the sender with the same channel of the receiver.
 Then it forwards bytes in the two directions and does not read them.
 
+The sender and the receiver send a heartbeat on each channel every 15 seconds, in the two directions.
+A heartbeat is a small message that contains no data of the copy.
+So a load balancer in front of the relay sees no idle connection, also during the verification.
+
 ## Encryption and key material
 
 `manager proxy keygen` creates the key material of one session.
@@ -180,6 +184,7 @@ The record is in the directory `.pgcopydb-proxy` in the root of the data volume 
 The record is outside the data directory, so a backup of the data directory does not contain it.
 
 When an interruption of a connection occurs, the Jobs connect again for up to 24 hours.
+A Job that gets no byte from its peer for 45 seconds also connects again.
 The receiver then tells the sender which chunks every writer has in its record.
 The sender sends only the other chunks, so an interruption does not start the copy from zero.
 
