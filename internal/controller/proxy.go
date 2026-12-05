@@ -84,6 +84,9 @@ type proxyProgress struct {
 	ChunksDone  int64  `json:"chunksDone"`
 	BytesTotal  int64  `json:"bytesTotal"`
 	BytesDone   int64  `json:"bytesDone"`
+	// The two below are empty in a line that has no manifest yet, and in every line of a writer.
+	SystemIdentifier string `json:"systemIdentifier,omitempty"`
+	ClusterState     string `json:"clusterState,omitempty"`
 }
 
 // reconcileProxy runs a Migration in proxy mode. Nothing here reaches the
@@ -160,17 +163,20 @@ func validateProxy(m *v1beta1.Migration) (reason, msg string) {
 		return reasonInvalidSpec, "proxy.link.address is required with link.mode dial"
 	}
 	names := []string{proxyJobName(m)}
-	if p.Role == v1beta1.ProxyRoleSender && len(p.Manual.Volumes) == 0 {
-		return reasonInvalidSpec, "proxy.manual.volumes is required for a sender"
+	// A helper without a data volume or its directory exits with a usage error.
+	named := func(v *v1beta1.ProxyVolumes) bool {
+		return v != nil && v.PGData.ClaimName != "" && v.PGData.Directory != ""
+	}
+	if p.Role == v1beta1.ProxyRoleSender && !named(p.Manual.Volumes) {
+		return reasonInvalidSpec, "proxy.manual.volumes.pgdata is required for a sender"
 	}
 	if p.Role == v1beta1.ProxyRoleReceiver {
 		if len(p.Manual.Instances) == 0 {
 			return reasonInvalidSpec, "proxy.manual.instances is required for a receiver"
 		}
 		for _, inst := range p.Manual.Instances {
-			// A writer without a root exits with a usage error.
-			if len(inst.Volumes) == 0 {
-				return reasonInvalidSpec, fmt.Sprintf("proxy.manual.instances: instance %q has no volumes", inst.Name)
+			if !named(&inst.Volumes) {
+				return reasonInvalidSpec, fmt.Sprintf("proxy.manual.instances: instance %q has no volumes.pgdata", inst.Name)
 			}
 			names = append(names, proxyWriterName(m, inst.Name))
 		}
@@ -200,10 +206,11 @@ func (r *MigrationReconciler) reconcileProxyCopy(ctx context.Context, m, base *v
 		m.Status.Proxy = &v1beta1.ProxyStatus{}
 	}
 	m.Status.Proxy.SessionID = m.Spec.Proxy.Session.ID
+	layout := manualProxyLayout(m.Spec.Proxy)
 
 	// A finished Job needs no children: creating them again would start the writers again.
 	if !done {
-		ready, failure, err := r.ensureProxyChildren(ctx, m, image)
+		ready, failure, err := r.ensureProxyChildren(ctx, m, image, layout)
 		switch {
 		case err != nil:
 			return ctrl.Result{}, err
@@ -237,7 +244,7 @@ func (r *MigrationReconciler) reconcileProxyCopy(ctx context.Context, m, base *v
 		}
 		return r.failProxyJob(ctx, m, base, fmt.Sprintf("Job %s failed: %s", job.Name, lastLine))
 	}
-	if err := r.deleteProxyWriters(ctx, m); err != nil {
+	if err := r.deleteProxyWriters(ctx, m, layout.Instances); err != nil {
 		return ctrl.Result{}, err
 	}
 	const msg = "the proxy copy finished"
@@ -275,7 +282,9 @@ func (r *MigrationReconciler) proxyJob(ctx context.Context, m *v1beta1.Migration
 
 // ensureProxyChildren creates what is missing. ready is false while a Job is
 // new and has nothing to observe. failure names a writer Job that failed.
-func (r *MigrationReconciler) ensureProxyChildren(ctx context.Context, m *v1beta1.Migration, image string) (ready bool, failure string, err error) {
+func (r *MigrationReconciler) ensureProxyChildren(
+	ctx context.Context, m *v1beta1.Migration, image string, layout proxyLayout,
+) (ready bool, failure string, err error) {
 	p := m.Spec.Proxy
 	if p.Link.Mode == v1beta1.ProxyLinkListen {
 		if err := r.ensureProxyService(ctx, m, buildProxyLinkService(m)); err != nil {
@@ -284,14 +293,14 @@ func (r *MigrationReconciler) ensureProxyChildren(ctx context.Context, m *v1beta
 	}
 	jobs := []*batchv1.Job{}
 	if p.Role == v1beta1.ProxyRoleReceiver {
-		for _, inst := range p.Manual.Instances {
+		for _, inst := range layout.Instances {
 			if err := r.ensureProxyService(ctx, m, buildProxyWriterService(m, inst.Name)); err != nil {
 				return false, "", err
 			}
 			jobs = append(jobs, buildProxyWriterJob(m, image, inst))
 		}
 	}
-	jobs = append(jobs, buildProxyMainJob(m, image))
+	jobs = append(jobs, buildProxyMainJob(m, image, layout))
 	ready = true
 	for _, want := range jobs {
 		job, _, err := r.ensureJob(ctx, m, want.Name, func() (*batchv1.Job, error) { return want, nil })
@@ -322,11 +331,11 @@ func (r *MigrationReconciler) ensureProxyService(ctx context.Context, m *v1beta1
 
 // deleteProxyWriters removes the writers of a receiver: they hold the target
 // volumes, and they serve until someone stops them.
-func (r *MigrationReconciler) deleteProxyWriters(ctx context.Context, m *v1beta1.Migration) error {
+func (r *MigrationReconciler) deleteProxyWriters(ctx context.Context, m *v1beta1.Migration, instances []v1beta1.ProxyInstance) error {
 	if m.Spec.Proxy.Role != v1beta1.ProxyRoleReceiver {
 		return nil
 	}
-	for _, inst := range m.Spec.Proxy.Manual.Instances {
+	for _, inst := range instances {
 		at := metav1.ObjectMeta{Namespace: m.Namespace, Name: proxyWriterName(m, inst.Name)}
 		// Background: the default for a Job leaves its pod running.
 		for _, obj := range []client.Object{&batchv1.Job{ObjectMeta: at}, &corev1.Service{ObjectMeta: at}} {
@@ -360,6 +369,13 @@ func applyProxyProgress(m *v1beta1.Migration, p *proxyProgress, at time.Time) {
 	st.Step = p.Step
 	st.BytesTotal, st.BytesDone = p.BytesTotal, p.BytesDone
 	st.ChunksTotal, st.ChunksDone = p.ChunksTotal, p.ChunksDone
+	// A line of a new attempt has no manifest yet, and must not clear what an earlier line set.
+	if p.SystemIdentifier != "" {
+		st.SystemIdentifier = p.SystemIdentifier
+	}
+	if p.ClusterState != "" {
+		st.ClusterState = p.ClusterState
+	}
 	observed := metav1.NewTime(at)
 	m.Status.Progress = &v1beta1.CloneProgress{
 		BytesTotal: resource.NewQuantity(p.BytesTotal, resource.BinarySI),

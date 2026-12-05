@@ -27,8 +27,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -40,7 +42,17 @@ const (
 	testProxySession = "move-01"
 	testProxySecret  = "proxy-move-01"
 	testRelayAddress = "relay.example:5432"
+
+	testProxySourceClaim = "src-data"
+	testProxyDataDir     = "pg17"
+	testProxyWALDir      = "pg17_wal"
+	testProxyExclude     = "pgdata:postmaster.opts"
 )
+
+// testProxyWAL is a WAL volume with the directory of the fixtures.
+func testProxyWAL(claim string) *v1beta1.ProxyVolume {
+	return &v1beta1.ProxyVolume{ClaimName: claim, Directory: testProxyWALDir}
+}
 
 // fakeRelay records the calls of the reconciler and answers with status or err.
 type fakeRelay struct {
@@ -198,20 +210,18 @@ var _ = Describe("Proxy mode reconcile", func() {
 		Expect(pod.SecurityContext.SeccompProfile.Type).To(Equal(corev1.SeccompProfileTypeRuntimeDefault))
 		Expect(pod.Volumes).To(HaveLen(2))
 		Expect(pod.Volumes[0].Secret.SecretName).To(Equal(testProxySecret))
-		Expect(pod.Volumes[1].PersistentVolumeClaim.ClaimName).To(Equal("src-data"))
-		Expect(pod.Volumes[1].PersistentVolumeClaim.ReadOnly).To(BeTrue())
+		mounts, claims := proxyPodLayout(pod)
+		Expect(mounts).To(Equal("keys=/keys/sender:ro pgdata=/volumes/pgdata:ro"))
+		Expect(claims).To(Equal("pgdata=src-data:ro"), "a sender never mounts a claim for writing")
 
 		c := pod.Containers[0]
 		Expect(c.Image).To(Equal(testProxyImage))
 		Expect(c.Command).To(Equal([]string{"/manager"}))
 		Expect(strings.Join(c.Args, " ")).To(Equal("proxy send --session move-01 --keys /keys" +
 			" --link-mode listen --link-address :5432 --channels 4" +
-			" --root pgdata=/roots/pgdata --exclude pgdata:pg_replslot/* --retry-for 24h"))
-		Expect(c.Args).To(HaveLen(18), "each flag and each value is one argument")
-		Expect(c.VolumeMounts).To(Equal([]corev1.VolumeMount{
-			{Name: "keys", MountPath: "/keys/sender", ReadOnly: true},
-			{Name: "root-0", MountPath: "/roots/pgdata", ReadOnly: true},
-		}))
+			" --pgdata-volume /volumes/pgdata --pgdata-directory pg17 --exclude pgdata:pg_replslot/* --retry-for 24h"))
+		Expect(c.Args).To(HaveLen(20), "each flag and each value is one argument")
+		Expect(c.Args).NotTo(Or(ContainElement("--accept-state"), ContainElement("--wal-files"), ContainElement("--pgwal-volume")))
 		Expect(c.SecurityContext.ReadOnlyRootFilesystem).To(HaveValue(BeTrue()))
 		Expect(c.SecurityContext.AllowPrivilegeEscalation).To(HaveValue(BeFalse()))
 		Expect(c.SecurityContext.Capabilities.Drop).To(Equal([]corev1.Capability{"ALL"}))
@@ -234,6 +244,27 @@ var _ = Describe("Proxy mode reconcile", func() {
 		Expect(services).To(HaveLen(1))
 	})
 
+	It("gives a sender with a WAL volume both mounts, read-only, and the whole WAL when asked", func() {
+		m := validProxyMigration("proxy-send-wal", v1beta1.ProxyRoleSender)
+		m.Spec.Proxy.Manual.Volumes.PGWAL = testProxyWAL("src-wal")
+		m.Spec.Proxy.Manual.Exclude = []string{testProxyExclude, "pgwal:archive_status"}
+		m.Spec.Proxy.Manual.WALFiles = v1beta1.ProxyWALFilesAll
+		m.Spec.Proxy.Transfer.ChunkSize = ptr.To(resource.MustParse("64Mi"))
+		create(m)
+		reconcileAndGet(ctx, proxyReconciler(proxyEnabled()), m.Name)
+
+		pod := fetchJob(ctx, "proxy-send-wal-proxy-send").Spec.Template.Spec
+		Expect(strings.Join(pod.Containers[0].Args, " ")).To(Equal("proxy send --session move-01 --keys /keys" +
+			" --link-mode listen --link-address :5432 --channels 4" +
+			" --pgdata-volume /volumes/pgdata --pgdata-directory pg17 --pgwal-volume /volumes/pgwal --pgwal-directory pg17_wal" +
+			" --wal-files all --exclude pgdata:postmaster.opts --exclude pgwal:archive_status --chunk-size 67108864 --retry-for 24h"))
+		Expect(pod.Containers[0].Args).To(HaveLen(30), "each flag and each value is one argument")
+		mounts, claims := proxyPodLayout(pod)
+		Expect(mounts).To(Equal("keys=/keys/sender:ro pgdata=/volumes/pgdata:ro pgwal=/volumes/pgwal:ro"))
+		Expect(claims).To(Equal("pgdata=src-data:ro pgwal=src-wal:ro"))
+		Expect(pod.SecurityContext.FSGroup).To(BeNil())
+	})
+
 	It("creates no Service for a dialing sender", func() {
 		m := validProxyMigration("proxy-dial", v1beta1.ProxyRoleSender)
 		m.Spec.Proxy.Link = &v1beta1.ProxyLink{Mode: v1beta1.ProxyLinkDial, Address: testRelayAddress}
@@ -246,11 +277,15 @@ var _ = Describe("Proxy mode reconcile", func() {
 		Expect(jobs[0].Spec.Template.Spec.Containers[0].Args).NotTo(ContainElement(":5432"))
 	})
 
+	// receiver has three instances. Only b keeps its WAL in a volume of its own.
 	receiver := func(name string) *v1beta1.Migration {
 		m := validProxyMigration(name, v1beta1.ProxyRoleReceiver)
-		b := *m.Spec.Proxy.Manual.Instances[0].DeepCopy()
-		b.Name, b.Volumes[0].ClaimName = "b", "dst-b-data"
-		m.Spec.Proxy.Manual.Instances = append(m.Spec.Proxy.Manual.Instances, b)
+		for _, instance := range []string{"b", "c"} {
+			inst := *m.Spec.Proxy.Manual.Instances[0].DeepCopy()
+			inst.Name, inst.Volumes.PGData.ClaimName = instance, "dst-"+instance+"-data"
+			m.Spec.Proxy.Manual.Instances = append(m.Spec.Proxy.Manual.Instances, inst)
+		}
+		m.Spec.Proxy.Manual.Instances[1].Volumes.PGWAL = testProxyWAL("dst-b-wal")
 		return m
 	}
 
@@ -260,24 +295,29 @@ var _ = Describe("Proxy mode reconcile", func() {
 		got := reconcileAndGet(ctx, proxyReconciler(proxyEnabled()), m.Name)
 		Expect(got.Status.Phase).To(Equal(v1beta1.PhaseValidating))
 		jobs, services := proxyChildren(ctx, m.Name)
-		Expect(jobs).To(HaveLen(3))
-		Expect(services).To(HaveLen(2))
+		Expect(jobs).To(HaveLen(4))
+		Expect(services).To(HaveLen(3))
 		expectNoPGCopyDBObjects(ctx, m)
 
-		for instance, claim := range map[string]string{"a": "dst-a-data", "b": "dst-b-data"} {
+		const (
+			writerArgs   = "proxy write --session move-01 --keys /keys --listen :7000 --pgdata-volume /volumes/pgdata --pgdata-directory pg17"
+			writerMounts = "keys=/keys/receiver:ro pgdata=/volumes/pgdata:rw"
+		)
+		for instance, want := range map[string][3]string{
+			"a": {writerArgs, writerMounts, "pgdata=dst-a-data:rw"},
+			"b": {
+				writerArgs + " --pgwal-volume /volumes/pgwal --pgwal-directory pg17_wal",
+				writerMounts + " pgwal=/volumes/pgwal:rw", "pgdata=dst-b-data:rw pgwal=dst-b-wal:rw",
+			},
+			"c": {writerArgs, writerMounts, "pgdata=dst-c-data:rw"},
+		} {
 			name := "proxy-recv-proxy-write-" + instance
 			writer := fetchJob(ctx, name)
 			pod := writer.Spec.Template.Spec
-			Expect(strings.Join(pod.Containers[0].Args, " ")).To(Equal(
-				"proxy write --session move-01 --keys /keys --listen :7000 --root pgdata=/roots/pgdata"))
+			mounts, claims := proxyPodLayout(pod)
+			Expect([3]string{strings.Join(pod.Containers[0].Args, " "), mounts, claims}).To(Equal(want))
 			Expect(pod.SecurityContext.FSGroup).To(HaveValue(BeEquivalentTo(26)))
 			Expect(pod.AutomountServiceAccountToken).To(HaveValue(BeFalse()))
-			Expect(pod.Volumes[1].PersistentVolumeClaim.ClaimName).To(Equal(claim))
-			Expect(pod.Volumes[1].PersistentVolumeClaim.ReadOnly).To(BeFalse())
-			Expect(pod.Containers[0].VolumeMounts).To(Equal([]corev1.VolumeMount{
-				{Name: "keys", MountPath: "/keys/receiver", ReadOnly: true},
-				{Name: "root-0", MountPath: "/roots/pgdata"},
-			}))
 
 			svc := fetchService(ctx, name)
 			Expect(svc.Spec.ClusterIP).To(Equal(corev1.ClusterIPNone))
@@ -292,6 +332,7 @@ var _ = Describe("Proxy mode reconcile", func() {
 		Expect(strings.Join(pod.Containers[0].Args, " ")).To(Equal("proxy receive --session move-01 --keys /keys" +
 			" --link-mode dial --link-address relay.example:5432" +
 			" --writer proxy-recv-proxy-write-a.default.svc:7000 --writer proxy-recv-proxy-write-b.default.svc:7000" +
+			" --writer proxy-recv-proxy-write-c.default.svc:7000" +
 			" --retry-for 24h"))
 		Expect(pod.Volumes).To(HaveLen(1), "the head holds no data volume")
 		Expect(pod.SecurityContext.FSGroup).To(BeNil())
@@ -370,6 +411,32 @@ var _ = Describe("Proxy mode reconcile", func() {
 		Expect(got.Status.Progress.BytesDone.Value()).To(BeEquivalentTo(400))
 		Expect(got.Status.Progress.ObservedAt).NotTo(BeNil())
 	})
+
+	DescribeTable("writes the system identifier and the cluster state of a progress line to the status, and keeps them",
+		func(role, jobSuffix string) {
+			m := validProxyMigration("proxy-identity-"+role, role)
+			create(m)
+			r := proxyReconciler(proxyEnabled())
+			job := m.Name + jobSuffix
+			logs := &fakeLogs{byJob: map[string]string{job: `{"role":"` + role + `","step":"walk","attempt":0,"chunksTotal":812,` +
+				`"chunksDone":0,"bytesTotal":54198272000,"bytesDone":0,"systemIdentifier":"7715852956029782674","clusterState":"shut down"}` + "\n"}}
+			r.Logs = logs
+			reconcileAndGet(ctx, r, m.Name)
+			got := reconcileAndGet(ctx, r, m.Name)
+			Expect(got.Status.Proxy.SystemIdentifier).To(Equal("7715852956029782674"))
+			Expect(got.Status.Proxy.ClusterState).To(Equal("shut down"))
+			Expect(got.Status.Proxy.BytesTotal).To(BeEquivalentTo(54198272000))
+
+			// A new attempt prints lines before it has the manifest again.
+			logs.byJob[job] += `{"role":"` + role + `","step":"connect","attempt":2,"chunksTotal":0,"chunksDone":0,"bytesTotal":0,"bytesDone":0}` + "\n"
+			got = reconcileAndGet(ctx, r, m.Name)
+			Expect(got.Status.Proxy.Step).To(Equal("connect"))
+			Expect(got.Status.Proxy.SystemIdentifier).To(Equal("7715852956029782674"))
+			Expect(got.Status.Proxy.ClusterState).To(Equal("shut down"))
+		},
+		Entry("on a sender", v1beta1.ProxyRoleSender, "-proxy-send"),
+		Entry("on a receiver", v1beta1.ProxyRoleReceiver, "-proxy-receive"),
+	)
 
 	It("registers a relay session on every pass, mirrors the answer, and deletes it with the Migration", func() {
 		m := validProxyMigration("proxy-relay", v1beta1.ProxyRoleRelay)

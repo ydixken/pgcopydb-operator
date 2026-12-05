@@ -27,6 +27,7 @@ import (
 	structuralschema "k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
 	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema/cel"
 	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema/defaulting"
+	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema/pruning"
 	"k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
 	"k8s.io/apimachinery/pkg/runtime"
 	utiljson "k8s.io/apimachinery/pkg/util/json"
@@ -52,6 +53,9 @@ const (
 	msgClusterRefFixed   = "clusterRef is immutable"
 	msgManualFixed       = "manual is immutable"
 	msgMinItems          = "should have at least 1 items"
+	msgVolumesOverlap    = "pgdata and pgwal must not name the same directory of one claim, or one inside the other"
+	msgNotAnObject       = "must be of type object"
+	msgExcludePattern    = "proxy.manual.exclude[0] in body should match"
 	msgUnsupportedValue  = "Unsupported value"
 )
 
@@ -78,7 +82,8 @@ proxy:
   platform: manual
   link: {mode: listen}
   manual:
-    volumes: [{name: pgdata, claimName: src-data}]
+    volumes:
+      pgdata: {claimName: src-data, directory: pg17}
 `
 	receiverSpec = `
 clone: {mode: proxy}
@@ -88,7 +93,10 @@ proxy:
   platform: manual
   link: {mode: dial, address: "relay.example:5432"}
   manual:
-    instances: [{name: a, volumes: [{name: pgdata, claimName: dst-a-data}]}]
+    instances:
+      - name: a
+        volumes:
+          pgdata: {claimName: dst-a-data, directory: pg17}
 `
 	managedSenderSpec = `
 clone: {mode: proxy}
@@ -230,12 +238,24 @@ proxy:
   postCopy: {recreateStanza: true, fullBackup: true}
   peerFacts: {systemIdentifier: "1"}
 `, ""},
-		{"manual filters", senderSpec, `
+		{"sender with a WAL volume, filters and the whole WAL", senderSpec, `
 proxy:
   manual:
-    exclude: ["pgdata:lost+found"]
-    only: ["pgdata:base/*"]
-    hold: ["pgdata:global/pg_control"]
+    volumes: {pgwal: {claimName: src-wal, directory: pg17_wal}}
+    exclude: ["pgdata:postmaster.opts", "pgwal:archive_status"]
+    walFiles: all
+`, ""},
+		{"receiver with two instances, one with a WAL volume", receiverSpec, `
+proxy:
+  manual:
+    instances:
+      - name: a
+        volumes:
+          pgdata: {claimName: dst-a-data, directory: pg17}
+          pgwal: {claimName: dst-a-wal, directory: pg17_wal}
+      - name: b
+        volumes:
+          pgdata: {claimName: dst-b-data, directory: pg17}
 `, ""},
 
 		{"pgcopydb without clone", pgcopydbSpec, "", ""},
@@ -257,7 +277,7 @@ proxy:
 		{"relay with platform", relaySpec, `proxy: {platform: crunchy-pgo}`, msgRelayShape},
 		{"relay with clusterRef", relaySpec, `proxy: {clusterRef: {name: db}}`, msgRelayShape},
 		{"relay with link", relaySpec, `proxy: {link: {mode: listen}}`, msgRelayShape},
-		{"relay with manual", relaySpec, `proxy: {manual: {volumes: [{name: pgdata, claimName: c}]}}`, msgRelayShape},
+		{"relay with manual", relaySpec, `proxy: {manual: {volumes: {pgdata: {claimName: c, directory: d}}}}`, msgRelayShape},
 		{"relay with one peer", relaySpec, `proxy: {peers: {receiver: null}}`, "spec.proxy.peers.receiver: Required value"},
 		{"sender without platform", senderSpec, `proxy: {platform: null, manual: null}`, msgPeerShape},
 		{"sender without link", senderSpec, `proxy: {link: null}`, msgPeerShape},
@@ -269,11 +289,52 @@ proxy:
 		{"manual without manual", senderSpec, `proxy: {manual: null}`, msgManualShape},
 		{"manual sender with instances only", receiverSpec, `proxy: {role: sender}`, msgManualShape},
 		{"manual receiver with volumes only", senderSpec, `proxy: {role: receiver}`, msgManualShape},
-		{"manual with empty volumes", senderSpec, `proxy: {manual: {volumes: []}}`, msgMinItems},
 		{"manual with empty instances", receiverSpec, `proxy: {manual: {instances: []}}`, msgMinItems},
-		{"manual with an instance with empty volumes", receiverSpec, `proxy: {manual: {instances: [{name: a, volumes: []}]}}`, msgMinItems},
-		{"manual with a path as root", senderSpec, `proxy: {manual: {volumes: [{name: ../etc, claimName: c}]}}`, "volumes[0].name"},
 		{"manual with an instance without volumes", receiverSpec, `proxy: {manual: {instances: [{name: a}]}}`, "instances[0].volumes: Required value"},
+		{"volumes in the old list form", senderSpec, `proxy: {manual: {volumes: [{name: pgdata, claimName: c}]}}`, msgNotAnObject},
+		{"instance volumes in the old list form", receiverSpec,
+			`proxy: {manual: {instances: [{name: a, volumes: [{name: pgdata, claimName: c}]}]}}`, msgNotAnObject},
+		{"volumes without pgdata", senderSpec, `proxy: {manual: {volumes: {pgdata: null, pgwal: {claimName: c, directory: d}}}}`,
+			"spec.proxy.manual.volumes.pgdata: Required value"},
+		{"instance volumes without pgdata", receiverSpec, `proxy: {manual: {instances: [{name: a, volumes: {}}]}}`,
+			"instances[0].volumes.pgdata: Required value"},
+		{"pgdata without directory", senderSpec, `proxy: {manual: {volumes: {pgdata: {directory: null}}}}`,
+			"spec.proxy.manual.volumes.pgdata.directory: Required value"},
+		{"pgdata without claimName", senderSpec, `proxy: {manual: {volumes: {pgdata: {claimName: null}}}}`,
+			"spec.proxy.manual.volumes.pgdata.claimName: Required value"},
+		{"pgwal without directory", senderSpec, `proxy: {manual: {volumes: {pgwal: {claimName: c}}}}`,
+			"spec.proxy.manual.volumes.pgwal.directory: Required value"},
+		{"empty directory", senderSpec, `proxy: {manual: {volumes: {pgdata: {directory: ""}}}}`, "should be at least 1 chars long"},
+		{"directory of 256 characters", senderSpec, `proxy: {manual: {volumes: {pgdata: {directory: ` + strings.Repeat("d", 256) + `}}}}`,
+			"may not be more than 255"},
+
+		{"one claim, the same directory twice", senderSpec, `proxy: {manual: {volumes: {pgwal: {claimName: src-data, directory: pg17}}}}`, msgVolumesOverlap},
+		{"one claim, pgwal inside pgdata", senderSpec, `proxy: {manual: {volumes: {pgwal: {claimName: src-data, directory: pg17/wal}}}}`, msgVolumesOverlap},
+		{"one claim, pgdata inside pgwal", senderSpec, `
+proxy:
+  manual:
+    volumes:
+      pgdata: {directory: pgroot/data}
+      pgwal: {claimName: src-data, directory: pgroot}
+`, msgVolumesOverlap},
+		{"one claim, two directories side by side", senderSpec, `proxy: {manual: {volumes: {pgwal: {claimName: src-data, directory: pg17_wal}}}}`, ""},
+		{"two claims, the same directory", senderSpec, `proxy: {manual: {volumes: {pgwal: {claimName: src-wal, directory: pg17}}}}`, ""},
+		{"an instance with one claim and a nested directory", receiverSpec, `
+proxy:
+  manual:
+    instances:
+      - name: a
+        volumes:
+          pgdata: {claimName: dst-a-data, directory: pg17}
+          pgwal: {claimName: dst-a-data, directory: pg17/pg_wal}
+`, msgVolumesOverlap},
+
+		{"exclude without a volume", senderSpec, `proxy: {manual: {exclude: ["lost+found"]}}`, msgExcludePattern},
+		{"exclude with an unknown volume", senderSpec, `proxy: {manual: {exclude: ["data:x"]}}`, msgExcludePattern},
+		{"exclude with an empty glob", senderSpec, `proxy: {manual: {exclude: ["pgdata:"]}}`, msgExcludePattern},
+		{"walFiles required", senderSpec, `proxy: {manual: {walFiles: required}}`, ""},
+		{"walFiles unknown", senderSpec, `proxy: {manual: {walFiles: some}}`, msgUnsupportedValue},
+		{"receiver with the sender settings", receiverSpec, `proxy: {manual: {exclude: ["pgwal:x"], walFiles: all}}`, ""},
 
 		{"unknown role", relaySpec, `proxy: {role: writer}`, msgUnsupportedValue},
 		{"unknown platform", senderSpec, `proxy: {platform: cnpg}`, msgUnsupportedValue},
@@ -292,6 +353,53 @@ proxy:
 		for _, tc := range cases {
 			t.Run(version+"/"+tc.name, func(t *testing.T) {
 				checkVerdict(t, schema.validate(t, specOf(t, tc.base, tc.patch), nil), tc.want)
+			})
+		}
+	}
+}
+
+// A directory is a relative path of plain names, so it cannot leave its volume.
+func TestProxyDirectoryRule(t *testing.T) {
+	directories := map[string]bool{
+		"pg17": true, "pg17_wal": true, "pgroot/data": true, "17/main": true, "_data.d-1/x": true,
+		"/abs": false, "../x": false, "a/../b": false, ".hidden": false, "a//b": false, "a/": false, "a b": false,
+	}
+	for version, schema := range specSchemas(t) {
+		for directory, valid := range directories {
+			for _, volume := range []string{"pgdata", "pgwal"} {
+				t.Run(version+"/"+volume+"/"+directory, func(t *testing.T) {
+					patch := `proxy: {manual: {volumes: {` + volume + `: {claimName: c, directory: "` + directory + `"}}}}`
+					want := ""
+					if !valid {
+						want = "proxy.manual.volumes." + volume + ".directory in body should match"
+					}
+					checkVerdict(t, schema.validate(t, specOf(t, senderSpec, patch), nil), want)
+				})
+			}
+		}
+	}
+}
+
+// The API server answers a field that the schema lacks with "unknown field"
+// under strict field validation, and drops it otherwise.
+func TestProxyRemovedFieldsAreUnknown(t *testing.T) {
+	const volume = `{name: pgdata, claimName: c, directory: d}`
+	cases := []struct{ base, patch, want string }{
+		{senderSpec, `proxy: {manual: {only: ["pgwal:*.history"]}}`, "proxy.manual.only"},
+		{senderSpec, `proxy: {manual: {hold: ["pgdata:PG_VERSION"]}}`, "proxy.manual.hold"},
+		{senderSpec, `proxy: {manual: {volumes: {pgdata: ` + volume + `}}}`, "proxy.manual.volumes.pgdata.name"},
+		{senderSpec, `proxy: {manual: {volumes: {pgwal: ` + volume + `}}}`, "proxy.manual.volumes.pgwal.name"},
+		{receiverSpec, `proxy: {manual: {instances: [{name: a, volumes: {pgdata: ` + volume + `}}]}}`,
+			"proxy.manual.instances[0].volumes.pgdata.name"},
+	}
+	for version, schema := range specSchemas(t) {
+		for _, tc := range cases {
+			t.Run(version+"/"+tc.want, func(t *testing.T) {
+				unknown := pruning.PruneWithOptions(specOf(t, tc.base, tc.patch), schema.structural, false,
+					structuralschema.UnknownFieldPathOptions{TrackUnknownFieldPaths: true})
+				if len(unknown) != 1 || unknown[0] != tc.want {
+					t.Fatalf("unknown fields = %q, want %q", unknown, tc.want)
+				}
 			})
 		}
 	}
@@ -355,9 +463,14 @@ proxy:
 		{"clusterRef", managedSenderSpec, `proxy: {clusterRef: {name: db-2}}`, "", msgClusterRefFixed},
 		{"clusterRef removed", managedSenderSpec, `proxy: {clusterRef: null}`, "", msgClusterRefFixed},
 		{"clusterRef added", senderSpec, `proxy: {clusterRef: {name: db}}`, "", msgClusterRefFixed},
-		{"manual claim", senderSpec, `proxy: {manual: {volumes: [{name: pgdata, claimName: src-data-2}]}}`, "", msgManualFixed},
-		{"manual filter added", senderSpec, `proxy: {manual: {exclude: ["pgdata:lost+found"]}}`, "", msgManualFixed},
-		{"manual added", managedSenderSpec, `proxy: {manual: {volumes: [{name: pgdata, claimName: c}]}}`, "", msgManualFixed},
+		{"manual claim", senderSpec, `proxy: {manual: {volumes: {pgdata: {claimName: src-data-2}}}}`, "", msgManualFixed},
+		{"manual directory", senderSpec, `proxy: {manual: {volumes: {pgdata: {directory: pg18}}}}`, "", msgManualFixed},
+		{"manual WAL volume added", senderSpec, `proxy: {manual: {volumes: {pgwal: {claimName: src-wal, directory: pg17_wal}}}}`, "", msgManualFixed},
+		{"manual instance directory", receiverSpec,
+			`proxy: {manual: {instances: [{name: a, volumes: {pgdata: {claimName: dst-a-data, directory: pg18}}}]}}`, "", msgManualFixed},
+		{"manual filter added", senderSpec, `proxy: {manual: {exclude: ["pgdata:postmaster.opts"]}}`, "", msgManualFixed},
+		{"manual walFiles added", senderSpec, `proxy: {manual: {walFiles: all}}`, "", msgManualFixed},
+		{"manual added", managedSenderSpec, `proxy: {manual: {volumes: {pgdata: {claimName: c, directory: d}}}}`, "", msgManualFixed},
 		{"manual removed", senderSpec, `proxy: {manual: null}`, "", msgManualFixed},
 	}
 	for version, schema := range specSchemas(t) {

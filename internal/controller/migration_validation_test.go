@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"strings"
@@ -1033,6 +1034,42 @@ var _ = Describe("Migration CRD validation", func() {
 	)
 })
 
+// oldProxyShapeEntries are the fields and the list form that the typed volumes
+// replaced, and one control that the new shape passes the same request.
+func oldProxyShapeEntries(gv schema.GroupVersion) []TableEntry {
+	role := func(r string) func(string) *v1beta1.Migration {
+		return func(name string) *v1beta1.Migration { return validProxyMigration(name, r) }
+	}
+	sender, receiver := role(v1beta1.ProxyRoleSender), role(v1beta1.ProxyRoleReceiver)
+	// set puts a JSON value at a key of spec.proxy.manual.
+	set := func(key, value string) func(map[string]any) {
+		return func(manual map[string]any) {
+			var parsed any
+			ExpectWithOffset(1, json.Unmarshal([]byte(value), &parsed)).To(Succeed())
+			manual[key] = parsed
+		}
+	}
+	entry := func(name string, base func(string) *v1beta1.Migration, change func(map[string]any), wantErr string) TableEntry {
+		return Entry(gv.Version+": "+name, gv, strings.ReplaceAll(name, " ", "-"), base, change, wantErr)
+	}
+	const (
+		oldVolumes   = `[{"name": "pgdata", "claimName": "c"}]`
+		namedVolumes = `{"pgdata": {"name": "pgdata", "claimName": "c", "directory": "d"}}`
+	)
+	return []TableEntry{
+		entry("the new shape", sender, func(map[string]any) {}, ""),
+		entry("volumes as a list", sender, set("volumes", oldVolumes), "spec.proxy.manual.volumes"),
+		entry("instance volumes as a list", receiver,
+			set("instances", `[{"name": "a", "volumes": `+oldVolumes+`}]`), "spec.proxy.manual.instances[0].volumes"),
+		entry("only", sender, set("only", `["pgwal:*.history"]`), `unknown field "spec.proxy.manual.only"`),
+		entry("hold", sender, set("hold", `["pgdata:PG_VERSION"]`), `unknown field "spec.proxy.manual.hold"`),
+		entry("a volume name", sender, set("volumes", namedVolumes), `unknown field "spec.proxy.manual.volumes.pgdata.name"`),
+		entry("a volume name on an instance", receiver,
+			set("instances", `[{"name": "a", "volumes": `+namedVolumes+`}]`),
+			`unknown field "spec.proxy.manual.instances[0].volumes.pgdata.name"`),
+	}
+}
+
 // validProxyMigration is a proxy-mode Migration that admission accepts for the
 // role. Sender and receiver use platform manual.
 func validProxyMigration(name, role string) *v1beta1.Migration {
@@ -1040,8 +1077,8 @@ func validProxyMigration(name, role string) *v1beta1.Migration {
 		Role:    role,
 		Session: v1beta1.ProxySession{ID: "move-01", SecretRef: v1beta1.ProxyLocalRef{Name: "proxy-move-01"}},
 	}
-	pgdata := func(claim string) []v1beta1.ProxyVolume {
-		return []v1beta1.ProxyVolume{{Name: "pgdata", ClaimName: claim}}
+	pgdata := func(claim string) v1beta1.ProxyVolumes {
+		return v1beta1.ProxyVolumes{PGData: v1beta1.ProxyVolume{ClaimName: claim, Directory: testProxyDataDir}}
 	}
 	switch role {
 	case v1beta1.ProxyRoleRelay:
@@ -1052,7 +1089,7 @@ func validProxyMigration(name, role string) *v1beta1.Migration {
 	case v1beta1.ProxyRoleSender:
 		proxy.Platform = v1beta1.ProxyPlatformManual
 		proxy.Link = &v1beta1.ProxyLink{Mode: v1beta1.ProxyLinkListen}
-		proxy.Manual = &v1beta1.ProxyManual{Volumes: pgdata("src-data")}
+		proxy.Manual = &v1beta1.ProxyManual{Volumes: ptr.To(pgdata(testProxySourceClaim))}
 	case v1beta1.ProxyRoleReceiver:
 		proxy.Platform = v1beta1.ProxyPlatformManual
 		proxy.Link = &v1beta1.ProxyLink{Mode: v1beta1.ProxyLinkDial, Address: "relay.example:5432"}
@@ -1077,6 +1114,8 @@ var _ = Describe("Migration CRD validation in proxy mode", func() {
 		relayShape    = "role relay requires peers and forbids platform, clusterRef, link and manual"
 		peerShape     = "roles sender and receiver require platform and link and forbid peers"
 		manualShape   = "platform manual requires manual, with volumes for a sender and instances for a receiver"
+		overlap       = "pgdata and pgwal must not name the same directory of one claim, or one inside the other"
+		strict        = client.FieldValidation("Strict")
 		modeImmutable = "clone.mode is immutable: create a separate Migration"
 	)
 	role := func(r string) func(string) *v1beta1.Migration {
@@ -1174,11 +1213,43 @@ var _ = Describe("Migration CRD validation in proxy mode", func() {
 			func(m *v1beta1.Migration) { m.Spec.Proxy.Manual = receiver("").Spec.Proxy.Manual }, manualShape),
 		Entry("manual receiver with volumes only", "manual-receiver", receiver,
 			func(m *v1beta1.Migration) { m.Spec.Proxy.Manual = sender("").Spec.Proxy.Manual }, manualShape),
-		Entry("a root named twice", "manual-twice", sender, func(m *v1beta1.Migration) {
-			m.Spec.Proxy.Manual.Volumes = append(m.Spec.Proxy.Manual.Volumes, v1beta1.ProxyVolume{Name: "pgdata", ClaimName: "src-data-2"})
-		}, "Duplicate value"),
-		Entry("a root named like a path", "manual-path", sender,
-			func(m *v1beta1.Migration) { m.Spec.Proxy.Manual.Volumes[0].Name = "../etc" }, "spec.proxy.manual.volumes[0].name"),
+		Entry("sender with a WAL volume, filters and the whole WAL", "manual-wal", sender, func(m *v1beta1.Migration) {
+			m.Spec.Proxy.Manual.Volumes.PGWAL = testProxyWAL("src-wal")
+			m.Spec.Proxy.Manual.Exclude = []string{testProxyExclude, "pgwal:*.backup"}
+			m.Spec.Proxy.Manual.WALFiles = v1beta1.ProxyWALFilesAll
+		}, ""),
+		Entry("receiver with two instances, one with a WAL volume", "manual-instances", receiver, func(m *v1beta1.Migration) {
+			b := *m.Spec.Proxy.Manual.Instances[0].DeepCopy()
+			b.Name, b.Volumes.PGWAL = "b", testProxyWAL("dst-b-wal")
+			m.Spec.Proxy.Manual.Instances = append(m.Spec.Proxy.Manual.Instances, b)
+		}, ""),
+		Entry("one claim with two directories side by side", "manual-side", sender, func(m *v1beta1.Migration) {
+			m.Spec.Proxy.Manual.Volumes.PGWAL = testProxyWAL(testProxySourceClaim)
+		}, ""),
+		Entry("one claim with the same directory twice", "manual-twice", sender, func(m *v1beta1.Migration) {
+			m.Spec.Proxy.Manual.Volumes.PGWAL = &v1beta1.ProxyVolume{ClaimName: testProxySourceClaim, Directory: testProxyDataDir}
+		}, overlap),
+		Entry("one claim with pgwal inside pgdata", "manual-nested", sender, func(m *v1beta1.Migration) {
+			m.Spec.Proxy.Manual.Volumes.PGWAL = &v1beta1.ProxyVolume{ClaimName: testProxySourceClaim, Directory: "pg17/pg_wal"}
+		}, overlap),
+		Entry("one claim with pgdata inside pgwal, on an instance", "manual-nested-instance", receiver, func(m *v1beta1.Migration) {
+			v := &m.Spec.Proxy.Manual.Instances[0].Volumes
+			v.PGData.Directory, v.PGWAL = "pgroot/data", &v1beta1.ProxyVolume{ClaimName: v.PGData.ClaimName, Directory: "pgroot"}
+		}, overlap),
+		Entry("a data volume without a claim", "manual-no-claim", sender,
+			func(m *v1beta1.Migration) { m.Spec.Proxy.Manual.Volumes.PGData.ClaimName = "" }, "spec.proxy.manual.volumes.pgdata.claimName"),
+		Entry("a WAL volume without a directory", "manual-wal-no-directory", sender, func(m *v1beta1.Migration) {
+			m.Spec.Proxy.Manual.Volumes.PGWAL = &v1beta1.ProxyVolume{ClaimName: "src-wal"}
+		}, "spec.proxy.manual.volumes.pgwal.directory"),
+		Entry("an instance without a data directory", "manual-instance-no-directory", receiver,
+			func(m *v1beta1.Migration) { m.Spec.Proxy.Manual.Instances[0].Volumes.PGData.Directory = "" },
+			"spec.proxy.manual.instances[0].volumes.pgdata.directory"),
+		Entry("an exclude pattern without a volume", "manual-exclude", sender,
+			func(m *v1beta1.Migration) { m.Spec.Proxy.Manual.Exclude = []string{"lost+found"} }, "spec.proxy.manual.exclude[0]"),
+		Entry("an exclude pattern with an unknown volume", "manual-exclude-volume", sender,
+			func(m *v1beta1.Migration) { m.Spec.Proxy.Manual.Exclude = []string{"data:x"} }, "spec.proxy.manual.exclude[0]"),
+		Entry("an unknown walFiles value", "manual-walfiles", sender,
+			func(m *v1beta1.Migration) { m.Spec.Proxy.Manual.WALFiles = "some" }, "spec.proxy.manual.walFiles"),
 		Entry("a session id that is no DNS label", "session-label", relay,
 			func(m *v1beta1.Migration) { m.Spec.Proxy.Session.ID = "Move_01" }, "spec.proxy.session.id"),
 		Entry("a session id above 32 characters", "session-long", relay,
@@ -1187,6 +1258,59 @@ var _ = Describe("Migration CRD validation in proxy mode", func() {
 			func(m *v1beta1.Migration) { m.Spec.Proxy.Role = "writer" }, "Unsupported value"),
 		Entry("more than 64 channels", "channels", sender,
 			func(m *v1beta1.Migration) { m.Spec.Proxy.Transfer.Channels = 65 }, "spec.proxy.transfer.channels"),
+	)
+
+	DescribeTable("the directory of a volume",
+		func(directory string, valid bool) {
+			m := sender("proxy-directory")
+			m.Spec.Proxy.Manual.Volumes.PGData.Directory = directory
+			err := k8sClient.Create(ctx, m)
+			if valid {
+				Expect(err).NotTo(HaveOccurred())
+				Expect(k8sClient.Delete(ctx, m)).To(Succeed())
+				return
+			}
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid, got: %v", err)
+			Expect(err).To(MatchError(ContainSubstring("spec.proxy.manual.volumes.pgdata.directory")))
+		},
+		Entry(nil, testProxyDataDir, true),
+		Entry(nil, testProxyWALDir, true),
+		Entry(nil, "pgroot/data", true),
+		Entry(nil, "17/main", true),
+		Entry(nil, "", false),
+		Entry(nil, "/abs", false),
+		Entry(nil, "../x", false),
+		Entry(nil, "a/../b", false),
+		Entry(nil, ".hidden", false),
+		Entry(nil, "a//b", false),
+		Entry(nil, "a/", false),
+	)
+
+	// A manifest of the old shape, as kubectl sends it: with strict field
+	// validation, so a field that the schema lacks is an error and not a warning.
+	DescribeTable("refuses the shape of spec.proxy.manual that earlier release candidates had",
+		func(gv schema.GroupVersion, name string, base func(string) *v1beta1.Migration, change func(manual map[string]any), wantErr string) {
+			obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(base(fmt.Sprintf("proxy-old-%s-%s", gv.Version, name)))
+			Expect(err).NotTo(HaveOccurred())
+			u := &unstructured.Unstructured{Object: obj}
+			u.SetGroupVersionKind(gv.WithKind("Migration"))
+			manual, found, err := unstructured.NestedMap(u.Object, "spec", "proxy", "manual")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(found).To(BeTrue())
+			change(manual)
+			Expect(unstructured.SetNestedMap(u.Object, manual, "spec", "proxy", "manual")).To(Succeed())
+			err = k8sClient.Create(ctx, u, strict)
+			if wantErr == "" {
+				Expect(err).NotTo(HaveOccurred())
+				Expect(k8sClient.Delete(ctx, u)).To(Succeed())
+				return
+			}
+			Expect(err).To(HaveOccurred())
+			Expect(apierrors.IsInvalid(err) || apierrors.IsBadRequest(err)).To(BeTrue(), "expected a refusal, got: %v", err)
+			Expect(err).To(MatchError(ContainSubstring(wantErr)))
+		},
+		oldProxyShapeEntries(v1beta1.GroupVersion),
+		oldProxyShapeEntries(v1alpha1.GroupVersion),
 	)
 
 	It("stores a proxy Migration without source and target, with the defaults", func() {
@@ -1228,8 +1352,11 @@ var _ = Describe("Migration CRD validation in proxy mode", func() {
 		rejects(m, "clusterRef is immutable", func(g *v1beta1.Migration) { g.Spec.Proxy.ClusterRef.Name = "db-2" })
 		rejects(m, "clusterRef is immutable", func(g *v1beta1.Migration) { g.Spec.Proxy.ClusterRef = nil })
 		rejects(m, "manual is immutable", func(g *v1beta1.Migration) { g.Spec.Proxy.Manual = manual.Spec.Proxy.Manual })
-		rejects(manual, "manual is immutable", func(g *v1beta1.Migration) { g.Spec.Proxy.Manual.Volumes[0].ClaimName = "src-data-2" })
-		rejects(manual, "manual is immutable", func(g *v1beta1.Migration) { g.Spec.Proxy.Manual.Exclude = []string{"pgdata:lost+found"} })
+		rejects(manual, "manual is immutable", func(g *v1beta1.Migration) { g.Spec.Proxy.Manual.Volumes.PGData.ClaimName = "src-data-2" })
+		rejects(manual, "manual is immutable", func(g *v1beta1.Migration) { g.Spec.Proxy.Manual.Volumes.PGData.Directory = "pg18" })
+		rejects(manual, "manual is immutable", func(g *v1beta1.Migration) { g.Spec.Proxy.Manual.Volumes.PGWAL = testProxyWAL("src-wal") })
+		rejects(manual, "manual is immutable", func(g *v1beta1.Migration) { g.Spec.Proxy.Manual.Exclude = []string{testProxyExclude} })
+		rejects(manual, "manual is immutable", func(g *v1beta1.Migration) { g.Spec.Proxy.Manual.WALFiles = v1beta1.ProxyWALFilesAll })
 		rejects(manual, "clusterRef is immutable", func(g *v1beta1.Migration) {
 			g.Spec.Proxy.ClusterRef = &v1beta1.ProxyLocalRef{Name: "db"}
 		})

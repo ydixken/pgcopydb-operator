@@ -144,9 +144,16 @@ func fullMigration() *Migration {
 					Receiver: ProxyPeer{Mode: ProxyLinkListen},
 				},
 				Manual: &ProxyManual{
-					Volumes:   []ProxyVolume{{Name: "pgdata", ClaimName: "src-data"}},
-					Instances: []ProxyInstance{{Name: "a", Volumes: []ProxyVolume{{Name: "pgdata", ClaimName: "dst-a-data"}}}},
-					Exclude:   []string{"pgdata:lost+found"}, Only: []string{"pgdata:base/*"}, Hold: []string{"pgdata:global/pg_control"},
+					Volumes: &ProxyVolumes{
+						PGData: ProxyVolume{ClaimName: "src-data", Directory: "pg17"},
+						PGWAL:  &ProxyVolume{ClaimName: "src-wal", Directory: "pg17_wal"},
+					},
+					Instances: []ProxyInstance{{Name: "a", Volumes: ProxyVolumes{
+						PGData: ProxyVolume{ClaimName: "dst-a-data", Directory: "pg17"},
+						PGWAL:  &ProxyVolume{ClaimName: "dst-a-wal", Directory: "pg17_wal"},
+					}}},
+					Exclude:  []string{"pgdata:postmaster.opts"},
+					WALFiles: ProxyWALFilesAll,
 				},
 			},
 			Cutover:      CutoverSpec{Mode: CutoverAutomatic, Approved: true},
@@ -207,7 +214,7 @@ func fullMigration() *Migration {
 				ObservedAt: &now,
 			},
 			Proxy: &ProxyStatus{
-				Step: "Copy", SessionID: "move-01",
+				Step: "Copy", SessionID: "move-01", SystemIdentifier: "7715852956029782674", ClusterState: "shut down",
 				Peers:      []ProxyPeerStatus{{Role: ProxyRoleSender, Connected: true}},
 				Facts:      map[string]string{"systemIdentifier": "1"},
 				Gates:      []ProxyGate{{Name: "dataLoss", Token: "t3", Allows: "pruning the target volumes"}},
@@ -268,6 +275,7 @@ func TestDeepCopy_EqualAndUnaliased(t *testing.T) {
 		m.Status.ForeignKeysViolated, m.Status.ForeignKeysUnvalidated,
 		&m.Status.Verification[0], &m.Status.VerificationProgress[0], &m.Status.VerificationProgress[0].InFlight[0],
 		m.Spec.Proxy, m.Spec.Proxy.Link, m.Spec.Proxy.Peers, m.Spec.Proxy.Manual, &m.Spec.Proxy.Manual.Instances[0],
+		m.Spec.Proxy.Manual.Volumes, m.Spec.Proxy.Manual.Volumes.PGWAL,
 		m.Status.Proxy, &m.Status.Proxy.Writers[0],
 	}
 	for _, obj := range objs {
@@ -312,11 +320,10 @@ func TestDeepCopy_EqualAndUnaliased(t *testing.T) {
 	*c.Spec.Proxy.Transfer.ChunkSize = resource.MustParse("9Gi")
 	c.Spec.Proxy.PeerFacts["systemIdentifier"] = mutated
 	c.Spec.Proxy.Peers.Sender.Address = mutated
-	c.Spec.Proxy.Manual.Volumes[0].ClaimName = mutated
-	c.Spec.Proxy.Manual.Instances[0].Volumes[0].ClaimName = mutated
+	c.Spec.Proxy.Manual.Volumes.PGData.ClaimName = mutated
+	c.Spec.Proxy.Manual.Volumes.PGWAL.Directory = mutated
+	c.Spec.Proxy.Manual.Instances[0].Volumes.PGWAL.ClaimName = mutated
 	c.Spec.Proxy.Manual.Exclude[0] = mutated
-	c.Spec.Proxy.Manual.Only[0] = mutated
-	c.Spec.Proxy.Manual.Hold[0] = mutated
 	c.Status.Proxy.Peers[0].Role = mutated
 	c.Status.Proxy.Facts["systemIdentifier"] = mutated
 	c.Status.Proxy.Gates[0].Token = mutated

@@ -709,22 +709,13 @@ spec:
                     description: manual names the volumes for platform manual. Immutable.
                     properties:
                       exclude:
-                        description: exclude drops the entries a "root:glob" pattern
-                          matches, and all below them.
-                        items:
-                          maxLength: 512
-                          minLength: 1
-                          type: string
-                        maxItems: 64
-                        type: array
-                        x-kubernetes-list-type: atomic
-                      hold:
                         description: |-
-                          hold names files as "root:path" that the target moves into place last,
-                          when the copy is verified.
+                          exclude drops from the copy of a sender the entries a "volume:glob" pattern matches, and all below them.
+                          volume is pgdata or pgwal, and the glob is relative to the directory of that volume.
                         items:
                           maxLength: 512
                           minLength: 1
+                          pattern: ^(pgdata|pgwal):.+$
                           type: string
                         maxItems: 64
                         type: array
@@ -743,35 +734,62 @@ spec:
                               pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                               type: string
                             volumes:
-                              description: volumes are the volumes of this instance,
-                                with the root names of the sender.
-                              items:
-                                description: ProxyVolume is one volume of a database
-                                  instance.
-                                properties:
-                                  claimName:
-                                    description: claimName is the PersistentVolumeClaim
-                                      in the namespace of the Migration.
-                                    maxLength: 253
-                                    minLength: 1
-                                    type: string
-                                  name:
-                                    description: |-
-                                      name is the root name both sides use for this volume, for example pgdata.
-                                      The helper mounts the volume at /roots/<name>.
-                                    maxLength: 63
-                                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
-                                    type: string
-                                required:
-                                - claimName
-                                - name
-                                type: object
-                              maxItems: 16
-                              minItems: 1
-                              type: array
-                              x-kubernetes-list-map-keys:
-                              - name
-                              x-kubernetes-list-type: map
+                              description: volumes are the volumes of this instance.
+                              properties:
+                                pgdata:
+                                  description: pgdata holds the data directory.
+                                  properties:
+                                    claimName:
+                                      description: claimName is the PersistentVolumeClaim
+                                        in the namespace of the Migration.
+                                      maxLength: 253
+                                      minLength: 1
+                                      type: string
+                                    directory:
+                                      description: |-
+                                        directory is the PostgreSQL directory in the volume, relative to the root of
+                                        the volume, for example pg17 or pg17_wal. The copy reads and writes no file outside it.
+                                      maxLength: 255
+                                      minLength: 1
+                                      pattern: ^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$
+                                      type: string
+                                  required:
+                                  - claimName
+                                  - directory
+                                  type: object
+                                pgwal:
+                                  description: pgwal holds the WAL directory. Unset
+                                    means that the WAL is in pg_wal in the data directory.
+                                  properties:
+                                    claimName:
+                                      description: claimName is the PersistentVolumeClaim
+                                        in the namespace of the Migration.
+                                      maxLength: 253
+                                      minLength: 1
+                                      type: string
+                                    directory:
+                                      description: |-
+                                        directory is the PostgreSQL directory in the volume, relative to the root of
+                                        the volume, for example pg17 or pg17_wal. The copy reads and writes no file outside it.
+                                      maxLength: 255
+                                      minLength: 1
+                                      pattern: ^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$
+                                      type: string
+                                  required:
+                                  - claimName
+                                  - directory
+                                  type: object
+                              required:
+                              - pgdata
+                              type: object
+                              x-kubernetes-validations:
+                              - message: pgdata and pgwal must not name the same directory
+                                  of one claim, or one inside the other
+                                rule: '!has(self.pgwal) || self.pgwal.claimName !=
+                                  self.pgdata.claimName || (self.pgwal.directory !=
+                                  self.pgdata.directory && !self.pgwal.directory.startsWith(self.pgdata.directory
+                                  + ''/'') && !self.pgdata.directory.startsWith(self.pgwal.directory
+                                  + ''/''))'
                           required:
                           - name
                           - volumes
@@ -782,44 +800,70 @@ spec:
                         x-kubernetes-list-map-keys:
                         - name
                         x-kubernetes-list-type: map
-                      only:
-                        description: only keeps, in a root that has a "root:glob"
-                          pattern here, the files a pattern matches.
-                        items:
-                          maxLength: 512
-                          minLength: 1
-                          type: string
-                        maxItems: 64
-                        type: array
-                        x-kubernetes-list-type: atomic
                       volumes:
                         description: volumes are the volumes a sender reads.
-                        items:
-                          description: ProxyVolume is one volume of a database instance.
-                          properties:
-                            claimName:
-                              description: claimName is the PersistentVolumeClaim
-                                in the namespace of the Migration.
-                              maxLength: 253
-                              minLength: 1
-                              type: string
-                            name:
-                              description: |-
-                                name is the root name both sides use for this volume, for example pgdata.
-                                The helper mounts the volume at /roots/<name>.
-                              maxLength: 63
-                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
-                              type: string
-                          required:
-                          - claimName
-                          - name
-                          type: object
-                        maxItems: 16
-                        minItems: 1
-                        type: array
-                        x-kubernetes-list-map-keys:
-                        - name
-                        x-kubernetes-list-type: map
+                        properties:
+                          pgdata:
+                            description: pgdata holds the data directory.
+                            properties:
+                              claimName:
+                                description: claimName is the PersistentVolumeClaim
+                                  in the namespace of the Migration.
+                                maxLength: 253
+                                minLength: 1
+                                type: string
+                              directory:
+                                description: |-
+                                  directory is the PostgreSQL directory in the volume, relative to the root of
+                                  the volume, for example pg17 or pg17_wal. The copy reads and writes no file outside it.
+                                maxLength: 255
+                                minLength: 1
+                                pattern: ^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$
+                                type: string
+                            required:
+                            - claimName
+                            - directory
+                            type: object
+                          pgwal:
+                            description: pgwal holds the WAL directory. Unset means
+                              that the WAL is in pg_wal in the data directory.
+                            properties:
+                              claimName:
+                                description: claimName is the PersistentVolumeClaim
+                                  in the namespace of the Migration.
+                                maxLength: 253
+                                minLength: 1
+                                type: string
+                              directory:
+                                description: |-
+                                  directory is the PostgreSQL directory in the volume, relative to the root of
+                                  the volume, for example pg17 or pg17_wal. The copy reads and writes no file outside it.
+                                maxLength: 255
+                                minLength: 1
+                                pattern: ^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$
+                                type: string
+                            required:
+                            - claimName
+                            - directory
+                            type: object
+                        required:
+                        - pgdata
+                        type: object
+                        x-kubernetes-validations:
+                        - message: pgdata and pgwal must not name the same directory
+                            of one claim, or one inside the other
+                          rule: '!has(self.pgwal) || self.pgwal.claimName != self.pgdata.claimName
+                            || (self.pgwal.directory != self.pgdata.directory && !self.pgwal.directory.startsWith(self.pgdata.directory
+                            + ''/'') && !self.pgdata.directory.startsWith(self.pgwal.directory
+                            + ''/''))'
+                      walFiles:
+                        description: |-
+                          walFiles selects what a sender takes from the WAL directory. required, the same as unset, takes the
+                          segment files from the REDO segment of the latest checkpoint up and the history files. all takes the whole directory.
+                        enum:
+                        - required
+                        - all
+                        type: string
                     type: object
                   peerFacts:
                     additionalProperties:
@@ -2996,6 +3040,10 @@ spec:
                       claim is the claim this run wrote on the cluster object, empty before
                       the claim and after the release.
                     type: string
+                  clusterState:
+                    description: 'clusterState is the cluster state that the sender
+                      read: "shut down" or "shut down in recovery".'
+                    type: string
                   facts:
                     additionalProperties:
                       type: string
@@ -3074,6 +3122,10 @@ spec:
                     type: string
                   step:
                     description: step is the step of the procedure the run is in.
+                    type: string
+                  systemIdentifier:
+                    description: systemIdentifier is the database system identifier
+                      that the sender read from global/pg_control.
                     type: string
                   takeover:
                     description: takeover records the address takeover of a listening
@@ -4162,22 +4214,13 @@ spec:
                     description: manual names the volumes for platform manual. Immutable.
                     properties:
                       exclude:
-                        description: exclude drops the entries a "root:glob" pattern
-                          matches, and all below them.
-                        items:
-                          maxLength: 512
-                          minLength: 1
-                          type: string
-                        maxItems: 64
-                        type: array
-                        x-kubernetes-list-type: atomic
-                      hold:
                         description: |-
-                          hold names files as "root:path" that the target moves into place last,
-                          when the copy is verified.
+                          exclude drops from the copy of a sender the entries a "volume:glob" pattern matches, and all below them.
+                          volume is pgdata or pgwal, and the glob is relative to the directory of that volume.
                         items:
                           maxLength: 512
                           minLength: 1
+                          pattern: ^(pgdata|pgwal):.+$
                           type: string
                         maxItems: 64
                         type: array
@@ -4196,35 +4239,62 @@ spec:
                               pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                               type: string
                             volumes:
-                              description: volumes are the volumes of this instance,
-                                with the root names of the sender.
-                              items:
-                                description: ProxyVolume is one volume of a database
-                                  instance.
-                                properties:
-                                  claimName:
-                                    description: claimName is the PersistentVolumeClaim
-                                      in the namespace of the Migration.
-                                    maxLength: 253
-                                    minLength: 1
-                                    type: string
-                                  name:
-                                    description: |-
-                                      name is the root name both sides use for this volume, for example pgdata.
-                                      The helper mounts the volume at /roots/<name>.
-                                    maxLength: 63
-                                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
-                                    type: string
-                                required:
-                                - claimName
-                                - name
-                                type: object
-                              maxItems: 16
-                              minItems: 1
-                              type: array
-                              x-kubernetes-list-map-keys:
-                              - name
-                              x-kubernetes-list-type: map
+                              description: volumes are the volumes of this instance.
+                              properties:
+                                pgdata:
+                                  description: pgdata holds the data directory.
+                                  properties:
+                                    claimName:
+                                      description: claimName is the PersistentVolumeClaim
+                                        in the namespace of the Migration.
+                                      maxLength: 253
+                                      minLength: 1
+                                      type: string
+                                    directory:
+                                      description: |-
+                                        directory is the PostgreSQL directory in the volume, relative to the root of
+                                        the volume, for example pg17 or pg17_wal. The copy reads and writes no file outside it.
+                                      maxLength: 255
+                                      minLength: 1
+                                      pattern: ^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$
+                                      type: string
+                                  required:
+                                  - claimName
+                                  - directory
+                                  type: object
+                                pgwal:
+                                  description: pgwal holds the WAL directory. Unset
+                                    means that the WAL is in pg_wal in the data directory.
+                                  properties:
+                                    claimName:
+                                      description: claimName is the PersistentVolumeClaim
+                                        in the namespace of the Migration.
+                                      maxLength: 253
+                                      minLength: 1
+                                      type: string
+                                    directory:
+                                      description: |-
+                                        directory is the PostgreSQL directory in the volume, relative to the root of
+                                        the volume, for example pg17 or pg17_wal. The copy reads and writes no file outside it.
+                                      maxLength: 255
+                                      minLength: 1
+                                      pattern: ^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$
+                                      type: string
+                                  required:
+                                  - claimName
+                                  - directory
+                                  type: object
+                              required:
+                              - pgdata
+                              type: object
+                              x-kubernetes-validations:
+                              - message: pgdata and pgwal must not name the same directory
+                                  of one claim, or one inside the other
+                                rule: '!has(self.pgwal) || self.pgwal.claimName !=
+                                  self.pgdata.claimName || (self.pgwal.directory !=
+                                  self.pgdata.directory && !self.pgwal.directory.startsWith(self.pgdata.directory
+                                  + ''/'') && !self.pgdata.directory.startsWith(self.pgwal.directory
+                                  + ''/''))'
                           required:
                           - name
                           - volumes
@@ -4235,44 +4305,70 @@ spec:
                         x-kubernetes-list-map-keys:
                         - name
                         x-kubernetes-list-type: map
-                      only:
-                        description: only keeps, in a root that has a "root:glob"
-                          pattern here, the files a pattern matches.
-                        items:
-                          maxLength: 512
-                          minLength: 1
-                          type: string
-                        maxItems: 64
-                        type: array
-                        x-kubernetes-list-type: atomic
                       volumes:
                         description: volumes are the volumes a sender reads.
-                        items:
-                          description: ProxyVolume is one volume of a database instance.
-                          properties:
-                            claimName:
-                              description: claimName is the PersistentVolumeClaim
-                                in the namespace of the Migration.
-                              maxLength: 253
-                              minLength: 1
-                              type: string
-                            name:
-                              description: |-
-                                name is the root name both sides use for this volume, for example pgdata.
-                                The helper mounts the volume at /roots/<name>.
-                              maxLength: 63
-                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
-                              type: string
-                          required:
-                          - claimName
-                          - name
-                          type: object
-                        maxItems: 16
-                        minItems: 1
-                        type: array
-                        x-kubernetes-list-map-keys:
-                        - name
-                        x-kubernetes-list-type: map
+                        properties:
+                          pgdata:
+                            description: pgdata holds the data directory.
+                            properties:
+                              claimName:
+                                description: claimName is the PersistentVolumeClaim
+                                  in the namespace of the Migration.
+                                maxLength: 253
+                                minLength: 1
+                                type: string
+                              directory:
+                                description: |-
+                                  directory is the PostgreSQL directory in the volume, relative to the root of
+                                  the volume, for example pg17 or pg17_wal. The copy reads and writes no file outside it.
+                                maxLength: 255
+                                minLength: 1
+                                pattern: ^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$
+                                type: string
+                            required:
+                            - claimName
+                            - directory
+                            type: object
+                          pgwal:
+                            description: pgwal holds the WAL directory. Unset means
+                              that the WAL is in pg_wal in the data directory.
+                            properties:
+                              claimName:
+                                description: claimName is the PersistentVolumeClaim
+                                  in the namespace of the Migration.
+                                maxLength: 253
+                                minLength: 1
+                                type: string
+                              directory:
+                                description: |-
+                                  directory is the PostgreSQL directory in the volume, relative to the root of
+                                  the volume, for example pg17 or pg17_wal. The copy reads and writes no file outside it.
+                                maxLength: 255
+                                minLength: 1
+                                pattern: ^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$
+                                type: string
+                            required:
+                            - claimName
+                            - directory
+                            type: object
+                        required:
+                        - pgdata
+                        type: object
+                        x-kubernetes-validations:
+                        - message: pgdata and pgwal must not name the same directory
+                            of one claim, or one inside the other
+                          rule: '!has(self.pgwal) || self.pgwal.claimName != self.pgdata.claimName
+                            || (self.pgwal.directory != self.pgdata.directory && !self.pgwal.directory.startsWith(self.pgdata.directory
+                            + ''/'') && !self.pgdata.directory.startsWith(self.pgwal.directory
+                            + ''/''))'
+                      walFiles:
+                        description: |-
+                          walFiles selects what a sender takes from the WAL directory. required, the same as unset, takes the
+                          segment files from the REDO segment of the latest checkpoint up and the history files. all takes the whole directory.
+                        enum:
+                        - required
+                        - all
+                        type: string
                     type: object
                   peerFacts:
                     additionalProperties:
@@ -6449,6 +6545,10 @@ spec:
                       claim is the claim this run wrote on the cluster object, empty before
                       the claim and after the release.
                     type: string
+                  clusterState:
+                    description: 'clusterState is the cluster state that the sender
+                      read: "shut down" or "shut down in recovery".'
+                    type: string
                   facts:
                     additionalProperties:
                       type: string
@@ -6527,6 +6627,10 @@ spec:
                     type: string
                   step:
                     description: step is the step of the procedure the run is in.
+                    type: string
+                  systemIdentifier:
+                    description: systemIdentifier is the database system identifier
+                      that the sender read from global/pg_control.
                     type: string
                   takeover:
                     description: takeover records the address takeover of a listening
