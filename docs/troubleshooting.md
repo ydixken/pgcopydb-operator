@@ -1263,6 +1263,14 @@ The relay Migration shows `PeersConnected` with the status `False` and the reaso
 The relay pairs a channel only when the two sides are present with the same session and the same relay key.
 The Jobs connect again for 24 hours, and then they fail.
 
+A side that waits for its peer sends no heartbeat, because the relay did not pair its connections.
+A load balancer between that side and the relay closes these connections after its idle timeout.
+A Job with `link.mode: dial` then connects again, and `attempt` in its progress lines increases.
+The send Job writes a line with the step `connect` for each attempt.
+The receive Job writes no line while it waits, and its first line can show an `attempt` larger than 1.
+This increase is not a fault of the copy.
+For a verification that starts again and again, see [The attempt number increases during the step `verify`](#the-attempt-number-increases-during-the-step-verify).
+
 Compare the state of the copy with these points:
 
 - The three Migrations exist, and `spec.proxy.session.id` is the same on each.
@@ -1300,6 +1308,11 @@ The time between two attempts is approximately the idle timeout of a load balanc
 ```sh
 kubectl logs job/<name>-proxy-receive --tail=5
 ```
+
+`attempt` also increases while a side with `link.mode: dial` waits for its peer behind a load balancer.
+In that case, the progress lines of the send Job have the step `connect`, and the receive Job writes no progress line.
+The copy has no fault.
+See [A proxy copy waits for its peer](#a-proxy-copy-waits-for-its-peer).
 
 A load balancer closes a connection when no byte goes through it for its idle timeout.
 While the writers verify the copy, the sender and the receiver have no data to send.
