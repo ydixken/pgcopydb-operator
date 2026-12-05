@@ -51,9 +51,17 @@ Codecov rejects tokenless uploads even from public repositories, so without the 
 The coverage total is printed in the job summary either way.
 `codecov.yml` excludes the `zz_generated*.go` files controller-gen writes, so the Codecov number reflects hand-written code.
 
+## Build a manager image from a branch
+
+1. Open **Actions** in the upstream repository and select [Build branch manager image](.github/workflows/branch-image.yml).
+2. Select **Run workflow**, choose the branch to build and start the run.
+   The job runs on a GitHub-hosted runner and builds `linux/amd64` and `linux/arm64` from the commit selected at dispatch.
+3. Find the published manager at `ghcr.io/ydixken/pgcopydb-operator:dev-<full-commit-sha>`.
+   To pin the exact build, use the manifest digest from the build output as `ghcr.io/ydixken/pgcopydb-operator@sha256:<digest>`.
+
 ## Self-hosted runners
 
-Two runner scale sets serve this repository, both backed by Actions Runner Controller on the dev cluster, and between them they run every job.
+Actions Runner Controller manages two runner scale sets for this repository on the dev cluster.
 The scale sets, their GitHub App credentials and their Helm values are declared outside this repository (see private ops notes); nothing here configures them beyond the `runs-on:` label.
 
 `github-runner-pgcopydb-operator` runs builds, publication, and base CI.
@@ -83,7 +91,7 @@ The e2e job backs the first rule with a control GitHub enforces.
 Its `environment: e2e-cluster` carries a deployment branch and tag policy that permits `main` and `v*` and nothing else, evaluated before the job is dispatched.
 A fork pull request runs at `refs/pull/N/merge`, matches neither, and never reaches a machine that can talk to the cluster.
 
-`pgcopydb-builder.yml` is the one workflow that targets a hosted runner unconditionally.
+`pgcopydb-builder.yml` uses GitHub-hosted runners.
 It compiles pgcopydb from C source for both architectures, and building arm64 on the cluster runner means QEMU, which dominated that job ([measured](docs/research/measurements.md#qemu-emulation-was-the-whole-cost-of-the-builder-image)).
 A layer cache does not help either, because the things that rebuild it at all (a new pgcopydb commit, a Renovate bump of the debian digest) invalidate that layer by definition.
 Each architecture is built on a machine of that architecture instead, pushed by digest, and joined into one tag by `docker buildx imagetools create`.
@@ -108,7 +116,7 @@ No job on our runners runs `actions/setup-go`.
 The image carries Go, and `GOTOOLCHAIN` is left at its default so a `go.mod` that has moved ahead of the image fetches the toolchain it asks for rather than failing.
 Pinning it to `local` deadlocks: the image rebuilds only once a bump is on `main`, so the pull request making the bump would be red with no way through, and a push to main races its own rebuild.
 
-`setup-helm`, `setup-python` and `setup-go` survive in [ci.yml](.github/workflows/ci.yml) alone, gated on `github.event.pull_request.head.repo.fork`, because that is the one workflow whose jobs can land on a hosted runner, and `ubuntu-latest` has neither Helm nor a guaranteed Python.
+The fork jobs in [ci.yml](.github/workflows/ci.yml) install Helm, Python and Go on their GitHub-hosted runner with `setup-helm`, `setup-python` and `setup-go`.
 The hosted runner's Go can lag `go.mod`, and `GOTOOLCHAIN` does not cover the lint job: `go install pkg@version` builds golangci-lint with the local Go, and golangci-lint refuses a module newer than its own Go.
 Ubuntu 26.04 ships uutils coreutils by default, so the test job switches a hosted runner to GNU coreutils, which the script tests need for `timeout` and the runner image already has.
 
