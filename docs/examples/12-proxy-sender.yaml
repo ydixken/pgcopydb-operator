@@ -1,9 +1,11 @@
 # Proxy mode, sender role.
-# The sender reads the volumes of the stopped source database and sends every file through the relay.
+# The sender reads the data directory and the WAL directory of the stopped source database.
+# It sends the files through the relay.
 # Create this Migration last, after the relay and the receiver.
 # The operator mounts the volumes read-only and stops no database.
-# Stop the source database first.
-# Also check that no pod mounts the claim.
+# Stop the source database first, with a clean shutdown.
+# The sender reads global/pg_control and refuses a database that is not shut down.
+# Also check that no pod mounts the claims.
 # Proxy mode is experimental.
 # For details, see docs/operations/proxy-migration-runbook.md.
 apiVersion: pgcopydb-operator.io/v1beta1
@@ -29,6 +31,12 @@ spec:
       chunkSize: 64Mi
     manual:
       volumes:
-        - {name: pgdata, claimName: billing-source-data}  # the root name and the claim
+        # directory is the PostgreSQL directory in the volume: the sender reads no file outside it
+        pgdata: {claimName: billing-source-data, directory: pg17}
+        # remove pgwal when the WAL is in pg_wal in the data directory
+        pgwal: {claimName: billing-source-wal, directory: pg17_wal}
+      # The default of walFiles is required: the WAL segments from the REDO segment of the last checkpoint, and the history files.
+      # walFiles: all  # this sends the full WAL directory
       exclude:
-        - "pgdata:lost+found"  # a root:glob pattern: it excludes the entry and all entries below it
+        # a volume:glob pattern, relative to the directory: it excludes the entry and all entries below it
+        - "pgdata:postmaster.opts"

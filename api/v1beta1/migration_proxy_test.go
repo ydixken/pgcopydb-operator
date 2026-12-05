@@ -19,6 +19,7 @@ package v1beta1_test
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -402,6 +403,34 @@ func TestProxyRemovedFieldsAreUnknown(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The examples are what a reader copies: each one must pass admission, with no field that the schema lacks.
+func TestProxyExamples(t *testing.T) {
+	files, err := filepath.Glob("../../docs/examples/*-proxy-*.yaml")
+	if err != nil || len(files) != 3 {
+		t.Fatalf("proxy examples = %v, %v, want 3 files", files, err)
+	}
+	schema := specSchemas(t)["v1beta1"]
+	for _, file := range files {
+		t.Run(filepath.Base(file), func(t *testing.T) {
+			raw, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var obj struct {
+				Spec map[string]any `json:"spec"`
+			}
+			if err := yaml.Unmarshal(raw, &obj); err != nil {
+				t.Fatal(err)
+			}
+			checkVerdict(t, schema.validate(t, obj.Spec, nil), "")
+			if unknown := pruning.PruneWithOptions(obj.Spec, schema.structural, false,
+				structuralschema.UnknownFieldPathOptions{TrackUnknownFieldPaths: true}); len(unknown) != 0 {
+				t.Errorf("unknown fields: %q", unknown)
+			}
+		})
 	}
 }
 
