@@ -67,6 +67,19 @@ var _ = Describe("Proxy mode on a managed platform, what a session must never do
 		Fail(fmt.Sprintf("%s did not reach step %s: it is in %q", name, step, proxyStep(ctx, name)))
 		return nil
 	}
+	// remove deletes a Migration and runs its release.
+	remove := func(r *MigrationReconciler, name string) {
+		GinkgoHelper()
+		m := &v1beta1.Migration{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNS}, m)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, m)).To(Succeed())
+		for range 3 {
+			if once(r, name) == nil {
+				return
+			}
+		}
+		Fail(name + " is not gone after its release")
+	}
 	approved := func(name, role string) *v1beta1.Migration {
 		m := managedProxyMigration(name, role)
 		a := &m.Spec.Proxy.Approvals
@@ -134,6 +147,84 @@ var _ = Describe("Proxy mode on a managed platform, what a session must never do
 		Expect(k8sClient.Delete(ctx, writer, client.GracePeriodSeconds(0))).To(Succeed())
 		until(r, next.Name, proxyStepWaitHealthy)
 		Expect(f.calls).To(ContainElement("Start@start-target"), "the run goes on when the pod is gone")
+	})
+
+	Describe("the release of what a session took", func() {
+		released := func(f *fakePlatform) bool { return strings.Contains(strings.Join(f.calls, " "), "Release(") }
+
+		It("runs when the only other Migration of the session ended before it took the finalizer", func() {
+			failed := approved("sf-sib-a", v1beta1.ProxyRoleSender)
+			create(failed)
+			f := newFakePlatform("PostgresCluster")
+			r := managedReconciler(f)
+			until(r, failed.Name, proxyStepCopy)
+			Expect(f.calls).To(Equal([]string{callCheck, callStopSource}), "the source instance is stopped")
+
+			// The Migration that should resume: its name is too long, so it ends with InvalidSpec before any step.
+			next := sibling("sf-sib-"+strings.Repeat("b", 50), failed)
+			create(next)
+			got := once(r, next.Name)
+			expectRejected(got, reasonInvalidSpec, true)
+			Expect(got.Finalizers).To(BeEmpty())
+
+			// The order for a sender in replica mode: the new one first, then the failed one goes.
+			remove(r, failed.Name)
+			Expect(released(f)).To(BeTrue(), "the only other Migration of the session never releases: the replica stays at zero. calls: %v", f.calls)
+		})
+
+		It("is handed to a sibling that did not run its first pass, with the finalizer", func() {
+			failed := approved("sf-hand-a", v1beta1.ProxyRoleSender)
+			create(failed)
+			f := newFakePlatform("PostgresCluster")
+			r := managedReconciler(f)
+			until(r, failed.Name, proxyStepCopy)
+
+			next := sibling("sf-hand-b", failed)
+			create(next)
+			remove(r, failed.Name)
+			Expect(released(f)).To(BeFalse(), "the sibling goes on with the stopped source")
+			got := &v1beta1.Migration{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(next), got)).To(Succeed())
+			Expect(got.Finalizers).To(ContainElement(proxyReleaseFinalizer), "a sibling without the finalizer releases nothing when it goes")
+
+			// The sibling is deleted before its first pass. Nobody else is left to give the source back.
+			remove(r, next.Name)
+			Expect(released(f)).To(BeTrue(), "no Migration of the session is left and Release never ran. calls: %v", f.calls)
+		})
+
+		It("is kept back only by a Migration whose own release gives back as much", func() {
+			losses := []string{"the commits after the stop of the replica are missing"}
+			replica := approved("sf-mode-a", v1beta1.ProxyRoleSender)
+			replica.Spec.Proxy.SourceInstance = v1beta1.ProxySourceReplica
+			create(replica)
+			f := newFakePlatform("PostgresCluster")
+			f.losses = losses
+			r := managedReconciler(f)
+			until(r, replica.Name, proxyStepCopy)
+
+			// A sender in primary mode cannot give a stopped replica back: its release only removes the claim.
+			primary := sibling("sf-mode-b", replica)
+			primary.Spec.Proxy.SourceInstance = v1beta1.ProxySourcePrimary
+			create(primary)
+			remove(r, replica.Name)
+			Expect(released(f)).To(BeTrue(), "the replica stays at zero and the cluster stays paused. calls: %v", f.calls)
+
+			// The other way round the sender in replica mode stands in: a release of the one in primary
+			// mode would take the claim away, and the replica mode lifts its pause only with the claim.
+			held := approved("sf-mode-c", v1beta1.ProxyRoleSender)
+			held.Spec.Proxy.SourceInstance = v1beta1.ProxySourceReplica
+			create(held)
+			f = newFakePlatform("PostgresCluster")
+			f.losses = losses
+			r = managedReconciler(f)
+			until(r, held.Name, proxyStepCopy)
+			waiting := sibling("sf-mode-d", held)
+			waiting.Spec.Proxy.SourceInstance = ""
+			create(waiting)
+			until(r, waiting.Name, proxyStepStopSource)
+			remove(r, waiting.Name)
+			Expect(released(f)).To(BeFalse(), "the sender in replica mode still needs the claim. calls: %v", f.calls)
+		})
 	})
 
 	It("runs no step of its own while another session holds the claim of the cluster object", func() {

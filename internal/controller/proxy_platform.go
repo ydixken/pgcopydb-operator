@@ -945,22 +945,46 @@ func (r *MigrationReconciler) releaseProxyCluster(ctx context.Context, m *v1beta
 	return wait, err
 }
 
-// proxySibling returns the name of another Migration that runs the same role
-// of the same session on the same cluster object, or "".
+// proxySibling returns the name of another Migration that goes on with what
+// this one took, or "": the same role and session on the same cluster object.
+// It carries the finalizer when this returns, so its own deletion releases the cluster.
 func (r *MigrationReconciler) proxySibling(ctx context.Context, m *v1beta1.Migration) (string, error) {
 	list := &v1beta1.MigrationList{}
 	if err := r.uncached().List(ctx, list, client.InNamespace(m.Namespace)); err != nil {
 		return "", err
 	}
 	p := m.Spec.Proxy
-	for _, other := range list.Items {
+	replica := func(p *v1beta1.ProxySpec) bool { return p.SourceInstance == v1beta1.ProxySourceReplica }
+	for i := range list.Items {
+		other := &list.Items[i]
 		o := other.Spec.Proxy
 		if other.UID == m.UID || !other.DeletionTimestamp.IsZero() || o == nil || o.ClusterRef == nil || p.ClusterRef == nil {
 			continue
 		}
-		if o.Role == p.Role && o.Session.ID == p.Session.ID && o.Platform == p.Platform && o.ClusterRef.Name == p.ClusterRef.Name {
+		if o.Role != p.Role || o.Session.ID != p.Session.ID || o.Platform != p.Platform || o.ClusterRef.Name != p.ClusterRef.Name {
+			continue
+		}
+		// The release of a sender in primary mode only removes the claim: it cannot give back the replica and the pause of this one.
+		if replica(p) && !replica(o) {
+			continue
+		}
+		if controllerutil.ContainsFinalizer(other, proxyReleaseFinalizer) {
 			return other.Name, nil
 		}
+		// Without the finalizer its deletion releases nothing. One that failed never takes it, and one
+		// that the proxy path does not run never gives it back.
+		engine, err := backendFor(other)
+		if meta.IsStatusConditionTrue(other.Status.Conditions, v1beta1.ConditionFailed) ||
+			err != nil || engine != v1beta1.MigrationEnginePGCopyDB || other.Spec.Clone.Mode != v1beta1.CloneModeProxy {
+			continue
+		}
+		// It did not finish its first step. It gets the finalizer here, because it can be deleted before it does.
+		before := other.DeepCopy()
+		controllerutil.AddFinalizer(other, proxyReleaseFinalizer)
+		if err := r.Patch(ctx, other, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+			return "", err
+		}
+		return other.Name, nil
 	}
 	return "", nil
 }

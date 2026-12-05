@@ -175,7 +175,8 @@ Set the source to read-write immediately after the sender is `Completed`, becaus
 - To continue the copy, create a new Migration with a new name, the same `session.id` and the two approvals.
   Create the new Migration first, and then delete the failed Migration.
   The new Migration finds the stopped replica of its session and does not stop a replica again.
-- If you delete a sender and no other sender of that session exists, the operator gives the replica back.
+- If you delete a sender and no other sender of that session with `sourceInstance: replica` exists, the operator gives the replica back.
+  A sender that failed in its step `validate` does not count.
   The replica starts and changes its files, and the target then refuses the remaining part of that copy.
 - If the kubelet stopped the replica with force, its data directory has the state `in archive recovery`, and the send Job refuses it.
   Delete the failed sender without a new one.
