@@ -122,11 +122,12 @@ func fullMigration() *Migration {
 				HoldSnapshot:                true,
 			},
 			Proxy: &ProxySpec{
-				Role:       ProxyRoleReceiver,
-				Session:    ProxySession{ID: "move-01", SecretRef: ProxyLocalRef{Name: "proxy-move-01"}},
-				Platform:   ProxyPlatformManual,
-				ClusterRef: &ProxyLocalRef{Name: "db"},
-				RunAsUser:  &runAsUser,
+				Role:           ProxyRoleReceiver,
+				Session:        ProxySession{ID: "move-01", SecretRef: ProxyLocalRef{Name: "proxy-move-01"}},
+				Platform:       ProxyPlatformManual,
+				ClusterRef:     &ProxyLocalRef{Name: "db"},
+				SourceInstance: ProxySourceReplica,
+				RunAsUser:      &runAsUser,
 				Link: &ProxyLink{
 					Mode: ProxyLinkListen, Address: "relay.example:5432",
 					Takeover: &ProxyTakeover{Service: "db-ha"},
@@ -136,7 +137,7 @@ func fullMigration() *Migration {
 					},
 				},
 				Transfer:  ProxyTransfer{Channels: 8, ChunkSize: &chunk},
-				Approvals: ProxyApprovals{Downtime: "t1", StopTarget: "t2", DataLoss: "t3"},
+				Approvals: ProxyApprovals{Downtime: "t1", ReplicaLoss: "t4", StopTarget: "t2", DataLoss: "t3"},
 				PostCopy:  ProxyPostCopy{RecreateStanza: true, FullBackup: true},
 				PeerFacts: map[string]string{"systemIdentifier": "1"},
 				Peers: &ProxyPeers{

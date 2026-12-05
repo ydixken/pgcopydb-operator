@@ -1,7 +1,8 @@
 # Examples
 
 Every example is a complete resource that applies as-is after you swap in your hosts and Secrets.
-The three proxy examples belong to one copy, and the [migration runbook](operations/proxy-migration-runbook.md) gives their sequence.
+The proxy examples 11 to 13 belong to one copy on the platform `manual`, and the [migration runbook](operations/proxy-migration-runbook.md) gives their sequence.
+The proxy examples 14 to 16 are the sender and the receiver for the platforms that stop and start the databases.
 
 | Example | Shows | Start here when |
 |---|---|---|
@@ -18,6 +19,9 @@ The three proxy examples belong to one copy, and the [migration runbook](operati
 | [11-proxy-relay](examples/11-proxy-relay.yaml) | Proxy mode, the relay Migration of a session | You copy the files of a stopped database (experimental) |
 | [12-proxy-sender](examples/12-proxy-sender.yaml) | Proxy mode, the sender that reads the source volumes | You have the relay Migration and the receiver of the session |
 | [13-proxy-receiver](examples/13-proxy-receiver.yaml) | Proxy mode, the receiver with one writer for each instance | You have the relay Migration of the session |
+| [14-proxy-sender-crunchy](examples/14-proxy-sender-crunchy.yaml) | Proxy mode, a sender that stops a Crunchy PGO cluster and copies its primary | The source is a `PostgresCluster` of Crunchy PGO (experimental) |
+| [15-proxy-sender-crunchy-replica](examples/15-proxy-sender-crunchy-replica.yaml) | Proxy mode, a sender that stops one replica while the primary runs | The source is read-only and must continue to run |
+| [16-proxy-receiver-percona](examples/16-proxy-receiver-percona.yaml) | Proxy mode, a receiver that stops, empties and starts a Percona cluster | The target is a `PerconaPGCluster` that exists already |
 
 Alert rules ship in the Helm chart, not as an example here: set `metrics.prometheusRule.enabled=true` to install them.
 The [monitoring guide](operations/monitoring.md) documents them alongside the metrics and dashboards.

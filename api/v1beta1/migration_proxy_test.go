@@ -51,6 +51,10 @@ const (
 	msgRelayShape        = "role relay requires peers and forbids platform, clusterRef, link and manual"
 	msgPeerShape         = "roles sender and receiver require platform and link and forbid peers"
 	msgManualShape       = "platform manual requires manual, with volumes for a sender and instances for a receiver"
+	msgManagedShape      = "platforms crunchy-pgo and percona-pg require clusterRef and forbid manual"
+	msgSourceInstance    = "sourceInstance requires role sender and platform crunchy-pgo"
+	msgSourceFixed       = "sourceInstance is immutable: create a separate Migration"
+	msgStanzaRequired    = "platform percona-pg requires postCopy.recreateStanza"
 	msgClusterRefFixed   = "clusterRef is immutable"
 	msgManualFixed       = "manual is immutable"
 	msgMinItems          = "should have at least 1 items"
@@ -108,6 +112,25 @@ proxy:
   clusterRef: {name: db}
   link: {mode: listen}
 `
+	managedReceiverSpec = `
+clone: {mode: proxy}
+proxy:
+  role: receiver
+  session: {id: move-01, secretRef: {name: proxy-move-01}}
+  platform: percona-pg
+  clusterRef: {name: db}
+  link: {mode: dial, address: "relay.example:5432"}
+  postCopy: {recreateStanza: true}
+`
+)
+
+// Patches that more than two cases use.
+const (
+	patchClusterRef    = `proxy: {clusterRef: {name: db}}`
+	patchNoClusterRef  = `proxy: {clusterRef: null}`
+	patchManualVolumes = `proxy: {manual: {volumes: {pgdata: {claimName: c, directory: d}}}}`
+	patchSourcePrimary = `proxy: {sourceInstance: primary}`
+	patchSourceReplica = `proxy: {sourceInstance: replica}`
 )
 
 // specOf parses a spec and applies the patches in order, each a JSON merge
@@ -276,9 +299,9 @@ proxy:
 
 		{"relay without peers", relaySpec, `proxy: {peers: null}`, msgRelayShape},
 		{"relay with platform", relaySpec, `proxy: {platform: crunchy-pgo}`, msgRelayShape},
-		{"relay with clusterRef", relaySpec, `proxy: {clusterRef: {name: db}}`, msgRelayShape},
+		{"relay with clusterRef", relaySpec, patchClusterRef, msgRelayShape},
 		{"relay with link", relaySpec, `proxy: {link: {mode: listen}}`, msgRelayShape},
-		{"relay with manual", relaySpec, `proxy: {manual: {volumes: {pgdata: {claimName: c, directory: d}}}}`, msgRelayShape},
+		{"relay with manual", relaySpec, patchManualVolumes, msgRelayShape},
 		{"relay with one peer", relaySpec, `proxy: {peers: {receiver: null}}`, "spec.proxy.peers.receiver: Required value"},
 		{"sender without platform", senderSpec, `proxy: {platform: null, manual: null}`, msgPeerShape},
 		{"sender without link", senderSpec, `proxy: {link: null}`, msgPeerShape},
@@ -336,6 +359,36 @@ proxy:
 		{"walFiles required", senderSpec, `proxy: {manual: {walFiles: required}}`, ""},
 		{"walFiles unknown", senderSpec, `proxy: {manual: {walFiles: some}}`, msgUnsupportedValue},
 		{"receiver with the sender settings", receiverSpec, `proxy: {manual: {exclude: ["pgwal:x"], walFiles: all}}`, ""},
+
+		{"receiver managed", managedReceiverSpec, "", ""},
+		{"managed sender without clusterRef", managedSenderSpec, patchNoClusterRef, msgManagedShape},
+		{"managed sender with manual", managedSenderSpec, patchManualVolumes, msgManagedShape},
+		{"managed receiver without clusterRef", managedReceiverSpec, patchNoClusterRef, msgManagedShape},
+		{"managed receiver with manual", managedReceiverSpec,
+			`proxy: {manual: {instances: [{name: a, volumes: {pgdata: {claimName: c, directory: d}}}]}}`, msgManagedShape},
+		{"manual with clusterRef", senderSpec, patchClusterRef, ""},
+		// The pairings that do not run pass admission: the controller answers them with PlatformUnsupported.
+		{"crunchy-pgo receiver", managedReceiverSpec, `proxy: {platform: crunchy-pgo}`, ""},
+		{"percona-pg sender", managedSenderSpec, `proxy: {platform: percona-pg, postCopy: {recreateStanza: true}}`, ""},
+
+		{"sourceInstance primary", managedSenderSpec, patchSourcePrimary, ""},
+		{"sourceInstance replica, with its approval", managedSenderSpec,
+			`proxy: {sourceInstance: replica, approvals: {downtime: uid, replicaLoss: uid}}`, ""},
+		{"sourceInstance unknown", managedSenderSpec, `proxy: {sourceInstance: standby}`, msgUnsupportedValue},
+		{"sourceInstance on a manual sender", senderSpec, patchSourceReplica, msgSourceInstance},
+		{"sourceInstance on a receiver", managedReceiverSpec, patchSourceReplica, msgSourceInstance},
+		{"sourceInstance on a crunchy-pgo receiver", managedReceiverSpec,
+			`proxy: {platform: crunchy-pgo, sourceInstance: primary}`, msgSourceInstance},
+		{"sourceInstance on a relay", relaySpec, patchSourcePrimary, msgSourceInstance},
+		{"replicaLoss of 129 characters", managedSenderSpec, `proxy: {approvals: {replicaLoss: ` + strings.Repeat("u", 129) + `}}`,
+			"may not be more than 128"},
+
+		{"percona-pg without postCopy", managedReceiverSpec, `proxy: {postCopy: null}`, msgStanzaRequired},
+		{"percona-pg with recreateStanza false", managedReceiverSpec, `proxy: {postCopy: {recreateStanza: false}}`, msgStanzaRequired},
+		{"percona-pg with the full backup only", managedReceiverSpec,
+			`proxy: {postCopy: {recreateStanza: null, fullBackup: true}}`, msgStanzaRequired},
+		{"percona-pg with both post-copy steps", managedReceiverSpec, `proxy: {postCopy: {fullBackup: true}}`, ""},
+		{"manual receiver without postCopy", receiverSpec, "", ""},
 
 		{"unknown role", relaySpec, `proxy: {role: writer}`, msgUnsupportedValue},
 		{"unknown platform", senderSpec, `proxy: {platform: cnpg}`, msgUnsupportedValue},
@@ -409,8 +462,8 @@ func TestProxyRemovedFieldsAreUnknown(t *testing.T) {
 // The examples are what a reader copies: each one must pass admission, with no field that the schema lacks.
 func TestProxyExamples(t *testing.T) {
 	files, err := filepath.Glob("../../docs/examples/*-proxy-*.yaml")
-	if err != nil || len(files) != 3 {
-		t.Fatalf("proxy examples = %v, %v, want 3 files", files, err)
+	if err != nil || len(files) != 6 {
+		t.Fatalf("proxy examples = %v, %v, want 6 files", files, err)
 	}
 	schema := specSchemas(t)["v1beta1"]
 	for _, file := range files {
@@ -445,6 +498,10 @@ func TestProxyDefaults(t *testing.T) {
 			}
 			if got := proxy["transfer"].(map[string]any)["channels"]; got != int64(4) {
 				t.Errorf("transfer.channels = %v, want 4", got)
+			}
+			// A default would appear on relay and receiver objects, where the field is forbidden.
+			if _, ok := proxy["sourceInstance"]; ok {
+				t.Error("defaulting created proxy.sourceInstance")
 			}
 			// No schema default may create source, target or proxy: the rules read their presence.
 			legacy := specOf(t, pgcopydbSpec)
@@ -490,8 +547,8 @@ proxy:
 		{"platform", managedSenderSpec, `proxy: {platform: percona-pg}`, "", "platform is immutable"},
 		{"platform to manual", managedSenderSpec, "", senderSpec, "platform is immutable"},
 		{"clusterRef", managedSenderSpec, `proxy: {clusterRef: {name: db-2}}`, "", msgClusterRefFixed},
-		{"clusterRef removed", managedSenderSpec, `proxy: {clusterRef: null}`, "", msgClusterRefFixed},
-		{"clusterRef added", senderSpec, `proxy: {clusterRef: {name: db}}`, "", msgClusterRefFixed},
+		{"clusterRef removed", managedSenderSpec, patchNoClusterRef, "", msgClusterRefFixed},
+		{"clusterRef added", senderSpec, patchClusterRef, "", msgClusterRefFixed},
 		{"manual claim", senderSpec, `proxy: {manual: {volumes: {pgdata: {claimName: src-data-2}}}}`, "", msgManualFixed},
 		{"manual directory", senderSpec, `proxy: {manual: {volumes: {pgdata: {directory: pg18}}}}`, "", msgManualFixed},
 		{"manual WAL volume added", senderSpec, `proxy: {manual: {volumes: {pgwal: {claimName: src-wal, directory: pg17_wal}}}}`, "", msgManualFixed},
@@ -499,8 +556,16 @@ proxy:
 			`proxy: {manual: {instances: [{name: a, volumes: {pgdata: {claimName: dst-a-data, directory: pg18}}}]}}`, "", msgManualFixed},
 		{"manual filter added", senderSpec, `proxy: {manual: {exclude: ["pgdata:postmaster.opts"]}}`, "", msgManualFixed},
 		{"manual walFiles added", senderSpec, `proxy: {manual: {walFiles: all}}`, "", msgManualFixed},
-		{"manual added", managedSenderSpec, `proxy: {manual: {volumes: {pgdata: {claimName: c, directory: d}}}}`, "", msgManualFixed},
+		{"manual added", managedSenderSpec, patchManualVolumes, "", msgManualFixed},
 		{"manual removed", senderSpec, `proxy: {manual: null}`, "", msgManualFixed},
+		{"sourceInstance kept while the approvals change", managedSenderSpec + `  sourceInstance: replica` + "\n",
+			`proxy: {approvals: {downtime: uid, replicaLoss: uid}}`, "", ""},
+		{"sourceInstance added", managedSenderSpec, patchSourceReplica, "", msgSourceFixed},
+		{"sourceInstance added as primary", managedSenderSpec, patchSourcePrimary, "", msgSourceFixed},
+		{"sourceInstance changed", managedSenderSpec + `  sourceInstance: replica` + "\n", patchSourcePrimary, "", msgSourceFixed},
+		{"sourceInstance removed", managedSenderSpec + `  sourceInstance: replica` + "\n", `proxy: {sourceInstance: null}`, "", msgSourceFixed},
+		{"postCopy of a percona-pg receiver gets the full backup", managedReceiverSpec, `proxy: {postCopy: {fullBackup: true}}`, "", ""},
+		{"recreateStanza removed from a percona-pg receiver", managedReceiverSpec, `proxy: {postCopy: {recreateStanza: false}}`, "", msgStanzaRequired},
 	}
 	for version, schema := range specSchemas(t) {
 		for _, tc := range cases {
