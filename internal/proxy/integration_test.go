@@ -442,6 +442,8 @@ type rig struct {
 	headHook             func(wire.Progress) // runs inside the head, before it goes on
 	// pace is how long every writer waits before it verifies a chunk, in nanoseconds.
 	pace atomic.Int64
+	// heartbeat is the interval of the sender and of the head. 0 is the default, which no test lives to see.
+	heartbeat time.Duration
 }
 
 // newRig makes a source with a WAL volume and starts the writers. Every second
@@ -551,7 +553,7 @@ func (r *rig) startHead() *task {
 		return receive.Run(ctx, receive.Config{
 			Link: r.headLink, Keys: r.keys.receiver, Session: r.keys.id, Writers: writers,
 			Facts:    map[string]string{"side": "target"},
-			RetryFor: retryFor,
+			RetryFor: retryFor, Heartbeat: r.heartbeat,
 			Progress: func(p wire.Progress) {
 				if r.headHook != nil {
 					r.headHook(p)
@@ -569,7 +571,8 @@ func (r *rig) senderConfig(l link.Link) send.Config {
 		PGDataVolume: r.src.dataVolume, PGDataDirectory: r.src.dataDirectory,
 		PGWALVolume: r.src.walVolume, PGWALDirectory: r.src.walDirectory,
 		AllWAL: r.allWAL, ChunkSize: chunkSize,
-		Facts: map[string]string{"side": "source"},
+		Facts:     map[string]string{"side": "source"},
+		Heartbeat: r.heartbeat,
 	}
 }
 
@@ -879,9 +882,10 @@ func TestChangedFileIsSentAgain(t *testing.T) {
 	sender := r.startSender(r.senderLink, senderEvents.add)
 	r.finish(sender, r.startHead())
 
+	// A verification starts with a report of no verified chunk. More reports can follow it.
 	verifies := 0
 	for _, p := range r.headEvents.list() {
-		if p.Step == stepVerify {
+		if p.Step == stepVerify && p.ChunksDone == 0 {
 			verifies++
 		}
 	}
@@ -1101,7 +1105,8 @@ func TestCLI(t *testing.T) {
 		options string // of send, between the volumes and the chunk size
 	}{
 		"the WAL that a start needs, from a WAL volume": {true, []bool{true, false}, " --accept-state shut-down" + excludes},
-		"the whole WAL directory, from pg_wal":          {false, []bool{true}, " --wal-files all" + excludes},
+		// The operator does not set the heartbeat interval. An owner who runs a helper by hand can.
+		"the whole WAL directory, from pg_wal": {false, []bool{true}, " --wal-files all" + excludes + " --heartbeat-interval 200ms"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			src := newSource(t, tc.source)
@@ -1143,7 +1148,7 @@ func TestCLI(t *testing.T) {
 					append([]string{keysDir, addr}, values...)...)
 				receive, addrs = receive+" --writer %s", append(addrs, addr)
 			}
-			head := run(receive+" --fact side=target --retry-for 2m", addrs...)
+			head := run(receive+" --fact side=target --retry-for 2m --heartbeat-interval 200ms", addrs...)
 			flags, values := volumes(src)
 			sender := run("send --session cli --keys %s --link-mode dial --link-address %s --channels 2"+flags+tc.options+
 				" --chunk-size 32768 --retry-for 2m", append([]string{keysDir, relayAddr}, values...)...)
