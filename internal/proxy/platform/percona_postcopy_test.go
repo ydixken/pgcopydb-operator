@@ -369,3 +369,31 @@ func TestFullBackupDoesNotTakeAnotherObject(t *testing.T) {
 		t.Errorf("writes = %q and %q, want none", bare.spy.writes, target.spy.writes)
 	}
 }
+
+// The backup has no owner, so the one of an earlier copy with the same
+// Migration name is still there. It holds the data from before this copy.
+func TestFullBackupDoesNotTakeTheBackupOfAnotherSession(t *testing.T) {
+	ctx := context.Background()
+	for name, labels := range map[string]string{
+		"an earlier session": `,"labels":{"pgcopydb-operator.io/proxy-session":"rehearsal-00"}`,
+		"no session":         "",
+	} {
+		target, _ := newPostCopyTarget(t, nil, nil)
+		stale := &unstructured.Unstructured{}
+		if err := stale.UnmarshalJSON([]byte(`{"apiVersion":"pgv2.percona.com/v2","kind":"PerconaPGBackup",` +
+			`"metadata":{"name":"` + postCopyBackup + `"` + labels + `},` +
+			`"spec":{"pgCluster":"db","repoName":"repo1","options":["--type=full"]},"status":{"state":"Succeeded"}}`)); err != nil {
+			t.Fatal(err)
+		}
+		stale.SetNamespace(target.p.Cluster.Namespace)
+		apply(t, stale)
+		wait, err := target.p.FullBackup(ctx, postCopyBackup)
+		if wait == nil && err == nil {
+			t.Fatalf("%s: FullBackup is done for session %q with a backup that this session did not make", name, target.p.Session)
+		}
+		wantWait(t, wait, err, postCopyReasonFullBackupFailed, "not the backup of proxy session", testSession, "delete")
+		if len(target.spy.writes) > 0 {
+			t.Errorf("%s: writes = %q, want none", name, target.spy.writes)
+		}
+	}
+}

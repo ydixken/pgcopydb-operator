@@ -242,6 +242,9 @@ The object has no owner, so it stays when you delete the Migration.
   The target runs with the copied data.
   Read the log of the backup Job, and then delete the `PerconaPGBackup`.
   The operator creates it again.
+  The same reason shows a `PerconaPGBackup` with that name from an earlier copy.
+  Its label `pgcopydb-operator.io/proxy-session` does not have the session id of this Migration.
+  Delete it, and the operator creates the backup of this copy.
 
 The Percona operator writes `spec.backups.pgbackrest.manual` into the `PerconaPGCluster` when a backup starts.
 A GitOps tool shows this as drift.

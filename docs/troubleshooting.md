@@ -1615,6 +1615,10 @@ The target runs with the copied data, and `PostCopyDone` is `False`.
       The operator creates it again.
     - An object with that name is the backup of a different cluster.
       Delete that object.
+    - An object with that name does not have the label `pgcopydb-operator.io/proxy-session` with the session id of this Migration.
+      It is the backup of an earlier copy, and it does not contain the copied data.
+      Delete that object.
+      The operator creates it again.
     - The target manifest names no repository in `spec.backups.pgbackrest.repos`.
 - `ExecUnavailable`: the manager cannot run a command in a pod.
 

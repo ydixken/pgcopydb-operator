@@ -317,7 +317,7 @@ A wait has no time limit.
 | `Unfreezing`, `WaitingForLeader`, `WaitingForReplicas`, `IdentifierMismatch` | `TargetStarted` | The target is not healthy with the copied data. |
 | `RepoHostNotReady`, `UpgradingStanza` | `PostCopyDone` | The backup stanza does not accept the copied cluster. |
 | `WaitingForStatus` | `PostCopyDone` | The operator of the target did not apply the roles and the init SQL again. |
-| `BackupRunning`, `FullBackupFailed` | `PostCopyDone` | The full backup runs, it failed, or the operator cannot create it. |
+| `BackupRunning`, `FullBackupFailed` | `PostCopyDone` | The full backup runs, it failed, or the operator cannot create it. An object with its name from a different session is not the backup of this copy. |
 
 `InstanceNotFound` in the condition `CloneCompleted` is a wait of the sender.
 The operator did not find the stopped instance, and it creates no send Job while this is the case.

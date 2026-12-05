@@ -162,6 +162,12 @@ func (p *percona) FullBackup(ctx context.Context, name string) (*Wait, error) {
 		return &Wait{postCopyReasonFullBackupFailed, fmt.Sprintf(
 			"%s is a backup of cluster %q, not of %q: delete or rename it, and the operator then creates its own", ref, owner, p.Cluster.Name)}, nil
 	}
+	// The object stays when its Migration goes, so one of an earlier copy can have this name. It holds the data from before this copy.
+	if session := backup.GetLabels()[postCopyLabelSession]; session != p.Session {
+		return &Wait{postCopyReasonFullBackupFailed, fmt.Sprintf(
+			"%s carries the label %s=%q, so it is not the backup of proxy session %q and the copied data has no backup: "+
+				"delete it, and the operator then creates its own", ref, postCopyLabelSession, session, p.Session)}, nil
+	}
 	switch state, _, _ := unstructured.NestedString(backup.Object, "status", "state"); state {
 	case "Succeeded":
 		return nil, nil
