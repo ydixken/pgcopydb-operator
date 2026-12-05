@@ -233,7 +233,7 @@ var _ = Describe("Proxy receiver on a Percona cluster", func() {
 	}
 
 	It("stops, freezes, starts and releases the target in its steps, with a new manager in every pass", func() {
-		const name, cluster = "pc-run", "pc-run-db"
+		const name, cluster = "pt-run", "pt-run-db"
 		pg := proxyPerconaCluster(ctx, cluster, nil)
 		uid := string(pg.GetUID())
 		create(managedProxyMigration(name, v1beta1.ProxyRoleReceiver))
@@ -385,7 +385,7 @@ var _ = Describe("Proxy receiver on a Percona cluster", func() {
 		Expect(annotations).To(Equal(map[string]string{platform.AnnotationCompleted: testProxySession}))
 
 		By("a second Migration of the completed session stops nothing")
-		again := managedProxyMigration("pc-again", v1beta1.ProxyRoleReceiver)
+		again := managedProxyMigration("pt-again", v1beta1.ProxyRoleReceiver)
 		again.Spec.Proxy.ClusterRef.Name = cluster
 		again.Spec.Proxy.Approvals.StopTarget, again.Spec.Proxy.Approvals.DataLoss = uid, uid
 		create(again)
@@ -397,12 +397,12 @@ var _ = Describe("Proxy receiver on a Percona cluster", func() {
 
 	It("ends before the stop when an instance does not have exactly a data volume and a WAL volume", func() {
 		for name, edit := range map[string]func(*appsv1.StatefulSet){
-			"pc-nowal": func(sts *appsv1.StatefulSet) {
+			"pt-nowal": func(sts *appsv1.StatefulSet) {
 				if strings.HasSuffix(sts.Name, "-b") {
 					sts.Spec.Template.Spec.Volumes = sts.Spec.Template.Spec.Volumes[:1]
 				}
 			},
-			"pc-third": func(sts *appsv1.StatefulSet) {
+			"pt-third": func(sts *appsv1.StatefulSet) {
 				if strings.HasSuffix(sts.Name, "-c") {
 					tablespace := *sts.Spec.Template.Spec.Volumes[0].DeepCopy()
 					tablespace.Name = "tablespace-fast"
@@ -425,7 +425,7 @@ var _ = Describe("Proxy receiver on a Percona cluster", func() {
 	})
 
 	It("waits before the stop while a backup of the target runs", func() {
-		const name, cluster = "pc-backup", "pc-backup-db"
+		const name, cluster = "pt-backup", "pt-backup-db"
 		pg := proxyPerconaCluster(ctx, cluster, nil)
 		backup := &unstructured.Unstructured{}
 		backup.SetAPIVersion("pgv2.percona.com/v2")
@@ -451,7 +451,7 @@ var _ = Describe("Proxy receiver on a Percona cluster", func() {
 	})
 
 	It("keeps the target stopped and frozen when the Migration is deleted, and lets a new one of the session go on", func() {
-		const name, cluster = "pc-del", "pc-del-db"
+		const name, cluster = "pt-del", "pt-del-db"
 		pg := proxyPerconaCluster(ctx, cluster, nil)
 		m := managedProxyMigration(name, v1beta1.ProxyRoleReceiver)
 		m.Spec.Proxy.Approvals.StopTarget = string(pg.GetUID())
@@ -472,7 +472,7 @@ var _ = Describe("Proxy receiver on a Percona cluster", func() {
 		// The new Migration finds the stop and the freeze of its session, claims the cluster, and writes nothing else.
 		pg, _ = proxyPerconaObjects(ctx, cluster)
 		generation := pg.GetGeneration()
-		next := managedProxyMigration("pc-del-next", v1beta1.ProxyRoleReceiver)
+		next := managedProxyMigration("pt-del-next", v1beta1.ProxyRoleReceiver)
 		next.Spec.Proxy.ClusterRef.Name = cluster
 		next.Spec.Proxy.Approvals.StopTarget = string(pg.GetUID())
 		create(next)
