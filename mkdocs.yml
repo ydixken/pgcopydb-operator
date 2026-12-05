@@ -43,6 +43,9 @@ nav:
   - Examples: examples.md
   - Operations:
       - Live migration: operations/live-migration.md
+      - Physical copy (proxy mode): operations/physical-copy.md
+      - Proxy mode operator runbook: operations/proxy-operator-runbook.md
+      - Proxy mode migration runbook: operations/proxy-migration-runbook.md
       - Verification: operations/verification.md
       - Dry run, suspend, retries, deletion: operations/lifecycle.md
       - Monitoring: operations/monitoring.md

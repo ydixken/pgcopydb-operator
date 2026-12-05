@@ -1,0 +1,419 @@
+# Proxy mode: operator runbook
+
+This runbook is for the person who installs and operates the operator for [proxy mode](physical-copy.md).
+The [migration runbook](proxy-migration-runbook.md) is for the person who migrates one database.
+
+> [!important]
+> Proxy mode is experimental.
+> Proxy mode is disabled by default.
+> This release runs only `spec.proxy.platform: manual`.
+> This release has these limits:
+>
+> - It stops no database.
+> - It starts no database.
+> - It does no address takeover.
+> - It has no gates.
+
+The commands on this page use the release name `pgcopydb-operator` and the namespace `pgcopydb-system`.
+If you use a different release name, the names of the objects of the relay also change.
+The session id on this page is `move-01`.
+The names of the three Migrations are those of the [examples](../examples.md).
+
+## Install
+
+A copy needs these three functions of the operator.
+One install can have more than one of these functions:
+
+- The install in the source cluster runs the sender.
+- The install in the target cluster runs the receiver.
+- The install with the relay pairs the sender and the receiver.
+  Put this install where the two clusters can connect to it, or where it can connect to them.
+
+1. Install the operator with the relay.
+
+    ```sh
+    helm upgrade --install pgcopydb-operator oci://ghcr.io/ydixken/pgcopydb-operator/charts/pgcopydb-operator \
+      --namespace pgcopydb-system --create-namespace \
+      --set proxy.enabled=true --set relay.enabled=true --set relay.service.type=LoadBalancer
+    ```
+
+    `relay.enabled` adds the relay.
+    `proxy.enabled` lets the manager of this install register sessions at the relay.
+    The relay needs the two values.
+
+2. Check the objects of the relay.
+
+    ```sh
+    kubectl -n pgcopydb-system get statefulset,service,poddisruptionbudget -l app.kubernetes.io/component=relay
+    kubectl -n pgcopydb-system rollout status statefulset/pgcopydb-operator-relay
+    ```
+
+    The list shows these objects:
+
+    - the StatefulSet `pgcopydb-operator-relay`
+    - two Services
+    - one PodDisruptionBudget
+
+3. Read the address of the relay Service.
+
+    ```sh
+    kubectl -n pgcopydb-system get service pgcopydb-operator-relay
+    ```
+
+    The Service `pgcopydb-operator-relay` is the data port.
+    By default, the data port is `5432`.
+    The senders and the receivers use this address as `spec.proxy.link.address`.
+    These values configure the Service:
+
+    - `relay.service.type`
+    - `relay.service.port`
+    - `relay.service.annotations`
+    - `relay.service.loadBalancerSourceRanges`
+
+4. Install the operator in the source cluster and in the target cluster.
+
+    ```sh
+    helm upgrade --install pgcopydb-operator oci://ghcr.io/ydixken/pgcopydb-operator/charts/pgcopydb-operator \
+      --namespace pgcopydb-system --create-namespace \
+      --set proxy.enabled=true
+    ```
+
+5. Check that proxy mode is enabled in each install.
+
+    ```sh
+    kubectl -n pgcopydb-system get deployment pgcopydb-operator \
+      -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="PGCOPYDB_PROXY_MODE")].value}'
+    ```
+
+    The command prints `enabled`.
+
+> [!warning]
+> Do not make the Service `pgcopydb-operator-relay-admin` available outside the cluster.
+> This Service is the admin endpoint of the relay.
+> The manager registers sessions at this endpoint with the admin token from the Secret `pgcopydb-operator-relay-admin`.
+
+The relay pod reads the Secrets of its namespace, because it learns the name of a session Secret only at runtime.
+So keep in that namespace only the Secrets that the relay is permitted to read.
+
+The helper Jobs run `/manager` from the manager image.
+`proxy.image` and `relay.image` select a different image.
+That image must be a manager image.
+
+## Create the session Secrets
+
+Each session has its own key material.
+`manager proxy keygen` creates the key material.
+Each of the three installs gets one part of it.
+
+1. Create the key material on a trusted workstation, from a checkout of the operator at your release.
+
+    ```sh
+    go run ./cmd proxy keygen --session move-01 --out keys
+    ```
+
+    The session id is a DNS label of 32 characters or less.
+    If one of the files that the command writes exists already, the command fails.
+    In the manager image, the same command is `/manager proxy keygen`.
+
+2. Check the result.
+
+    ```sh
+    ls keys/relay keys/sender keys/receiver
+    ```
+
+    `keys/relay` contains `relay.key`.
+    `keys/sender` contains these files:
+
+    - `relay.key`
+    - `ca.crt`
+    - `tls.crt`
+    - `tls.key`
+
+    `keys/receiver` contains those four files, and also `writer.crt` and `writer.key`.
+
+3. In the relay install, create the session Secret of the relay from the directory `keys/relay`.
+   Use the namespace of the operator.
+
+    ```sh
+    kubectl -n pgcopydb-system create secret generic move-01-relay --from-file=keys/relay
+    ```
+
+4. In the source cluster, create the session Secret of the sender from the directory `keys/sender`.
+   Use the namespace of the source volumes.
+
+    ```sh
+    kubectl -n billing create secret generic move-01-sender --from-file=keys/sender
+    ```
+
+5. In the target cluster, create the session Secret of the receiver from the directory `keys/receiver`.
+   Use the namespace of the target volumes.
+
+    ```sh
+    kubectl -n billing create secret generic move-01-receiver --from-file=keys/receiver
+    ```
+
+6. Check the keys of each session Secret.
+   Then delete the local files.
+
+    ```sh
+    kubectl -n billing describe secret move-01-receiver
+    rm -r keys
+    ```
+
+    `describe` lists the key names and their sizes.
+    It does not print the values.
+
+> [!warning]
+> Create a session Secret from each directory only in the cluster of that directory.
+> The relay refuses a relay key directory that contains one or more of these files:
+>
+> - `ca.crt`
+> - `tls.key`
+> - `writer.key`
+>
+> Create the key material shortly before the copy.
+> The certificates are valid for 7 days from the time of `keygen`.
+
+## Observe
+
+This command shows the phase and the `Complete` condition of each Migration:
+
+```sh
+kubectl get migrations --all-namespaces
+```
+
+`status.proxy` contains the progress of one Migration:
+
+```sh
+kubectl -n billing get migration billing-target -o jsonpath='{.status.proxy}'
+```
+
+The operator writes these fields of `status.proxy`:
+
+| Field | Role | Meaning |
+|---|---|---|
+| `sessionID` | all | This field shows the session id of the Migration. |
+| `step` | sender, receiver | This field shows the step of the last progress line. |
+| `bytesTotal`, `bytesDone` | sender, receiver | These fields show the bytes of the copy, and the bytes that every writer acknowledged. |
+| `chunksTotal`, `chunksDone` | sender, receiver | These fields show the chunks of the copy, and the chunks that every writer acknowledged. A chunk is one piece of a file. |
+| `peers` | relay | This field contains `connected` for the sender leg and for the receiver leg. |
+| `bytesDone` | relay | This field shows the bytes that the relay process forwarded to the receiver. |
+| `lastError` | all | This field shows the last error, or the cause if a pod cannot start. |
+
+The steps of a sender are `send` and `verify`.
+A receiver has these steps:
+
+- `ready`
+- `copy`
+- `verify`
+- `attest`
+- `commit`
+- `done`
+
+`status.progress` shows the same bytes, as it does in the other clone modes.
+
+The conditions show the state of the copy:
+
+```sh
+kubectl -n billing describe migration billing-target
+```
+
+| Condition | Status and reason | Meaning |
+|---|---|---|
+| `Validated` | `True`, `SpecValid` | The operator accepted the settings of proxy mode. |
+| `CloneCompleted` | `False`, `CloneRunning` | The Job runs. |
+| `CloneCompleted` | `True`, `CloneSucceeded` | The Job ended without an error. |
+| `Complete` | `True`, `MigrationSucceeded` | The copy is complete on this side. |
+| `Failed` | `True`, `ProxyJobFailed` | A Job failed. The message contains the last line of the log of that Job. |
+| `PeersConnected` | `True`, `Paired` | Only a relay Migration has this condition. The relay pairs the two sides. |
+| `PeersConnected` | `False`, `NotPaired` | Only a relay Migration has this condition. The relay waits for one side or for the two sides. |
+| `PeersConnected` | `Unknown`, `RelayUnreachable` | Only a relay Migration has this condition. The manager cannot connect to the admin endpoint. |
+
+[Conditions and reasons](../reference/conditions.md) lists all reasons.
+
+Each helper Job writes one JSON line of progress at a time to its log.
+An error is the last line of the log.
+The first words of that line are `manager proxy`.
+
+```sh
+kubectl -n billing logs job/billing-source-proxy-send --tail=5
+kubectl -n billing logs job/billing-target-proxy-receive --tail=5
+kubectl -n billing logs job/billing-target-proxy-write-a --tail=5
+```
+
+A progress line has these fields:
+
+- `role`
+- `step`
+- `attempt`
+- `chunksTotal`
+- `chunksDone`
+- `bytesTotal`
+- `bytesDone`
+
+An `attempt` larger than 1 shows that the Job connected again after an interruption.
+
+The relay writes a journal for each session.
+The journal is the file `/meta/<session id>.journal` on the journal volume.
+Each line is JSON with these fields:
+
+- `time`
+- `event`
+- `channel`
+- `bytesToReceiver`
+- `bytesToSender`
+
+`event` is `paired` when the relay pairs a channel.
+`event` is `closed` when that connection ends.
+
+The relay image has no shell, so `kubectl exec` cannot print the file.
+To read the journal, mount the claim `meta-pgcopydb-operator-relay-0` in a pod of your own.
+The relay prints nothing to its log while it operates correctly.
+
+## When a component is lost
+
+Because of the records on the target volumes, every recovery resumes the copy.
+A new Job sends only the chunks that are not in the record of every writer.
+The source must not change between the attempts.
+
+### The relay pod restarts
+
+The StatefulSet starts the pod again.
+The relay reads its registered sessions from the journal volume.
+The relay also reads each relay key from its session Secret again.
+The manager also registers each session again on every pass.
+The send Job and the receive Job connect again, for up to 24 hours after their start.
+No manual step is necessary.
+
+### The manager restarts
+
+The Jobs and the relay continue without the manager.
+The status of the Migrations does not change while the manager does not run.
+No manual step is necessary.
+
+### The pod of the send Job is lost
+
+The Job has `backoffLimit: 0`, so it does not start again.
+The sender Migration gets the phase `Failed` with the reason `ProxyJobFailed`.
+The receive Job waits for a new sender.
+
+1. Delete the sender Migration.
+   Then wait until its Job no longer exists.
+
+    ```sh
+    kubectl -n billing delete migration billing-source
+    kubectl -n billing wait --for=delete job/billing-source-proxy-send --timeout=120s
+    ```
+
+2. Create the sender Migration again, with the same session id and the same session Secret.
+
+    ```sh
+    kubectl apply -f docs/examples/12-proxy-sender.yaml
+    ```
+
+### The pod of the receive Job or of a writer Job is lost
+
+The receiver Migration gets the phase `Failed` with the reason `ProxyJobFailed`.
+The writer Jobs that are not lost continue to run.
+These writer Jobs keep the target volumes mounted.
+The send Job waits for a new receiver.
+
+1. Delete the receiver Migration.
+   Then wait until its Jobs no longer exist.
+
+    ```sh
+    kubectl -n billing delete migration billing-target
+    kubectl -n billing wait --for=delete job -l pgcopydb-operator.io/migration=billing-target --timeout=120s
+    ```
+
+2. Create the receiver Migration again, with these items:
+
+    - the same session id
+    - the same session Secret
+    - the same volumes
+
+    ```sh
+    kubectl apply -f docs/examples/13-proxy-receiver.yaml
+    ```
+
+A Job also fails when an attempt fails later than 24 hours after the start of the Job.
+A Job that waits at the relay for its peer has no time limit.
+In that case, create the Migration of that side again in the same way.
+
+## Abort a copy
+
+To abort a copy, delete the three Migrations of the session.
+
+```sh
+kubectl -n billing delete migration billing-source
+kubectl -n billing delete migration billing-target
+kubectl -n pgcopydb-system delete migration billing-relay
+```
+
+When you delete a sender Migration or a receiver Migration, its Jobs and Services are also deleted.
+When you delete a relay Migration, the manager first deletes the session at the relay.
+So the relay Migration stays while the manager cannot connect to the relay.
+
+These things stay after you abort a copy:
+
+- The source volumes stay without a change.
+- The target volumes stay with the files that the writers wrote, and with the directory `.pgcopydb-proxy`.
+  The target is not a usable database.
+  Before you copy from a changed source, empty the target volumes.
+- The session Secrets stay in the three clusters.
+- The journal of the session stays on the journal volume.
+
+## Upgrade and restart during a copy
+
+- A `helm upgrade` can restart the manager.
+  This restart has no effect on a running copy.
+- A `helm upgrade` that changes the relay pod restarts the relay.
+  This restart interrupts every running copy.
+  Each copy resumes when the relay is ready again.
+- The chart keeps the admin token across an upgrade.
+- A running helper Job keeps the image that it used at its start.
+- The PodDisruptionBudget of the relay permits no eviction.
+  So a node drain waits until you delete the relay pod yourself.
+
+    ```sh
+    kubectl -n pgcopydb-system delete pod pgcopydb-operator-relay-0
+    ```
+
+- A change of `peers` or `transfer.channels` on a relay Migration closes the connections of that session.
+
+> [!caution]
+> Do not set `proxy.enabled` to `false` while a relay Migration exists.
+> A manager without proxy mode does not delete the session at the relay.
+> As a result, that Migration stays when you delete it.
+> Delete the relay Migrations first.
+
+## Cleanup
+
+1. Delete the three Migrations of the session, as in [Abort a copy](#abort-a-copy).
+   Check that no Migration of the session stays.
+
+    ```sh
+    kubectl get migrations --all-namespaces
+    ```
+
+2. Delete the session Secret in each cluster.
+
+    ```sh
+    kubectl -n pgcopydb-system delete secret move-01-relay
+    kubectl -n billing delete secret move-01-sender
+    kubectl -n billing delete secret move-01-receiver
+    ```
+
+3. If no session stays and you do not need the relay, uninstall the relay.
+
+    ```sh
+    helm upgrade pgcopydb-operator oci://ghcr.io/ydixken/pgcopydb-operator/charts/pgcopydb-operator \
+      --namespace pgcopydb-system --reuse-values --set relay.enabled=false
+    ```
+
+4. Delete the journal volume of the relay.
+   Helm does not delete the claim of a StatefulSet.
+
+    ```sh
+    kubectl -n pgcopydb-system delete persistentvolumeclaim meta-pgcopydb-operator-relay-0
+    ```

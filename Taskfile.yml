@@ -30,7 +30,8 @@ tasks:
       - cmd: |-
           if command -v helm >/dev/null; then
             helm lint charts/pgcopydb-operator && ./hack/check-chart-rbac.sh \
-              && ./hack/check-chart-monitoring.sh && ./hack/check-chart-otel.sh
+              && ./hack/check-chart-monitoring.sh && ./hack/check-chart-otel.sh \
+              && ./hack/check-chart-proxy.sh
           else
             echo "lint: no helm, skipping chart lint"
           fi

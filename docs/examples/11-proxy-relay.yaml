@@ -1,0 +1,25 @@
+# Proxy mode, relay role.
+# The relay of the install pairs the sender and the receiver of session move-01.
+# Create this Migration first, in the namespace of the operator install that runs the relay.
+# That install has the chart values proxy.enabled and relay.enabled.
+# This Migration has no Job, and it stays in Cloning until you delete it.
+# Proxy mode is experimental.
+# For details, see docs/operations/proxy-migration-runbook.md.
+apiVersion: pgcopydb-operator.io/v1beta1
+kind: Migration
+metadata:
+  name: billing-relay
+  namespace: pgcopydb-system  # this MUST be the namespace of the operator
+spec:
+  clone:
+    mode: proxy
+  proxy:
+    role: relay
+    session:
+      id: move-01  # the id is the same on the relay, the receiver and the sender
+      secretRef: {name: move-01-relay}  # this Secret contains relay.key and nothing else
+    transfer:
+      channels: 4  # this MUST NOT be less than the channels of the sender
+    peers:
+      sender: {mode: listen}    # listen: the sender dials the relay
+      receiver: {mode: listen}  # dial would need the address of that side

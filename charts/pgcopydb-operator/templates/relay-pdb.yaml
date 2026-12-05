@@ -1,0 +1,15 @@
+{{- if (.Values.relay | default dict).enabled }}
+# An eviction cuts every running copy. A node drain therefore waits until
+# someone deletes the relay pod on purpose.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "pgcopydb-operator.fullname" . }}-relay
+  labels:
+    {{- include "pgcopydb-operator.relayLabels" . | nindent 4 }}
+spec:
+  maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- include "pgcopydb-operator.relaySelectorLabels" . | nindent 6 }}
+{{- end }}

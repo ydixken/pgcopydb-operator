@@ -14,6 +14,8 @@ Where to go:
 - [Installation](installation.md): the Helm chart and the CRD lifecycle.
 - [Configuration](configuration.md): clone tuning, filters, work volume, runner image, credentials.
 - [Live migration](operations/live-migration.md): follow mode, preflight, and the cutover runbook.
+- [Physical copy (proxy mode)](operations/physical-copy.md): an experimental file copy of a stopped database through a relay.
+  The [operator runbook](operations/proxy-operator-runbook.md) and the [migration runbook](operations/proxy-migration-runbook.md) give the steps.
 - [Verification](operations/verification.md): `pgcopydb compare` after completion, and a timed rehearsal while a live migration streams.
 - [Dry run, suspend, retries, deletion](operations/lifecycle.md): how to check a Migration before it runs, and its day-2 lifecycle.
 - [Monitoring](operations/monitoring.md): per-Migration metrics, the bundled Grafana dashboards, and alert rules.

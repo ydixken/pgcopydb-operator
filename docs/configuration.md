@@ -650,3 +650,187 @@ A clone without follow has no waiting commit after the copy, unless you set `clo
 In that case, the ownership handover commits with the setting of the server.
 Either way, check `pg_stat_replication` on the target primary before you switch applications.
 Its standbys must be streaming and caught up.
+
+## Proxy mode
+
+`spec.clone.mode: proxy` copies the data directory of a stopped source database to the volumes of a target database.
+The copy uses a relay, so the source database and the target database do not need a route to each other.
+If the mode is unset or is `pgcopydb`, the operator uses the logical copy that the other sections of this page describe.
+The mode is immutable.
+
+> [!important]
+> Proxy mode is experimental, and it is disabled by default.
+> To enable proxy mode, set the chart value `proxy.enabled`.
+> While proxy mode is disabled, the operator sets `Validated=False` with the reason `UnsupportedMode` on a proxy Migration.
+> The operator also emits one event.
+> The operator creates nothing, and it does not set `Failed`, because a different install of the operator can own the copy.
+
+[Physical copy](operations/physical-copy.md) explains the mode and the limits of this release.
+The [operator runbook](operations/proxy-operator-runbook.md) and the [migration runbook](operations/proxy-migration-runbook.md) give the steps.
+
+One copy has three Migrations that have the same `spec.proxy.session.id`:
+
+- The **sender** is next to the source and reads the volumes of the source.
+- The **receiver** is next to the target and writes the volumes of the target.
+  It has one writer for each instance.
+- The **relay** Migration is in the namespace of the operator install that runs the relay.
+  The relay pairs the sender and the receiver.
+
+```yaml
+spec:
+  clone: {mode: proxy}
+  proxy:
+    role: sender
+    session:
+      id: move-01                        # the same on all three objects
+      secretRef: {name: proxy-move-01}   # the key material of this role
+    platform: manual
+    link: {mode: dial, address: "relay.example:5432"}
+    manual:
+      volumes:
+        - {name: pgdata, claimName: src-data}
+```
+
+```yaml
+spec:
+  clone: {mode: proxy}
+  proxy:
+    role: receiver
+    session: {id: move-01, secretRef: {name: proxy-move-01}}
+    platform: manual
+    link: {mode: dial, address: "relay.example:5432"}
+    manual:
+      instances:
+        - name: a
+          volumes:
+            - {name: pgdata, claimName: dst-a-data}
+```
+
+```yaml
+spec:
+  clone: {mode: proxy}
+  proxy:
+    role: relay
+    session: {id: move-01, secretRef: {name: proxy-move-01}}
+    peers:
+      sender: {mode: listen}             # the sender dials the relay
+      receiver: {mode: listen}
+```
+
+Admission applies these rules:
+
+- Proxy mode requires `spec.proxy` and forbids `source`, `target`, `follow` and `verification`.
+- Without proxy mode, `source` and `target` stay required, and admission forbids `spec.proxy`.
+- `clone.mode`, `role`, `session`, `platform`, `clusterRef` and `manual` are immutable.
+- The role `relay` requires `peers` and forbids `platform`, `clusterRef`, `link` and `manual`.
+- The roles `sender` and `receiver` require `platform` and `link` and forbid `peers`.
+- The platform `manual` requires `manual`, with `volumes` for a sender and `instances` for a receiver.
+
+Every name in `spec.proxy` refers to an object in the namespace of the Migration.
+The fields of `spec.proxy` are:
+
+| Field | Role | Meaning |
+|---|---|---|
+| `role` | all | `relay`, `sender` or `receiver`. |
+| `session.id` | all | The name of the session: a DNS label of 32 characters or less. |
+| `session.secretRef.name` | all | The Secret with the key material of this role. |
+| `platform` | sender, receiver | `crunchy-pgo`, `percona-pg` or `manual`. |
+| `clusterRef.name` | sender, receiver | The object of the platform that describes the database. |
+| `runAsUser` | sender, receiver | The uid of the helper pods. The default is `26`. |
+| `link.mode` | sender, receiver | `listen`: the relay dials this side. `dial`: this side dials the relay. |
+| `link.address` | sender, receiver | With `dial`, the `host:port` of the relay. |
+| `link.service` | sender, receiver | With `listen`, the Service that the operator creates. |
+| `link.takeover.service` | sender, receiver | With `listen`, a Service of the stopped database that this side listens behind. |
+| `transfer.channels` | sender, relay | The number of data channels, 1 to 64. The default is `4`. |
+| `transfer.chunkSize` | sender | The size of one chunk. A chunk is one piece of a file. The default is `64Mi`. |
+| `approvals` | sender, receiver | The tokens `downtime`, `stopTarget` and `dataLoss`. This field is mutable. |
+| `postCopy` | receiver | `recreateStanza` and `fullBackup`. |
+| `peerFacts` | receiver | The facts that the sender published. This field is mutable. |
+| `peers.sender`, `peers.receiver` | relay | The `mode` and `address` of each leg. |
+| `manual.volumes` | sender | The volumes that the sender reads, each with `name` and `claimName`. |
+| `manual.instances` | receiver | The target instances, each with `name` and `volumes`. |
+| `manual.exclude`, `manual.only` | sender | The `root:glob` patterns that select what the sender copies. |
+| `manual.hold` | sender | The `root:path` files that the target moves into position last. |
+
+`link.service` accepts these fields:
+
+- `type`: `ClusterIP`, `NodePort` or `LoadBalancer`.
+  The default is `ClusterIP`.
+- `annotations`
+- `loadBalancerSourceRanges`
+
+`link.service` accepts no fixed address and no external address.
+On a relay leg, `listen` means that the peer dials the relay.
+On a relay leg, `dial` means that the relay dials the peer at `address`.
+The relay serves the number of channels in its `transfer.channels`, so that value must not be less than the value of the sender.
+
+The `name` of a volume is the root name of that volume, and the two sides must use the same names.
+The helper pod mounts the volume at `/roots/<name>`.
+The sender mounts its volumes read-only.
+`runAsUser` must be the owner of the database files, because the helper pods run without root privileges.
+
+The session Secret in `session.secretRef` contains, as keys, the files that `manager proxy keygen` writes for the role:
+
+- relay: `relay.key`
+- sender: `relay.key`, `ca.crt`, `tls.crt`, `tls.key`
+- receiver: `relay.key`, `ca.crt`, `tls.crt`, `tls.key`, `writer.crt`, `writer.key`
+
+> [!warning]
+> Before you create the Migrations, stop the source database and the target database.
+> Before you create the Migrations, also free their volumes.
+> The operator runs only the platform `manual`, and it stops and starts no database there.
+> A different platform gets `Validated=False` with the reason `PlatformUnsupported`.
+> `link.takeover` gets `Validated=False` with the reason `TakeoverUnsupported`.
+> The platform `manual` has no approval gates and no post-copy steps, so this platform does not read `approvals` and `postCopy`.
+
+### What the operator creates
+
+The Migration owns each object below.
+Thus, when you delete the Migration, you also delete these objects.
+
+- **Sender**: the operator creates the send Job `<name>-proxy-send`.
+  With `link.mode: listen`, the operator also creates the Service `<name>-proxy` on port 5432 that the relay dials.
+- **Receiver**: for each instance, the operator creates the writer Job `<name>-proxy-write-<instance>` and a headless Service with the same name on port 7000.
+  Then the operator creates the receive Job `<name>-proxy-receive`, which sends each chunk to all writers.
+  With `link.mode: listen`, the operator also creates the Service `<name>-proxy`.
+- **Relay**: the operator creates no object.
+  On each pass, the operator registers the session at the relay of its install.
+  When you delete the Migration, the operator deletes the session at the relay before the Migration disappears.
+
+A relay Migration must be in the namespace of the operator, because the relay reads the session Secret only there.
+In a different namespace, it gets `Validated=False` with the reason `RelayNamespaceMismatch`.
+A relay Migration does not complete.
+When the sender and the receiver are `Completed`, delete the relay Migration.
+
+The helper pods run as `runAsUser`, with these settings:
+
+- a read-only root filesystem
+- no capabilities
+- no ServiceAccount token
+
+The helper pods also get `spec.runner.resources`, `spec.runner.nodeSelector` and `spec.runner.tolerations`.
+If the namespace has a memory quota, set `spec.runner.resources.requests.memory`.
+Such a quota refuses a pod that requests no memory.
+
+Only the pods of the writer Jobs set an `fsGroup`, so the kubelet does not change the owner of a file on a source volume.
+The names of the Jobs and of the Services must be 63 characters or less.
+Thus, keep the Migration name and the instance names short.
+
+A sender or a receiver is `Validating` until its objects exist, and it is `Cloning` while its Job runs.
+It is `Completed` when the send Job or the receive Job succeeds.
+The operator then deletes the writer Jobs and their Services, and this frees the target volumes.
+A sender or a receiver is `Failed` when one of its Jobs fails, with the reason `ProxyJobFailed`.
+The message names the Job.
+For the send Job and the receive Job, it contains the last log line, if the manager can read the log.
+In all other cases, it contains the failure message of the Job.
+The operator does not start a failed Job again.
+The operator does not read `spec.suspend` on a proxy Migration.
+
+On a sender or a receiver, `status.proxy` contains the step, the bytes and the chunks from the last progress line of the Job log.
+It also contains `lastError`.
+`status.progress` also contains the byte totals.
+
+On a relay, `status.proxy` contains `peers`.
+In `bytesDone`, it contains the bytes that the relay forwarded to the receiver.
+The condition `PeersConnected` is `True` while the relay pairs the two sides.
+The [CRD reference](reference/api.md#proxystatus) lists every status field, and [Conditions and reasons](reference/conditions.md#reasons) lists the reasons.

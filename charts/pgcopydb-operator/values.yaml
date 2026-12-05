@@ -165,6 +165,45 @@ otel:
     name: ""
     key: headers
 
+# Proxy mode, experimental: a physical copy of the data directories between
+# two clusters, driven by Migration objects with spec.proxy. Off by default.
+proxy:
+  # Sets PGCOPYDB_PROXY_MODE=enabled on the manager. While it is off, the
+  # manager refuses a Migration that has spec.proxy.
+  enabled: false
+  # Image of the helper Jobs; it must contain /manager. An empty repository
+  # or tag falls back to the manager's.
+  image:
+    repository: ""
+    tag: ""
+
+# Relay of proxy mode: forwards the copy between a sender and a receiver that
+# cannot reach each other. It reads the session Secrets of its namespace.
+relay:
+  enabled: false
+  # An empty repository or tag falls back to the manager's.
+  image:
+    repository: ""
+    tag: ""
+  resources: {}
+  # Data port, the one the senders and receivers dial.
+  service:
+    type: ClusterIP
+    port: 5432
+    annotations: {}
+    # Only valid with type LoadBalancer.
+    loadBalancerSourceRanges: []
+  # Admin endpoint. The manager registers sessions there with a bearer token
+  # that the chart generates once and keeps across upgrades.
+  admin:
+    port: 8080
+  # Volume for the pairing journal and the registered sessions. It holds no
+  # database data and no key.
+  journal:
+    size: 1Gi
+    # Empty uses the default StorageClass.
+    storageClassName: ""
+
 # Extra environment variables for the manager container, e.g. raw OTEL_* settings.
 extraEnv: []
 

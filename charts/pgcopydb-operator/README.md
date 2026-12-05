@@ -17,16 +17,16 @@ CRDs install as regular templates, annotated `helm.sh/resource-policy: keep`, so
 |-----|---------|-------------|
 | `image.repository` | `ghcr.io/ydixken/pgcopydb-operator` | Manager image. |
 | `image.tag` | `""` | Manager tag; empty uses the chart appVersion. |
-| `image.pullPolicy` | `IfNotPresent` | Manager pull policy. |
+| `image.pullPolicy` | `IfNotPresent` | The pull policy of the manager and of the relay. |
 | `runner.image.repository` | `ghcr.io/ydixken/pgcopydb-operator/runner` | Worker Job image, passed as `--runner-image`. |
 | `runner.image.tag` | `""` | Runner tag; empty uses the chart appVersion. |
 | `runner.progressPollVersions` | `["0.18.396.g9dce9c8", ...]` | The twenty-eight pgcopydb builds allowed to run the progress poll; `[]` disables it. |
-| `imagePullSecrets` | `[]` | Pull secrets for the manager pod. |
+| `imagePullSecrets` | `[]` | The pull secrets for the manager pod and the relay pod. |
 | `nameOverride` | `""` | Overrides the chart name in resource names. |
 | `fullnameOverride` | `""` | Overrides the full resource name. |
 | `serviceAccount.create` | `true` | Create the manager ServiceAccount. |
 | `serviceAccount.name` | `""` | Manager ServiceAccount name; empty uses the fullname if created, otherwise `default`. |
-| `rbac.create` | `true` | Create the manager's ClusterRoles, bindings, and leader-election Role. |
+| `rbac.create` | `true` | Create the manager's ClusterRoles, bindings, and leader-election Role. When `relay.enabled` is `true`, also create the relay Role. |
 | `watchNamespaces` | `[]` | Namespaces the manager watches (`--watch-namespaces`); empty is cluster-wide, and RBAC stays cluster-scoped either way. |
 | `replicaCount` | `1` | Manager replicas; extras are leader-election standbys. |
 | `leaderElection.enabled` | `true` | Pass `--leader-elect` and create the election Role. |
@@ -60,6 +60,20 @@ CRDs install as regular templates, annotated `helm.sh/resource-policy: keep`, so
 | `otel.tls.clientCertSecret.name` | `""` | `kubernetes.io/tls` Secret for mutual TLS. |
 | `otel.headersSecret.name` | `""` | Secret holding the OTLP headers. |
 | `otel.headersSecret.key` | `headers` | Key of the headers in that Secret. |
+| `proxy.enabled` | `false` | Enable proxy mode in the manager. See [Proxy mode](#proxy-mode). |
+| `proxy.image.repository` | `""` | The image of the helper Jobs. An empty value uses the manager image. |
+| `proxy.image.tag` | `""` | The tag of that image. An empty value uses the manager tag. |
+| `relay.enabled` | `false` | Run the relay of proxy mode. |
+| `relay.image.repository` | `""` | The relay image. An empty value uses the manager image. |
+| `relay.image.tag` | `""` | The relay tag. An empty value uses the manager tag. |
+| `relay.resources` | `{}` | The resources of the relay. |
+| `relay.service.type` | `ClusterIP` | The type of the Service for the data port. |
+| `relay.service.port` | `5432` | The data port of that Service. |
+| `relay.service.annotations` | `{}` | The annotations on that Service. |
+| `relay.service.loadBalancerSourceRanges` | `[]` | The source ranges that the Service permits. This value is valid only with the type `LoadBalancer`. |
+| `relay.admin.port` | `8080` | The port of the admin endpoint of the relay and of its ClusterIP Service. |
+| `relay.journal.size` | `1Gi` | The size of the journal volume of the relay. |
+| `relay.journal.storageClassName` | `""` | The StorageClass of that volume. An empty value uses the default class. |
 | `extraEnv` | `[]` | Extra env vars for the manager container. |
 | `nodeSelector` / `tolerations` / `affinity` | `{}` / `[]` / `{}` | Manager pod scheduling. |
 
@@ -101,6 +115,46 @@ The `grafana_folder` annotation takes effect only when the sidecar's `folderAnno
 Migration detail carries two timeline tables: phases, sampled from `pgcopydb_migration_phase`, and condition transitions, read from `pgcopydb_migration_condition_transition_timestamp_seconds`.
 Only the second is exact, because a phase shorter than the scrape interval is never sampled while a transition timestamp keeps standing for as long as the condition holds.
 The [monitoring guide](https://github.com/ydixken/pgcopydb-operator/blob/main/docs/operations/monitoring.md) covers the panels, the metric reference, and manual import.
+
+## Proxy mode
+
+> [!warning]
+> Proxy mode is experimental.
+> Its values, its objects and its wire format can change in any release.
+
+Proxy mode copies the data directories of a source database to a target database, for a Migration that has `spec.proxy`.
+The chart values `proxy.enabled` and `relay.enabled` are disabled by default.
+An install that keeps them disabled renders the same objects as before.
+
+`proxy.enabled=true` sets `PGCOPYDB_PROXY_MODE=enabled` and `PGCOPYDB_PROXY_IMAGE` on the manager.
+While this value is disabled, the manager refuses a Migration that has `spec.proxy`.
+The helper Jobs run `/manager` from that image, so an override must be a build of the manager image.
+
+`relay.enabled=true` adds the relay, for a sender and a receiver that cannot connect to each other.
+For the relay, the chart creates these objects:
+
+- a StatefulSet with one replica
+- a Service for the data port
+- a ClusterIP Service for the admin endpoint
+- a journal volume
+- a PodDisruptionBudget
+
+With both values enabled, the manager gets the address of the admin endpoint and the admin token.
+The manager registers the sessions there.
+A relay Migration must be in the namespace of the operator.
+
+- The relay ServiceAccount learns the name of a session Secret only at runtime.
+  Thus it gets `get` on every Secret in the namespace of the operator.
+  Do not keep unrelated Secrets in that namespace.
+- With `rbac.create=false`, the chart also does not create the relay Role and its binding.
+  In that case, bind `get` on `secrets` to the ServiceAccount `<fullname>-relay` yourself.
+- The chart creates the admin token once.
+  To keep the admin token across upgrades, the chart reads the Secret `<fullname>-relay-admin` from the cluster.
+  A render without access to the cluster (`helm template`, and GitOps tools that use it) writes a new admin token each time.
+  Then the calls of the manager to the relay can fail until the manager and the relay read the new admin token.
+- The PodDisruptionBudget permits no eviction, because an eviction interrupts every copy that runs.
+  To let a node drain continue, delete the relay pod yourself.
+- The relay pod sets `fsGroup: 65532`, so that the user of the image can write to the journal volume.
 
 ## First Migration
 

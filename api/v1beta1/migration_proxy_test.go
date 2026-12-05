@@ -1,0 +1,412 @@
+/*
+Copyright 2026 pgcopydb-operator contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package v1beta1_test
+
+import (
+	"encoding/json"
+	"os"
+	"strings"
+	"testing"
+
+	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	structuralschema "k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
+	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema/cel"
+	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema/defaulting"
+	"k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
+	"k8s.io/apimachinery/pkg/runtime"
+	utiljson "k8s.io/apimachinery/pkg/util/json"
+	"k8s.io/apimachinery/pkg/util/validation/field"
+	celconfig "k8s.io/apiserver/pkg/apis/cel"
+	"sigs.k8s.io/yaml"
+
+	v1alpha1 "github.com/ydixken/pgcopydb-operator/api/v1alpha1"
+	v1beta1 "github.com/ydixken/pgcopydb-operator/api/v1beta1"
+)
+
+// The messages of the proxy rules, as the CRD carries them.
+const (
+	msgProxyNeedsBlock   = "clone.mode proxy requires spec.proxy"
+	msgProxyForbids      = "clone.mode proxy forbids source, target, follow and verification"
+	msgEndpointsRequired = "source and target are required unless clone.mode is proxy"
+	msgBlockNeedsProxy   = "spec.proxy requires clone.mode proxy"
+	msgModeImmutable     = "clone.mode is immutable"
+	msgEndpointsFixed    = "source and target cannot be added or removed"
+	msgRelayShape        = "role relay requires peers and forbids platform, clusterRef, link and manual"
+	msgPeerShape         = "roles sender and receiver require platform and link and forbid peers"
+	msgManualShape       = "platform manual requires manual, with volumes for a sender and instances for a receiver"
+	msgClusterRefFixed   = "clusterRef is immutable"
+	msgManualFixed       = "manual is immutable"
+	msgMinItems          = "should have at least 1 items"
+	msgUnsupportedValue  = "Unsupported value"
+)
+
+// Valid specs, one per shape. A case applies a JSON merge patch to one of them.
+const (
+	pgcopydbSpec = `
+source: {host: source, username: migration}
+target: {host: target, username: migration}
+`
+	relaySpec = `
+clone: {mode: proxy}
+proxy:
+  role: relay
+  session: {id: move-01, secretRef: {name: proxy-move-01}}
+  peers:
+    sender: {mode: dial, address: "source.example:5432"}
+    receiver: {mode: listen}
+`
+	senderSpec = `
+clone: {mode: proxy}
+proxy:
+  role: sender
+  session: {id: move-01, secretRef: {name: proxy-move-01}}
+  platform: manual
+  link: {mode: listen}
+  manual:
+    volumes: [{name: pgdata, claimName: src-data}]
+`
+	receiverSpec = `
+clone: {mode: proxy}
+proxy:
+  role: receiver
+  session: {id: move-01, secretRef: {name: proxy-move-01}}
+  platform: manual
+  link: {mode: dial, address: "relay.example:5432"}
+  manual:
+    instances: [{name: a, volumes: [{name: pgdata, claimName: dst-a-data}]}]
+`
+	managedSenderSpec = `
+clone: {mode: proxy}
+proxy:
+  role: sender
+  session: {id: move-01, secretRef: {name: proxy-move-01}}
+  platform: crunchy-pgo
+  clusterRef: {name: db}
+  link: {mode: listen}
+`
+)
+
+// specOf parses a spec and applies the patches in order, each a JSON merge
+// patch: a null removes its key. Numbers decode as int64, as in the API server.
+func specOf(t *testing.T, base string, patches ...string) map[string]any {
+	t.Helper()
+	parse := func(text string) map[string]any {
+		raw, err := yaml.YAMLToJSON([]byte(text))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]any{}
+		if err := utiljson.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	spec := parse(base)
+	for _, patch := range patches {
+		mergePatch(spec, parse(patch))
+	}
+	return spec
+}
+
+func mergePatch(dst, patch map[string]any) {
+	for key, value := range patch {
+		from, isMap := value.(map[string]any)
+		into, wasMap := dst[key].(map[string]any)
+		switch {
+		case value == nil:
+			delete(dst, key)
+		case isMap && wasMap:
+			mergePatch(into, from)
+		default:
+			dst[key] = value
+		}
+	}
+}
+
+// specSchema is the spec schema of one served version, as the API server validates it.
+type specSchema struct {
+	structural *structuralschema.Structural
+	openAPI    validation.SchemaValidator
+	cel        *cel.Validator
+}
+
+func specSchemas(t *testing.T) map[string]specSchema {
+	t.Helper()
+	raw, err := os.ReadFile("../../config/crd/bases/pgcopydb-operator.io_migrations.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var crd apiextensionsv1.CustomResourceDefinition
+	if err := yaml.UnmarshalStrict(raw, &crd); err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]specSchema{}
+	for _, version := range crd.Spec.Versions {
+		props := version.Schema.OpenAPIV3Schema.Properties["spec"]
+		var internal apiextensions.JSONSchemaProps
+		if err := apiextensionsv1.Convert_v1_JSONSchemaProps_To_apiextensions_JSONSchemaProps(&props, &internal, nil); err != nil {
+			t.Fatal(err)
+		}
+		structural, err := structuralschema.NewStructural(&internal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		openAPI, _, err := validation.NewSchemaValidator(&internal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out[version.Name] = specSchema{structural, openAPI, cel.NewValidator(structural, false, celconfig.PerCallLimit)}
+	}
+	if len(out) != 2 {
+		t.Fatalf("CRD has %d versions, want 2", len(out))
+	}
+	return out
+}
+
+// validate defaults spec, as the API server does before it validates, and
+// returns every schema and CEL error. A nil old validates a create.
+func (s specSchema) validate(t *testing.T, spec, old map[string]any) string {
+	t.Helper()
+	defaulting.Default(spec, s.structural)
+	var oldSpec any
+	if old != nil {
+		defaulting.Default(old, s.structural)
+		oldSpec = old
+	}
+	errs := validation.ValidateCustomResource(field.NewPath("spec"), spec, s.openAPI)
+	celErrs, _ := s.cel.Validate(t.Context(), field.NewPath("spec"), s.structural, spec, oldSpec, celconfig.RuntimeCELCostBudget)
+	if errs = append(errs, celErrs...); len(errs) == 0 {
+		return ""
+	}
+	return errs.ToAggregate().Error()
+}
+
+func checkVerdict(t *testing.T, got, want string) {
+	t.Helper()
+	if want == "" && got != "" {
+		t.Fatalf("rejected a valid spec: %s", got)
+	}
+	if want != "" && !strings.Contains(got, want) {
+		t.Fatalf("errors = %q, want one with %q", got, want)
+	}
+}
+
+func TestProxyCreateRules(t *testing.T) {
+	cases := []struct {
+		name, base, patch, want string
+	}{
+		{"relay", relaySpec, "", ""},
+		{"sender manual", senderSpec, "", ""},
+		{"receiver manual", receiverSpec, "", ""},
+		{"sender managed", managedSenderSpec, "", ""},
+		{"sender with takeover", managedSenderSpec, `proxy: {link: {takeover: {service: db-ha}}}`, ""},
+		{"receiver managed, every optional block", receiverSpec, `
+proxy:
+  platform: percona-pg
+  clusterRef: {name: db}
+  manual: null
+  runAsUser: 1001
+  link:
+    mode: listen
+    address: null
+    service: {type: LoadBalancer, annotations: {a: b}, loadBalancerSourceRanges: [192.0.2.0/24]}
+  transfer: {channels: 64, chunkSize: 64Mi}
+  approvals: {stopTarget: t1, dataLoss: t2}
+  postCopy: {recreateStanza: true, fullBackup: true}
+  peerFacts: {systemIdentifier: "1"}
+`, ""},
+		{"manual filters", senderSpec, `
+proxy:
+  manual:
+    exclude: ["pgdata:lost+found"]
+    only: ["pgdata:base/*"]
+    hold: ["pgdata:global/pg_control"]
+`, ""},
+
+		{"pgcopydb without clone", pgcopydbSpec, "", ""},
+		{"pgcopydb with empty clone", pgcopydbSpec, `clone: {}`, ""},
+		{"pgcopydb named", pgcopydbSpec, `clone: {mode: pgcopydb}`, ""},
+		{"unknown mode", pgcopydbSpec, `clone: {mode: physical}`, msgUnsupportedValue},
+		{"pgcopydb without source", pgcopydbSpec, `source: null`, msgEndpointsRequired},
+		{"pgcopydb without target", pgcopydbSpec, `target: null`, msgEndpointsRequired},
+		{"pgcopydb with proxy block", relaySpec, pgcopydbSpec + `clone: null`, msgBlockNeedsProxy},
+		{"pgcopydb named with proxy block", relaySpec, pgcopydbSpec + `clone: {mode: pgcopydb}`, msgBlockNeedsProxy},
+
+		{"proxy without block", relaySpec, `proxy: null`, msgProxyNeedsBlock},
+		{"proxy with source", relaySpec, `source: {host: db, username: migration}`, msgProxyForbids},
+		{"proxy with target", relaySpec, `target: {host: db, username: migration}`, msgProxyForbids},
+		{"proxy with follow", relaySpec, `follow: {enabled: false}`, msgProxyForbids},
+		{"proxy with verification", relaySpec, `verification: {schema: false}`, msgProxyForbids},
+
+		{"relay without peers", relaySpec, `proxy: {peers: null}`, msgRelayShape},
+		{"relay with platform", relaySpec, `proxy: {platform: crunchy-pgo}`, msgRelayShape},
+		{"relay with clusterRef", relaySpec, `proxy: {clusterRef: {name: db}}`, msgRelayShape},
+		{"relay with link", relaySpec, `proxy: {link: {mode: listen}}`, msgRelayShape},
+		{"relay with manual", relaySpec, `proxy: {manual: {volumes: [{name: pgdata, claimName: c}]}}`, msgRelayShape},
+		{"relay with one peer", relaySpec, `proxy: {peers: {receiver: null}}`, "spec.proxy.peers.receiver: Required value"},
+		{"sender without platform", senderSpec, `proxy: {platform: null, manual: null}`, msgPeerShape},
+		{"sender without link", senderSpec, `proxy: {link: null}`, msgPeerShape},
+		{"sender with peers", senderSpec, `proxy: {peers: {sender: {mode: listen}, receiver: {mode: listen}}}`, msgPeerShape},
+		{"receiver without platform", receiverSpec, `proxy: {platform: null, manual: null}`, msgPeerShape},
+		{"receiver without link", receiverSpec, `proxy: {link: null}`, msgPeerShape},
+		{"receiver with peers", receiverSpec, `proxy: {peers: {sender: {mode: dial}, receiver: {mode: dial}}}`, msgPeerShape},
+
+		{"manual without manual", senderSpec, `proxy: {manual: null}`, msgManualShape},
+		{"manual sender with instances only", receiverSpec, `proxy: {role: sender}`, msgManualShape},
+		{"manual receiver with volumes only", senderSpec, `proxy: {role: receiver}`, msgManualShape},
+		{"manual with empty volumes", senderSpec, `proxy: {manual: {volumes: []}}`, msgMinItems},
+		{"manual with empty instances", receiverSpec, `proxy: {manual: {instances: []}}`, msgMinItems},
+		{"manual with an instance with empty volumes", receiverSpec, `proxy: {manual: {instances: [{name: a, volumes: []}]}}`, msgMinItems},
+		{"manual with a path as root", senderSpec, `proxy: {manual: {volumes: [{name: ../etc, claimName: c}]}}`, "volumes[0].name"},
+		{"manual with an instance without volumes", receiverSpec, `proxy: {manual: {instances: [{name: a}]}}`, "instances[0].volumes: Required value"},
+
+		{"unknown role", relaySpec, `proxy: {role: writer}`, msgUnsupportedValue},
+		{"unknown platform", senderSpec, `proxy: {platform: cnpg}`, msgUnsupportedValue},
+		{"unknown link mode", senderSpec, `proxy: {link: {mode: both}}`, msgUnsupportedValue},
+		{"unknown peer mode", relaySpec, `proxy: {peers: {sender: {mode: both}}}`, msgUnsupportedValue},
+		{"unknown service type", senderSpec, `proxy: {link: {service: {type: ExternalName}}}`, msgUnsupportedValue},
+		{"session id with capitals", relaySpec, `proxy: {session: {id: Move-01}}`, "spec.proxy.session.id"},
+		{"session id of 32 characters", relaySpec, `proxy: {session: {id: ` + strings.Repeat("a", 32) + `}}`, ""},
+		{"session id of 33 characters", relaySpec, `proxy: {session: {id: ` + strings.Repeat("a", 33) + `}}`, "may not be more than 32"},
+		{"session without secret", relaySpec, `proxy: {session: {secretRef: null}}`, "spec.proxy.session.secretRef: Required value"},
+		{"no channels", senderSpec, `proxy: {transfer: {channels: 0}}`, "should be greater than or equal to 1"},
+		{"too many channels", senderSpec, `proxy: {transfer: {channels: 65}}`, "should be less than or equal to 64"},
+		{"root uid", senderSpec, `proxy: {runAsUser: 0}`, "should be greater than or equal to 1"},
+	}
+	for version, schema := range specSchemas(t) {
+		for _, tc := range cases {
+			t.Run(version+"/"+tc.name, func(t *testing.T) {
+				checkVerdict(t, schema.validate(t, specOf(t, tc.base, tc.patch), nil), tc.want)
+			})
+		}
+	}
+}
+
+func TestProxyDefaults(t *testing.T) {
+	for version, schema := range specSchemas(t) {
+		t.Run(version, func(t *testing.T) {
+			spec := specOf(t, senderSpec, `proxy: {transfer: {}}`)
+			checkVerdict(t, schema.validate(t, spec, nil), "")
+			proxy := spec["proxy"].(map[string]any)
+			if got := proxy["runAsUser"]; got != int64(26) {
+				t.Errorf("runAsUser = %v, want 26", got)
+			}
+			if got := proxy["transfer"].(map[string]any)["channels"]; got != int64(4) {
+				t.Errorf("transfer.channels = %v, want 4", got)
+			}
+			// No schema default may create source, target or proxy: the rules read their presence.
+			legacy := specOf(t, pgcopydbSpec)
+			checkVerdict(t, schema.validate(t, legacy, nil), "")
+			if _, ok := legacy["proxy"]; ok {
+				t.Error("defaulting created spec.proxy")
+			}
+			if _, ok := spec["source"]; ok {
+				t.Error("defaulting created spec.source")
+			}
+		})
+	}
+}
+
+func TestProxyUpdateRules(t *testing.T) {
+	// A case patches old into new, or names another base as new.
+	cases := []struct {
+		name, old, patch, new, want string
+	}{
+		{"pgcopydb without clone.mode changes", pgcopydbSpec, `{suspend: true, clone: {tableJobs: 8}}`, "", ""},
+		{"pgcopydb gets its mode named", pgcopydbSpec, `clone: {mode: pgcopydb}`, "", ""},
+		{"pgcopydb drops its named mode", pgcopydbSpec + `clone: {mode: pgcopydb}`, `clone: null`, "", ""},
+		{"pgcopydb to proxy", pgcopydbSpec, "", relaySpec, msgModeImmutable},
+		{"proxy to pgcopydb", relaySpec, "", pgcopydbSpec, msgModeImmutable},
+		{"pgcopydb to proxy also moves the endpoints", pgcopydbSpec, "", relaySpec, msgEndpointsFixed},
+		{"source removed", pgcopydbSpec, `source: null`, "", msgEndpointsFixed},
+		{"target removed", pgcopydbSpec, `target: null`, "", msgEndpointsFixed},
+		{"source added", relaySpec, `source: {host: db, username: migration}`, "", msgEndpointsFixed},
+
+		{"proxy unchanged", senderSpec, "", "", ""},
+		{"approvals, peerFacts, link, transfer and suspend change", managedSenderSpec, `
+suspend: true
+proxy:
+  approvals: {downtime: token}
+  peerFacts: {systemIdentifier: "1"}
+  link: {mode: dial, address: "relay.example:5432"}
+  transfer: {channels: 8}
+`, "", ""},
+		{"relay peers change", relaySpec, `proxy: {peers: {sender: {address: "source-2.example:5432"}}}`, "", ""},
+		{"role", senderSpec, "", receiverSpec, "role is immutable"},
+		{"session id", relaySpec, `proxy: {session: {id: move-02}}`, "", "session is immutable"},
+		{"session secret", relaySpec, `proxy: {session: {secretRef: {name: proxy-move-02}}}`, "", "session is immutable"},
+		{"platform", managedSenderSpec, `proxy: {platform: percona-pg}`, "", "platform is immutable"},
+		{"platform to manual", managedSenderSpec, "", senderSpec, "platform is immutable"},
+		{"clusterRef", managedSenderSpec, `proxy: {clusterRef: {name: db-2}}`, "", msgClusterRefFixed},
+		{"clusterRef removed", managedSenderSpec, `proxy: {clusterRef: null}`, "", msgClusterRefFixed},
+		{"clusterRef added", senderSpec, `proxy: {clusterRef: {name: db}}`, "", msgClusterRefFixed},
+		{"manual claim", senderSpec, `proxy: {manual: {volumes: [{name: pgdata, claimName: src-data-2}]}}`, "", msgManualFixed},
+		{"manual filter added", senderSpec, `proxy: {manual: {exclude: ["pgdata:lost+found"]}}`, "", msgManualFixed},
+		{"manual added", managedSenderSpec, `proxy: {manual: {volumes: [{name: pgdata, claimName: c}]}}`, "", msgManualFixed},
+		{"manual removed", senderSpec, `proxy: {manual: null}`, "", msgManualFixed},
+	}
+	for version, schema := range specSchemas(t) {
+		for _, tc := range cases {
+			t.Run(version+"/"+tc.name, func(t *testing.T) {
+				updated := specOf(t, tc.old, tc.patch)
+				if tc.new != "" {
+					updated = specOf(t, tc.new)
+				}
+				checkVerdict(t, schema.validate(t, updated, specOf(t, tc.old)), tc.want)
+			})
+		}
+	}
+}
+
+// A typed client writes a proxy Migration without source and target, or the
+// rule that forbids them in proxy mode would reject every object it sends.
+func TestProxyMigrationOmitsEndpoints(t *testing.T) {
+	proxy := &v1beta1.ProxySpec{Role: v1beta1.ProxyRoleRelay}
+	for _, obj := range []runtime.Object{
+		&v1beta1.Migration{Spec: v1beta1.MigrationSpec{Clone: v1beta1.CloneOptions{Mode: v1beta1.CloneModeProxy}, Proxy: proxy}},
+		&v1alpha1.Migration{Spec: v1alpha1.MigrationSpec{Clone: v1alpha1.CloneOptions{Mode: v1alpha1.CloneModeProxy}}},
+	} {
+		raw, err := json.Marshal(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		typed, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var marshalled map[string]any
+		if err := json.Unmarshal(raw, &marshalled); err != nil {
+			t.Fatal(err)
+		}
+		for name, got := range map[string]map[string]any{"json": marshalled, "unstructured": typed} {
+			spec := got["spec"].(map[string]any)
+			for key := range strings.FieldsSeq("source target follow verification") {
+				if _, ok := spec[key]; ok {
+					t.Errorf("%T as %s carries spec.%s", obj, name, key)
+				}
+			}
+			if proxy, ok := spec["proxy"].(map[string]any); ok {
+				for key := range strings.FieldsSeq("transfer approvals postCopy") {
+					if _, ok := proxy[key]; ok {
+						t.Errorf("%T as %s carries an empty spec.proxy.%s", obj, name, key)
+					}
+				}
+			}
+		}
+	}
+}

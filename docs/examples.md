@@ -1,6 +1,7 @@
 # Examples
 
 Every example is a complete resource that applies as-is after you swap in your hosts and Secrets.
+The three proxy examples belong to one copy, and the [migration runbook](operations/proxy-migration-runbook.md) gives their sequence.
 
 | Example | Shows | Start here when |
 |---|---|---|
@@ -14,6 +15,9 @@ Every example is a complete resource that applies as-is after you swap in your h
 | [08-reference](examples/08-reference.yaml) | Every spec field, annotated | You are looking for a specific field |
 | [09-all-databases](examples/09-all-databases.yaml) | Clone-only whole-instance copy, roles implied | Both endpoints permit superuser access and target schemas are empty |
 | [10-live-rehearsal](examples/10-live-rehearsal.yaml) | A timed `compare data` run while a live migration streams | You must size the write-downtime window of the cutover |
+| [11-proxy-relay](examples/11-proxy-relay.yaml) | Proxy mode, the relay Migration of a session | You copy the files of a stopped database (experimental) |
+| [12-proxy-sender](examples/12-proxy-sender.yaml) | Proxy mode, the sender that reads the source volumes | You have the relay Migration and the receiver of the session |
+| [13-proxy-receiver](examples/13-proxy-receiver.yaml) | Proxy mode, the receiver with one writer for each instance | You have the relay Migration of the session |
 
 Alert rules ship in the Helm chart, not as an example here: set `metrics.prometheusRule.enabled=true` to install them.
 The [monitoring guide](operations/monitoring.md) documents them alongside the metrics and dashboards.

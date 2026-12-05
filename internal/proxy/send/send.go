@@ -1,0 +1,558 @@
+/*
+Copyright 2026 pgcopydb-operator contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package send is the sender role of a proxy copy. It walks the roots once,
+// offers the manifest to the receiver head, and sends every chunk the writers
+// have not acknowledged until the head reports the copy verified and committed.
+package send
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/ydixken/pgcopydb-operator/internal/proxy/link"
+	"github.com/ydixken/pgcopydb-operator/internal/proxy/manifest"
+	"github.com/ydixken/pgcopydb-operator/internal/proxy/session"
+	"github.com/ydixken/pgcopydb-operator/internal/proxy/wire"
+)
+
+const (
+	maxRounds      = 5 // sends of one chunk set before the head must have received it
+	maxVerifyLoops = 3 // times a failed verification may send chunks again
+	minBackoff     = 500 * time.Millisecond
+	maxBackoff     = 5 * time.Second
+	// How long a last message to or from the head may take when an attempt ends.
+	grace = time.Second
+
+	// stepSend is the progress step while chunks are open.
+	stepSend = "send"
+
+	// stateKey is the identity entry that carries the mtimes of the source files.
+	// A source that changed between two runs then has another manifest hash.
+	stateKey = "sender.files"
+)
+
+// Types of the control messages between the sender and the head.
+const (
+	msgHello         = "hello"
+	msgManifest      = "manifest"
+	msgReady         = "ready"
+	msgSent          = "sent"
+	msgAck           = "ack"
+	msgReceived      = "received"
+	msgVerified      = "verified"
+	msgAttestRequest = "attest-request"
+	msgAttest        = "attest"
+	msgDone          = "done"
+	msgError         = "error"
+)
+
+// Config describes one copy from the sender side.
+type Config struct {
+	Link     link.Link
+	Keys     *session.Peer
+	Session  string
+	Channels int // data channels, at least 1
+	Roots    []manifest.RootDir
+	Manifest manifest.Options
+	Facts    map[string]string
+	// Attest runs before the target may start. nil means: every file still has its size and mtime.
+	Attest   func(ctx context.Context, m *manifest.Manifest) (map[string]string, error)
+	Progress func(wire.Progress)
+	RetryFor time.Duration // 0: one attempt
+}
+
+type sender struct {
+	cfg    Config
+	m      *manifest.Manifest
+	dirs   map[string]string
+	stamps []time.Time // mtime of every file entry, read right after the walk
+}
+
+// Run copies the roots to the receiver head behind the link. It returns nil
+// once the head reports that every writer has committed.
+func Run(ctx context.Context, cfg Config) error {
+	if cfg.Link == nil || cfg.Keys == nil {
+		return errors.New("send: a link and keys are required")
+	}
+	if err := session.ValidID(cfg.Session); err != nil {
+		return err
+	}
+	if cfg.Channels < 1 || cfg.Channels > math.MaxUint16 {
+		return fmt.Errorf("send: %d data channels, want 1 to %d", cfg.Channels, math.MaxUint16)
+	}
+	m, err := manifest.Walk(cfg.Roots, cfg.Manifest)
+	if err != nil {
+		return err
+	}
+	if m.ChunkSize > wire.MaxChunk {
+		return fmt.Errorf("send: chunk size %d is over the frame limit of %d", m.ChunkSize, wire.MaxChunk)
+	}
+	s := &sender{cfg: cfg, m: m, dirs: map[string]string{}}
+	for _, r := range cfg.Roots {
+		s.dirs[r.Name] = r.Dir
+	}
+	if s.stamps, err = s.fileTimes(); err != nil {
+		return err
+	}
+	// The writers resume by manifest hash alone, and a rewritten page changes neither path nor size.
+	state := sha256.New()
+	for i, t := range s.stamps {
+		if !m.Entries[i].Dir {
+			state.Write(binary.BigEndian.AppendUint64(nil, uint64(t.UnixNano())))
+		}
+	}
+	if m.Identity == nil {
+		m.Identity = map[string]string{}
+	}
+	m.Identity[stateKey] = hex.EncodeToString(state.Sum(nil))
+	if s.cfg.Attest == nil {
+		s.cfg.Attest = s.unchanged
+	}
+
+	start, backoff := time.Now(), minBackoff
+	for attempt := 1; ; attempt++ {
+		err := s.attempt(ctx, attempt)
+		if err == nil || isFatal(err) || ctx.Err() != nil || time.Since(start) >= cfg.RetryFor {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+		}
+		backoff = min(2*backoff, maxBackoff)
+	}
+}
+
+func isFatal(err error) bool {
+	_, ok := errors.AsType[*wire.Fatal](err)
+	return ok
+}
+
+func (s *sender) path(e *manifest.Entry) string {
+	return filepath.Join(s.dirs[e.Root], filepath.FromSlash(e.Path))
+}
+
+// fileTimes returns the mtime of every file entry. It fails when a path is no
+// longer a regular file of the size in the manifest.
+func (s *sender) fileTimes() ([]time.Time, error) {
+	times := make([]time.Time, len(s.m.Entries))
+	for i := range s.m.Entries {
+		e := &s.m.Entries[i]
+		if e.Dir {
+			continue
+		}
+		info, err := os.Lstat(s.path(e))
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() || info.Size() != e.Size {
+			return nil, fmt.Errorf("send: %s:%s changed after the walk", e.Root, e.Path)
+		}
+		times[i] = info.ModTime()
+	}
+	return times, nil
+}
+
+// unchanged is the default attest: the chunks were read after the walk, so a
+// file with the size and mtime of the walk is the file that was sent.
+func (s *sender) unchanged(context.Context, *manifest.Manifest) (map[string]string, error) {
+	now, err := s.fileTimes()
+	if err != nil {
+		return nil, err
+	}
+	for i, t := range now {
+		if !t.Equal(s.stamps[i]) {
+			e := &s.m.Entries[i]
+			return nil, fmt.Errorf("send: %s:%s was modified after the walk", e.Root, e.Path)
+		}
+	}
+	return nil, nil
+}
+
+// conv is one attempt: its connections and what the head has acknowledged.
+type conv struct {
+	*sender
+	cancel context.CancelCauseFunc
+	ctrl   *tls.Conn
+	msgs   chan *wire.Envelope // from the reader. Closed when it ends, then readErr is set
+	// readErr is why the reader ended.
+	readErr error
+
+	opening sync.WaitGroup // the data channels open while the control channel talks
+	data    []*tls.Conn
+	dataErr []error
+	wg      sync.WaitGroup // the reader, and the close of every connection
+
+	mu    sync.Mutex // guards acked and p. Progress is called under it, so reports keep their order
+	acked []bool
+	p     wire.Progress
+}
+
+func (s *sender) attempt(ctx context.Context, n int) error {
+	actx, cancel := context.WithCancelCause(ctx)
+	c := &conv{
+		sender:  s,
+		cancel:  cancel,
+		msgs:    make(chan *wire.Envelope),
+		data:    make([]*tls.Conn, s.cfg.Channels),
+		dataErr: make([]error, s.cfg.Channels),
+		acked:   make([]bool, s.m.NumChunks()),
+		p:       wire.Progress{Role: "sender", Attempt: n, ChunksTotal: s.m.NumChunks(), BytesTotal: s.m.TotalBytes()},
+	}
+	// The head learns the channel count from the hello, so it may pair the data channels late.
+	for i := range c.data {
+		c.opening.Go(func() { c.data[i], c.dataErr[i] = c.dial(actx, i+1) })
+	}
+	err := c.mark("connect", nil, nil)
+	if err == nil {
+		c.ctrl, err = c.dial(actx, 0)
+	}
+	if err == nil {
+		c.wg.Go(func() { c.read(actx) })
+		err = c.converse(actx)
+		if cause := context.Cause(actx); err != nil && !isFatal(err) && cause != nil {
+			err = cause
+		} else if err != nil && !isFatal(err) {
+			// The head may have said why before it closed, and its fatal answer must not be retried.
+			_ = c.ctrl.SetReadDeadline(time.Now().Add(grace))
+			for range c.msgs {
+			}
+			if isFatal(c.readErr) {
+				err = c.readErr
+			}
+		}
+	}
+	cancel(nil)
+	c.opening.Wait()
+	c.wg.Wait()
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
+// dial opens one channel and runs TLS on it. The attempt owns the connection:
+// the end of its context closes it, which unblocks any reader or writer.
+func (c *conv) dial(ctx context.Context, channel int) (*tls.Conn, error) {
+	raw, err := c.cfg.Link.Open(ctx, uint16(channel))
+	if err != nil {
+		return nil, err
+	}
+	conn := tls.Client(raw, c.cfg.Keys.ClientTLS("receiver", c.cfg.Session))
+	c.wg.Add(1)
+	context.AfterFunc(ctx, func() {
+		defer c.wg.Done()
+		_ = conn.Close()
+	})
+	if err := conn.HandshakeContext(ctx); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// read takes every control message off the wire, so an ack or an error of the
+// head is seen while the chunks are still being written.
+func (c *conv) read(ctx context.Context) {
+	defer close(c.msgs)
+	for {
+		e, err := wire.ReadMessage(c.ctrl)
+		switch {
+		case err != nil:
+		case e.Type == msgError:
+			err = &wire.Fatal{Err: fmt.Errorf("send: receiver: %s", e.Error)}
+		case e.Type == msgAck:
+			if err = c.mark(stepSend, e.Chunks, nil); err == nil {
+				continue
+			}
+			err = &wire.Fatal{Err: err}
+		}
+		if err != nil {
+			c.readErr = err
+			c.cancel(err)
+			return
+		}
+		select {
+		case c.msgs <- e:
+		case <-ctx.Done():
+			c.readErr = context.Cause(ctx)
+			return
+		}
+	}
+}
+
+func (c *conv) expect(ctx context.Context, typ string) (*wire.Envelope, error) {
+	select {
+	case e, ok := <-c.msgs:
+		if !ok {
+			return nil, c.readErr
+		}
+		if e.Type != typ {
+			return nil, c.abort(fmt.Errorf("send: receiver sent %q, want %q", e.Type, typ))
+		}
+		return e, nil
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
+}
+
+// abort tells the head why the sender gives up, so the head does not wait for
+// another attempt.
+func (c *conv) abort(err error) error {
+	// Best effort: the head may be gone, and err is what the caller must see.
+	_ = c.ctrl.SetWriteDeadline(time.Now().Add(grace))
+	_ = wire.WriteMessage(c.ctrl, &wire.Envelope{Type: msgError, Error: err.Error()})
+	return &wire.Fatal{Err: err}
+}
+
+// open lists the chunks that are not acknowledged.
+func (c *conv) open() []uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var ids []uint64
+	for id, acked := range c.acked {
+		if !acked {
+			ids = append(ids, uint64(id))
+		}
+	}
+	return ids
+}
+
+// mark records chunks as acknowledged (ok) or as open again (bad) and reports.
+func (c *conv) mark(step string, ok, bad []uint64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	set := func(ids []uint64, acked bool) error {
+		for _, id := range ids {
+			_, _, n, err := c.m.Locate(id)
+			if err != nil {
+				return fmt.Errorf("send: receiver named an unknown chunk: %w", err)
+			}
+			switch {
+			case c.acked[id] == acked:
+			case acked:
+				c.p.ChunksDone++
+				c.p.BytesDone += uint64(n)
+			default:
+				c.p.ChunksDone--
+				c.p.BytesDone -= uint64(n)
+			}
+			c.acked[id] = acked
+		}
+		return nil
+	}
+	if err := errors.Join(set(ok, true), set(bad, false)); err != nil {
+		return err
+	}
+	c.p.Step = step
+	if c.cfg.Progress != nil {
+		c.cfg.Progress(c.p)
+	}
+	return nil
+}
+
+func (c *conv) converse(ctx context.Context) error {
+	hello := &wire.Envelope{Type: msgHello, Session: c.cfg.Session, Channels: c.cfg.Channels, Facts: c.cfg.Facts}
+	if err := wire.WriteMessage(c.ctrl, hello); err != nil {
+		return err
+	}
+	e, err := c.expect(ctx, msgHello)
+	if err != nil {
+		return err
+	}
+	if e.Session != "" && e.Session != c.cfg.Session {
+		return c.abort(fmt.Errorf("send: receiver is in session %q, want %q", e.Session, c.cfg.Session))
+	}
+	if err := wire.WriteMessage(c.ctrl, &wire.Envelope{Type: msgManifest, Manifest: c.m}); err != nil {
+		return err
+	}
+	ready, err := c.expect(ctx, msgReady)
+	if err != nil {
+		return err
+	}
+	if ready.Committed {
+		if err := c.mark(msgDone, c.open(), nil); err != nil {
+			return err
+		}
+		// Every writer holds the committed copy. The read only lets the head finish its "done".
+		select {
+		case <-c.msgs:
+		case <-ctx.Done():
+		}
+		return nil
+	}
+	if err := c.mark(stepSend, ready.Chunks, nil); err != nil {
+		return c.abort(err)
+	}
+	if err := c.copyChunks(ctx); err != nil {
+		return err
+	}
+
+	if _, err := c.expect(ctx, msgAttestRequest); err != nil {
+		return err
+	}
+	if err := c.mark(msgAttest, nil, nil); err != nil {
+		return err
+	}
+	facts, err := c.cfg.Attest(ctx, c.m)
+	if err != nil {
+		// Best effort, as in abort: the refusal itself is what the caller must see.
+		_ = c.ctrl.SetWriteDeadline(time.Now().Add(grace))
+		_ = wire.WriteMessage(c.ctrl, &wire.Envelope{Type: msgAttest, Error: err.Error()})
+		return &wire.Fatal{Err: fmt.Errorf("send: attest refused: %w", err)}
+	}
+	if err := wire.WriteMessage(c.ctrl, &wire.Envelope{Type: msgAttest, OK: true, Facts: facts}); err != nil {
+		return err
+	}
+	if _, err := c.expect(ctx, msgDone); err != nil {
+		return err
+	}
+	return c.mark(msgDone, nil, nil)
+}
+
+// copyChunks sends what is not acknowledged until the head has received and
+// verified every chunk.
+func (c *conv) copyChunks(ctx context.Context) error {
+	pending := c.open()
+	for loops := 0; ; loops++ {
+		for round := 1; ; round++ {
+			if round > maxRounds {
+				return c.abort(fmt.Errorf("send: %d chunks still failed after %d rounds", len(pending), maxRounds))
+			}
+			if err := c.sendChunks(pending); err != nil {
+				if fatal, ok := errors.AsType[*wire.Fatal](err); ok {
+					return c.abort(fatal.Err)
+				}
+				return err
+			}
+			sent := &wire.Envelope{Type: msgSent, Count: uint64(len(pending))}
+			if err := wire.WriteMessage(c.ctrl, sent); err != nil {
+				return err
+			}
+			failed, err := c.answer(ctx, msgReceived)
+			if err != nil {
+				return err
+			}
+			step := stepSend
+			if failed == nil {
+				step = "verify"
+			}
+			if err := c.mark(step, pending, failed); err != nil {
+				return c.abort(err)
+			}
+			if failed == nil {
+				break
+			}
+			pending = failed
+		}
+		bad, err := c.answer(ctx, msgVerified)
+		if err != nil || bad == nil {
+			return err
+		}
+		if loops == maxVerifyLoops {
+			return c.abort(fmt.Errorf("send: %d chunks still bad after %d verifications", len(bad), loops+1))
+		}
+		if err := c.mark(stepSend, nil, bad); err != nil {
+			return c.abort(err)
+		}
+		pending = bad
+	}
+}
+
+// answer reads a "received" or "verified". It returns nil for OK, else the
+// chunks to send again, sorted and without repeats.
+func (c *conv) answer(ctx context.Context, typ string) ([]uint64, error) {
+	e, err := c.expect(ctx, typ)
+	if err != nil {
+		return nil, err
+	}
+	ids := slices.Compact(slices.Sorted(slices.Values(e.Chunks)))
+	if e.OK == (len(ids) > 0) {
+		return nil, c.abort(fmt.Errorf("send: %q must either be ok or name chunks", typ))
+	}
+	return ids, nil
+}
+
+// sendChunks writes one round. Each channel takes every n-th chunk of ids, so
+// all channels carry the same share and hold one chunk in memory each.
+func (c *conv) sendChunks(ids []uint64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	c.opening.Wait()
+	if err := errors.Join(c.dataErr...); err != nil {
+		return err
+	}
+	var (
+		wg    sync.WaitGroup
+		once  sync.Once
+		first error
+	)
+	n := min(len(c.data), len(ids))
+	for k := range n {
+		wg.Go(func() {
+			buf := make([]byte, c.m.ChunkSize)
+			for i := k; i < len(ids); i += n {
+				if err := c.sendChunk(c.data[k], ids[i], buf); err != nil {
+					// A failed round ends the attempt, and the close stops the other channels.
+					once.Do(func() {
+						first = err
+						for _, d := range c.data {
+							_ = d.Close()
+						}
+					})
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	return first
+}
+
+// sendChunk reads a chunk once, hashes it and writes the frame. A file that
+// cannot give the chunk is fatal: the manifest is fixed, so a retry reads the same.
+func (c *conv) sendChunk(w io.Writer, id uint64, buf []byte) error {
+	entry, offset, length, err := c.m.Locate(id)
+	if err != nil {
+		return &wire.Fatal{Err: err}
+	}
+	e := &c.m.Entries[entry]
+	f, err := os.Open(c.path(e))
+	if err != nil {
+		return &wire.Fatal{Err: err}
+	}
+	payload := buf[:length]
+	_, err = io.ReadFull(io.NewSectionReader(f, offset, int64(length)), payload)
+	if err = errors.Join(err, f.Close()); err != nil {
+		return &wire.Fatal{Err: fmt.Errorf("send: read chunk %d of %s:%s: %w", id, e.Root, e.Path, err)}
+	}
+	return wire.WriteChunk(w, id, payload, sha256.Sum256(payload))
+}

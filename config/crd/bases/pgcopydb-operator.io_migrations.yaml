@@ -191,6 +191,15 @@ spec:
                     format: int32
                     minimum: 1
                     type: integer
+                  mode:
+                    description: |-
+                      mode selects how the base copy runs. Unset or pgcopydb is the logical copy
+                      with pgcopydb. proxy copies the data directory of a stopped cluster through
+                      a relay and takes its settings from spec.proxy. Immutable.
+                    enum:
+                    - pgcopydb
+                    - proxy
+                    type: string
                   noACL:
                     description: noACL skips GRANT/REVOKE on restore (--no-acl).
                     type: boolean
@@ -602,6 +611,386 @@ spec:
                       Each server is asked for server_version_num, not the spec or image tag.
                     type: boolean
                 type: object
+              proxy:
+                description: proxy configures a Migration with clone.mode proxy, and
+                  is forbidden without it.
+                properties:
+                  approvals:
+                    description: approvals carries the tokens of the gates in status.proxy.gates.
+                      Mutable.
+                    properties:
+                      dataLoss:
+                        description: dataLoss allows a receiver to prune the target
+                          volumes and to delete its backups.
+                        maxLength: 128
+                        type: string
+                      downtime:
+                        description: downtime allows a sender to stop the source.
+                        maxLength: 128
+                        type: string
+                      stopTarget:
+                        description: stopTarget allows a receiver to stop the target
+                          and to take over its address.
+                        maxLength: 128
+                        type: string
+                    type: object
+                  clusterRef:
+                    description: clusterRef names the cluster object of the platform.
+                      Immutable.
+                    properties:
+                      name:
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  link:
+                    description: link configures the connection to the relay. Sender
+                      and receiver only.
+                    properties:
+                      address:
+                        description: address, with mode dial, is the host:port of
+                          the relay.
+                        maxLength: 259
+                        type: string
+                      mode:
+                        description: |-
+                          mode is listen when the relay dials this side, and dial when this side
+                          dials the relay at address.
+                        enum:
+                        - listen
+                        - dial
+                        type: string
+                      service:
+                        description: service, with mode listen, configures the Service
+                          the operator creates.
+                        properties:
+                          annotations:
+                            additionalProperties:
+                              type: string
+                            description: annotations are copied to the Service.
+                            maxProperties: 32
+                            type: object
+                          loadBalancerSourceRanges:
+                            description: loadBalancerSourceRanges limits the clients
+                              of a LoadBalancer Service to these CIDRs.
+                            items:
+                              maxLength: 43
+                              type: string
+                            maxItems: 32
+                            type: array
+                            x-kubernetes-list-type: atomic
+                          type:
+                            description: type is the Service type. Unset means ClusterIP.
+                            enum:
+                            - ClusterIP
+                            - NodePort
+                            - LoadBalancer
+                            type: string
+                        type: object
+                      takeover:
+                        description: takeover, with mode listen, listens behind the
+                          Service of the stopped cluster.
+                        properties:
+                          service:
+                            description: service names a Service without selector
+                              that belongs to the cluster in clusterRef.
+                            maxLength: 63
+                            minLength: 1
+                            type: string
+                        required:
+                        - service
+                        type: object
+                    required:
+                    - mode
+                    type: object
+                  manual:
+                    description: manual names the volumes for platform manual. Immutable.
+                    properties:
+                      exclude:
+                        description: exclude drops the entries a "root:glob" pattern
+                          matches, and all below them.
+                        items:
+                          maxLength: 512
+                          minLength: 1
+                          type: string
+                        maxItems: 64
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      hold:
+                        description: |-
+                          hold names files as "root:path" that the target moves into place last,
+                          when the copy is verified.
+                        items:
+                          maxLength: 512
+                          minLength: 1
+                          type: string
+                        maxItems: 64
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      instances:
+                        description: instances are the target instances a receiver
+                          writes to.
+                        items:
+                          description: ProxyInstance is one target instance. Each
+                            instance gets its own writer.
+                          properties:
+                            name:
+                              description: name becomes part of the names of the writer
+                                Job and of its Service.
+                              maxLength: 63
+                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                              type: string
+                            volumes:
+                              description: volumes are the volumes of this instance,
+                                with the root names of the sender.
+                              items:
+                                description: ProxyVolume is one volume of a database
+                                  instance.
+                                properties:
+                                  claimName:
+                                    description: claimName is the PersistentVolumeClaim
+                                      in the namespace of the Migration.
+                                    maxLength: 253
+                                    minLength: 1
+                                    type: string
+                                  name:
+                                    description: |-
+                                      name is the root name both sides use for this volume, for example pgdata.
+                                      The helper mounts the volume at /roots/<name>.
+                                    maxLength: 63
+                                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                                    type: string
+                                required:
+                                - claimName
+                                - name
+                                type: object
+                              maxItems: 16
+                              minItems: 1
+                              type: array
+                              x-kubernetes-list-map-keys:
+                              - name
+                              x-kubernetes-list-type: map
+                          required:
+                          - name
+                          - volumes
+                          type: object
+                        maxItems: 16
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
+                      only:
+                        description: only keeps, in a root that has a "root:glob"
+                          pattern here, the files a pattern matches.
+                        items:
+                          maxLength: 512
+                          minLength: 1
+                          type: string
+                        maxItems: 64
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      volumes:
+                        description: volumes are the volumes a sender reads.
+                        items:
+                          description: ProxyVolume is one volume of a database instance.
+                          properties:
+                            claimName:
+                              description: claimName is the PersistentVolumeClaim
+                                in the namespace of the Migration.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            name:
+                              description: |-
+                                name is the root name both sides use for this volume, for example pgdata.
+                                The helper mounts the volume at /roots/<name>.
+                              maxLength: 63
+                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                              type: string
+                          required:
+                          - claimName
+                          - name
+                          type: object
+                        maxItems: 16
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
+                    type: object
+                  peerFacts:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      peerFacts are the facts the sender published in its status.proxy.facts,
+                      for a receiver to compare before the relay connects both. Mutable.
+                    maxProperties: 64
+                    type: object
+                  peers:
+                    description: peers configures both legs of a relay. Relay only.
+                    properties:
+                      receiver:
+                        description: ProxyPeer is one leg of a relay.
+                        properties:
+                          address:
+                            description: address, with mode dial, is the host:port
+                              of the peer.
+                            maxLength: 259
+                            type: string
+                          mode:
+                            description: |-
+                              mode is listen when the peer dials the relay, and dial when the relay
+                              dials the peer at address.
+                            enum:
+                            - listen
+                            - dial
+                            type: string
+                        required:
+                        - mode
+                        type: object
+                      sender:
+                        description: ProxyPeer is one leg of a relay.
+                        properties:
+                          address:
+                            description: address, with mode dial, is the host:port
+                              of the peer.
+                            maxLength: 259
+                            type: string
+                          mode:
+                            description: |-
+                              mode is listen when the peer dials the relay, and dial when the relay
+                              dials the peer at address.
+                            enum:
+                            - listen
+                            - dial
+                            type: string
+                        required:
+                        - mode
+                        type: object
+                    required:
+                    - receiver
+                    - sender
+                    type: object
+                  platform:
+                    description: |-
+                      platform names the operator that manages the database, or manual when
+                      the Migration names the volumes itself. Sender and receiver only. Immutable.
+                    enum:
+                    - crunchy-pgo
+                    - percona-pg
+                    - manual
+                    type: string
+                  postCopy:
+                    description: postCopy selects the steps of a receiver after the
+                      target has started.
+                    properties:
+                      fullBackup:
+                        description: fullBackup runs one full backup of the copied
+                          cluster.
+                        type: boolean
+                      recreateStanza:
+                        description: recreateStanza creates the backup stanza again
+                          for the copied cluster.
+                        type: boolean
+                    type: object
+                  role:
+                    description: role is what this Migration does in the run. Immutable.
+                    enum:
+                    - relay
+                    - sender
+                    - receiver
+                    type: string
+                  runAsUser:
+                    default: 26
+                    description: |-
+                      runAsUser is the uid, and on the writers the fsGroup, of the helper pods.
+                      It MUST own the files of the database.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  session:
+                    description: session identifies the run and its key material.
+                      Immutable.
+                    properties:
+                      id:
+                        description: id names the run. The sender, the relay and the
+                          receiver object carry the same id.
+                        maxLength: 32
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                        type: string
+                      secretRef:
+                        description: |-
+                          secretRef names the Secret with the key material of this role, as
+                          "manager proxy keygen" writes it for that role.
+                        properties:
+                          name:
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
+                    required:
+                    - id
+                    - secretRef
+                    type: object
+                  transfer:
+                    description: transfer tunes the copy.
+                    properties:
+                      channels:
+                        default: 4
+                        description: |-
+                          channels is the number of parallel data connections of a sender, and how
+                          many a relay serves: the relay MUST NOT carry less than the sender.
+                          An absent transfer block means 4 too.
+                        format: int32
+                        maximum: 64
+                        minimum: 1
+                        type: integer
+                      chunkSize:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: chunkSize is the size of one piece of a file
+                          that a sender transfers. Unset means 64Mi.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                    type: object
+                required:
+                - role
+                - session
+                type: object
+                x-kubernetes-validations:
+                - message: 'role is immutable: create a separate Migration'
+                  rule: self.role == oldSelf.role
+                - message: 'session is immutable: create a separate Migration'
+                  rule: self.session == oldSelf.session
+                - message: 'platform is immutable: create a separate Migration'
+                  rule: has(self.platform) == has(oldSelf.platform) && (!has(self.platform)
+                    || self.platform == oldSelf.platform)
+                - message: 'clusterRef is immutable: create a separate Migration'
+                  rule: has(self.clusterRef) == has(oldSelf.clusterRef) && (!has(self.clusterRef)
+                    || self.clusterRef == oldSelf.clusterRef)
+                - message: 'manual is immutable: create a separate Migration'
+                  rule: has(self.manual) == has(oldSelf.manual) && (!has(self.manual)
+                    || self.manual == oldSelf.manual)
+                - message: role relay requires peers and forbids platform, clusterRef,
+                    link and manual
+                  rule: self.role != 'relay' || (has(self.peers) && !has(self.platform)
+                    && !has(self.clusterRef) && !has(self.link) && !has(self.manual))
+                - message: roles sender and receiver require platform and link and
+                    forbid peers
+                  rule: self.role == 'relay' || (has(self.platform) && has(self.link)
+                    && !has(self.peers))
+                - message: platform manual requires manual, with volumes for a sender
+                    and instances for a receiver
+                  rule: '!(has(self.platform) && self.platform == ''manual'') || (has(self.manual)
+                    && (self.role != ''sender'' || has(self.manual.volumes)) && (self.role
+                    != ''receiver'' || has(self.manual.instances)))'
               runner:
                 description: runner configures the worker pod.
                 properties:
@@ -1631,7 +2020,9 @@ spec:
                     type: array
                 type: object
               source:
-                description: source is the PostgreSQL endpoint to migrate from. Immutable.
+                description: |-
+                  source is the PostgreSQL endpoint to migrate from. Immutable.
+                  Required unless clone.mode is proxy, which forbids it.
                 properties:
                   database:
                     description: database is the database name to connect to, for
@@ -1931,6 +2322,7 @@ spec:
                 description: |-
                   target is the PostgreSQL endpoint to migrate to. Immutable except
                   synchronousCommit, which applies from the next attempt.
+                  Required unless clone.mode is proxy, which forbids it.
                 properties:
                   database:
                     description: database is the database name to connect to, for
@@ -2291,9 +2683,6 @@ spec:
                       uses the cluster default.
                     type: string
                 type: object
-            required:
-            - source
-            - target
             type: object
             x-kubernetes-validations:
             - message: 'allDatabases cannot be combined with follow.enabled: pgcopydb
@@ -2352,6 +2741,26 @@ spec:
                 || size(self.clone.filters.excludeTables) == 0) && (!has(self.clone.filters.includeOnlySchemas)
                 || size(self.clone.filters.includeOnlySchemas) == 0) && (!has(self.clone.filters.excludeSchemas)
                 || size(self.clone.filters.excludeSchemas) == 0))'
+            - message: clone.mode proxy requires spec.proxy
+              rule: '!(has(self.clone) && has(self.clone.mode) && self.clone.mode
+                == ''proxy'') || has(self.proxy)'
+            - message: clone.mode proxy forbids source, target, follow and verification
+              rule: '!(has(self.clone) && has(self.clone.mode) && self.clone.mode
+                == ''proxy'') || (!has(self.source) && !has(self.target) && !has(self.follow)
+                && !has(self.verification))'
+            - message: source and target are required unless clone.mode is proxy
+              rule: (has(self.clone) && has(self.clone.mode) && self.clone.mode ==
+                'proxy') || (has(self.source) && has(self.target))
+            - message: spec.proxy requires clone.mode proxy
+              rule: (has(self.clone) && has(self.clone.mode) && self.clone.mode ==
+                'proxy') || !has(self.proxy)
+            - message: 'clone.mode is immutable: create a separate Migration'
+              rule: '(has(self.clone) && has(self.clone.mode) ? self.clone.mode :
+                ''pgcopydb'') == (has(oldSelf.clone) && has(oldSelf.clone.mode) ?
+                oldSelf.clone.mode : ''pgcopydb'')'
+            - message: source and target cannot be added or removed
+              rule: has(self.source) == has(oldSelf.source) && has(self.target) ==
+                has(oldSelf.target)
           status:
             description: status reports progress. Conditions are authoritative; phase
               summarizes them.
@@ -2564,6 +2973,150 @@ spec:
                   tablesTotal:
                     format: int64
                     type: integer
+                type: object
+              proxy:
+                description: proxy reports a run with clone.mode proxy.
+                properties:
+                  bytesDone:
+                    description: bytesDone counts the bytes that every writer has
+                      acknowledged.
+                    format: int64
+                    type: integer
+                  bytesTotal:
+                    format: int64
+                    type: integer
+                  chunksDone:
+                    format: int64
+                    type: integer
+                  chunksTotal:
+                    format: int64
+                    type: integer
+                  claim:
+                    description: |-
+                      claim is the claim this run wrote on the cluster object, empty before
+                      the claim and after the release.
+                    type: string
+                  facts:
+                    additionalProperties:
+                      type: string
+                    description: facts are what this side found about its database,
+                      for the peer to compare.
+                    type: object
+                  filesDone:
+                    format: int64
+                    type: integer
+                  filesTotal:
+                    format: int64
+                    type: integer
+                  gates:
+                    description: gates lists the approvals the run waits for.
+                    items:
+                      description: |-
+                        ProxyGate is one approval a run waits for. A human copies token into the
+                        field of spec.proxy.approvals that has the name of the gate.
+                      properties:
+                        allows:
+                          description: allows says what the approval permits.
+                          type: string
+                        name:
+                          description: name is downtime, stopTarget or dataLoss.
+                          type: string
+                        token:
+                          description: token is random, and valid for this object
+                            only.
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                  held:
+                    description: |-
+                      held is true while a failure after a gate keeps the run waiting. The run
+                      continues by itself when the cause is gone.
+                    type: boolean
+                  heldReason:
+                    description: heldReason is the cause of the hold.
+                    type: string
+                  lastError:
+                    description: lastError is the last error a helper reported.
+                    type: string
+                  peers:
+                    description: peers reports both legs of a relay.
+                    items:
+                      description: ProxyPeerStatus is the state of one leg of a relay.
+                      properties:
+                        connected:
+                          description: |-
+                            connected is true while this peer is connected to the relay.
+                            Always written, so a wait for false can match.
+                          type: boolean
+                        role:
+                          description: role is sender or receiver.
+                          type: string
+                      required:
+                      - role
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - role
+                    x-kubernetes-list-type: map
+                  resumes:
+                    description: resumes counts how often the copy went on after an
+                      interruption.
+                    format: int32
+                    type: integer
+                  sessionID:
+                    description: sessionID is the spec.proxy.session.id this status
+                      belongs to.
+                    type: string
+                  step:
+                    description: step is the step of the procedure the run is in.
+                    type: string
+                  takeover:
+                    description: takeover records the address takeover of a listening
+                      helper.
+                    properties:
+                      endpointSlice:
+                        description: endpointSlice is the EndpointSlice the operator
+                          created for that Service.
+                        type: string
+                      service:
+                        description: service is the Service the helper listens behind.
+                        type: string
+                    type: object
+                  writers:
+                    description: writers holds one entry per target instance of a
+                      receiver.
+                    items:
+                      description: ProxyWriterStatus is the state of the writer of
+                        one target instance.
+                      properties:
+                        bytesDurable:
+                          description: bytesDurable counts the bytes this writer has
+                            synced to its volumes.
+                          format: int64
+                          type: integer
+                        instance:
+                          description: instance is the name of the target instance.
+                          type: string
+                        node:
+                          type: string
+                        pod:
+                          type: string
+                        verified:
+                          description: verified is true once the writer has read every
+                            file again and each checksum matched.
+                          type: boolean
+                      required:
+                      - instance
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - instance
+                    x-kubernetes-list-type: map
                 type: object
               replication:
                 description: replication reports streaming state while following.
@@ -3091,6 +3644,15 @@ spec:
                     format: int32
                     minimum: 1
                     type: integer
+                  mode:
+                    description: |-
+                      mode selects how the base copy runs. Unset or pgcopydb is the logical copy
+                      with pgcopydb. proxy copies the data directory of a stopped cluster through
+                      a relay and takes its settings from spec.proxy. Immutable.
+                    enum:
+                    - pgcopydb
+                    - proxy
+                    type: string
                   noACL:
                     description: noACL skips GRANT/REVOKE on restore (--no-acl).
                     type: boolean
@@ -3502,6 +4064,386 @@ spec:
                       Each server is asked for server_version_num, not the spec or image tag.
                     type: boolean
                 type: object
+              proxy:
+                description: proxy configures a Migration with clone.mode proxy, and
+                  is forbidden without it.
+                properties:
+                  approvals:
+                    description: approvals carries the tokens of the gates in status.proxy.gates.
+                      Mutable.
+                    properties:
+                      dataLoss:
+                        description: dataLoss allows a receiver to prune the target
+                          volumes and to delete its backups.
+                        maxLength: 128
+                        type: string
+                      downtime:
+                        description: downtime allows a sender to stop the source.
+                        maxLength: 128
+                        type: string
+                      stopTarget:
+                        description: stopTarget allows a receiver to stop the target
+                          and to take over its address.
+                        maxLength: 128
+                        type: string
+                    type: object
+                  clusterRef:
+                    description: clusterRef names the cluster object of the platform.
+                      Immutable.
+                    properties:
+                      name:
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  link:
+                    description: link configures the connection to the relay. Sender
+                      and receiver only.
+                    properties:
+                      address:
+                        description: address, with mode dial, is the host:port of
+                          the relay.
+                        maxLength: 259
+                        type: string
+                      mode:
+                        description: |-
+                          mode is listen when the relay dials this side, and dial when this side
+                          dials the relay at address.
+                        enum:
+                        - listen
+                        - dial
+                        type: string
+                      service:
+                        description: service, with mode listen, configures the Service
+                          the operator creates.
+                        properties:
+                          annotations:
+                            additionalProperties:
+                              type: string
+                            description: annotations are copied to the Service.
+                            maxProperties: 32
+                            type: object
+                          loadBalancerSourceRanges:
+                            description: loadBalancerSourceRanges limits the clients
+                              of a LoadBalancer Service to these CIDRs.
+                            items:
+                              maxLength: 43
+                              type: string
+                            maxItems: 32
+                            type: array
+                            x-kubernetes-list-type: atomic
+                          type:
+                            description: type is the Service type. Unset means ClusterIP.
+                            enum:
+                            - ClusterIP
+                            - NodePort
+                            - LoadBalancer
+                            type: string
+                        type: object
+                      takeover:
+                        description: takeover, with mode listen, listens behind the
+                          Service of the stopped cluster.
+                        properties:
+                          service:
+                            description: service names a Service without selector
+                              that belongs to the cluster in clusterRef.
+                            maxLength: 63
+                            minLength: 1
+                            type: string
+                        required:
+                        - service
+                        type: object
+                    required:
+                    - mode
+                    type: object
+                  manual:
+                    description: manual names the volumes for platform manual. Immutable.
+                    properties:
+                      exclude:
+                        description: exclude drops the entries a "root:glob" pattern
+                          matches, and all below them.
+                        items:
+                          maxLength: 512
+                          minLength: 1
+                          type: string
+                        maxItems: 64
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      hold:
+                        description: |-
+                          hold names files as "root:path" that the target moves into place last,
+                          when the copy is verified.
+                        items:
+                          maxLength: 512
+                          minLength: 1
+                          type: string
+                        maxItems: 64
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      instances:
+                        description: instances are the target instances a receiver
+                          writes to.
+                        items:
+                          description: ProxyInstance is one target instance. Each
+                            instance gets its own writer.
+                          properties:
+                            name:
+                              description: name becomes part of the names of the writer
+                                Job and of its Service.
+                              maxLength: 63
+                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                              type: string
+                            volumes:
+                              description: volumes are the volumes of this instance,
+                                with the root names of the sender.
+                              items:
+                                description: ProxyVolume is one volume of a database
+                                  instance.
+                                properties:
+                                  claimName:
+                                    description: claimName is the PersistentVolumeClaim
+                                      in the namespace of the Migration.
+                                    maxLength: 253
+                                    minLength: 1
+                                    type: string
+                                  name:
+                                    description: |-
+                                      name is the root name both sides use for this volume, for example pgdata.
+                                      The helper mounts the volume at /roots/<name>.
+                                    maxLength: 63
+                                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                                    type: string
+                                required:
+                                - claimName
+                                - name
+                                type: object
+                              maxItems: 16
+                              minItems: 1
+                              type: array
+                              x-kubernetes-list-map-keys:
+                              - name
+                              x-kubernetes-list-type: map
+                          required:
+                          - name
+                          - volumes
+                          type: object
+                        maxItems: 16
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
+                      only:
+                        description: only keeps, in a root that has a "root:glob"
+                          pattern here, the files a pattern matches.
+                        items:
+                          maxLength: 512
+                          minLength: 1
+                          type: string
+                        maxItems: 64
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      volumes:
+                        description: volumes are the volumes a sender reads.
+                        items:
+                          description: ProxyVolume is one volume of a database instance.
+                          properties:
+                            claimName:
+                              description: claimName is the PersistentVolumeClaim
+                                in the namespace of the Migration.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            name:
+                              description: |-
+                                name is the root name both sides use for this volume, for example pgdata.
+                                The helper mounts the volume at /roots/<name>.
+                              maxLength: 63
+                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                              type: string
+                          required:
+                          - claimName
+                          - name
+                          type: object
+                        maxItems: 16
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
+                    type: object
+                  peerFacts:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      peerFacts are the facts the sender published in its status.proxy.facts,
+                      for a receiver to compare before the relay connects both. Mutable.
+                    maxProperties: 64
+                    type: object
+                  peers:
+                    description: peers configures both legs of a relay. Relay only.
+                    properties:
+                      receiver:
+                        description: ProxyPeer is one leg of a relay.
+                        properties:
+                          address:
+                            description: address, with mode dial, is the host:port
+                              of the peer.
+                            maxLength: 259
+                            type: string
+                          mode:
+                            description: |-
+                              mode is listen when the peer dials the relay, and dial when the relay
+                              dials the peer at address.
+                            enum:
+                            - listen
+                            - dial
+                            type: string
+                        required:
+                        - mode
+                        type: object
+                      sender:
+                        description: ProxyPeer is one leg of a relay.
+                        properties:
+                          address:
+                            description: address, with mode dial, is the host:port
+                              of the peer.
+                            maxLength: 259
+                            type: string
+                          mode:
+                            description: |-
+                              mode is listen when the peer dials the relay, and dial when the relay
+                              dials the peer at address.
+                            enum:
+                            - listen
+                            - dial
+                            type: string
+                        required:
+                        - mode
+                        type: object
+                    required:
+                    - receiver
+                    - sender
+                    type: object
+                  platform:
+                    description: |-
+                      platform names the operator that manages the database, or manual when
+                      the Migration names the volumes itself. Sender and receiver only. Immutable.
+                    enum:
+                    - crunchy-pgo
+                    - percona-pg
+                    - manual
+                    type: string
+                  postCopy:
+                    description: postCopy selects the steps of a receiver after the
+                      target has started.
+                    properties:
+                      fullBackup:
+                        description: fullBackup runs one full backup of the copied
+                          cluster.
+                        type: boolean
+                      recreateStanza:
+                        description: recreateStanza creates the backup stanza again
+                          for the copied cluster.
+                        type: boolean
+                    type: object
+                  role:
+                    description: role is what this Migration does in the run. Immutable.
+                    enum:
+                    - relay
+                    - sender
+                    - receiver
+                    type: string
+                  runAsUser:
+                    default: 26
+                    description: |-
+                      runAsUser is the uid, and on the writers the fsGroup, of the helper pods.
+                      It MUST own the files of the database.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  session:
+                    description: session identifies the run and its key material.
+                      Immutable.
+                    properties:
+                      id:
+                        description: id names the run. The sender, the relay and the
+                          receiver object carry the same id.
+                        maxLength: 32
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                        type: string
+                      secretRef:
+                        description: |-
+                          secretRef names the Secret with the key material of this role, as
+                          "manager proxy keygen" writes it for that role.
+                        properties:
+                          name:
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
+                    required:
+                    - id
+                    - secretRef
+                    type: object
+                  transfer:
+                    description: transfer tunes the copy.
+                    properties:
+                      channels:
+                        default: 4
+                        description: |-
+                          channels is the number of parallel data connections of a sender, and how
+                          many a relay serves: the relay MUST NOT carry less than the sender.
+                          An absent transfer block means 4 too.
+                        format: int32
+                        maximum: 64
+                        minimum: 1
+                        type: integer
+                      chunkSize:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: chunkSize is the size of one piece of a file
+                          that a sender transfers. Unset means 64Mi.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                    type: object
+                required:
+                - role
+                - session
+                type: object
+                x-kubernetes-validations:
+                - message: 'role is immutable: create a separate Migration'
+                  rule: self.role == oldSelf.role
+                - message: 'session is immutable: create a separate Migration'
+                  rule: self.session == oldSelf.session
+                - message: 'platform is immutable: create a separate Migration'
+                  rule: has(self.platform) == has(oldSelf.platform) && (!has(self.platform)
+                    || self.platform == oldSelf.platform)
+                - message: 'clusterRef is immutable: create a separate Migration'
+                  rule: has(self.clusterRef) == has(oldSelf.clusterRef) && (!has(self.clusterRef)
+                    || self.clusterRef == oldSelf.clusterRef)
+                - message: 'manual is immutable: create a separate Migration'
+                  rule: has(self.manual) == has(oldSelf.manual) && (!has(self.manual)
+                    || self.manual == oldSelf.manual)
+                - message: role relay requires peers and forbids platform, clusterRef,
+                    link and manual
+                  rule: self.role != 'relay' || (has(self.peers) && !has(self.platform)
+                    && !has(self.clusterRef) && !has(self.link) && !has(self.manual))
+                - message: roles sender and receiver require platform and link and
+                    forbid peers
+                  rule: self.role == 'relay' || (has(self.platform) && has(self.link)
+                    && !has(self.peers))
+                - message: platform manual requires manual, with volumes for a sender
+                    and instances for a receiver
+                  rule: '!(has(self.platform) && self.platform == ''manual'') || (has(self.manual)
+                    && (self.role != ''sender'' || has(self.manual.volumes)) && (self.role
+                    != ''receiver'' || has(self.manual.instances)))'
               runner:
                 description: runner configures the worker pod.
                 properties:
@@ -4531,7 +5473,9 @@ spec:
                     type: array
                 type: object
               source:
-                description: source is the PostgreSQL endpoint to migrate from. Immutable.
+                description: |-
+                  source is the PostgreSQL endpoint to migrate from. Immutable.
+                  Required unless clone.mode is proxy, which forbids it.
                 properties:
                   database:
                     description: database is the database name to connect to, for
@@ -4831,6 +5775,7 @@ spec:
                 description: |-
                   target is the PostgreSQL endpoint to migrate to. Immutable except
                   synchronousCommit, which applies from the next attempt.
+                  Required unless clone.mode is proxy, which forbids it.
                 properties:
                   database:
                     description: database is the database name to connect to, for
@@ -5191,9 +6136,6 @@ spec:
                       uses the cluster default.
                     type: string
                 type: object
-            required:
-            - source
-            - target
             type: object
             x-kubernetes-validations:
             - message: 'allDatabases cannot be combined with follow.enabled: pgcopydb
@@ -5252,6 +6194,26 @@ spec:
                 || size(self.clone.filters.excludeTables) == 0) && (!has(self.clone.filters.includeOnlySchemas)
                 || size(self.clone.filters.includeOnlySchemas) == 0) && (!has(self.clone.filters.excludeSchemas)
                 || size(self.clone.filters.excludeSchemas) == 0))'
+            - message: clone.mode proxy requires spec.proxy
+              rule: '!(has(self.clone) && has(self.clone.mode) && self.clone.mode
+                == ''proxy'') || has(self.proxy)'
+            - message: clone.mode proxy forbids source, target, follow and verification
+              rule: '!(has(self.clone) && has(self.clone.mode) && self.clone.mode
+                == ''proxy'') || (!has(self.source) && !has(self.target) && !has(self.follow)
+                && !has(self.verification))'
+            - message: source and target are required unless clone.mode is proxy
+              rule: (has(self.clone) && has(self.clone.mode) && self.clone.mode ==
+                'proxy') || (has(self.source) && has(self.target))
+            - message: spec.proxy requires clone.mode proxy
+              rule: (has(self.clone) && has(self.clone.mode) && self.clone.mode ==
+                'proxy') || !has(self.proxy)
+            - message: 'clone.mode is immutable: create a separate Migration'
+              rule: '(has(self.clone) && has(self.clone.mode) ? self.clone.mode :
+                ''pgcopydb'') == (has(oldSelf.clone) && has(oldSelf.clone.mode) ?
+                oldSelf.clone.mode : ''pgcopydb'')'
+            - message: source and target cannot be added or removed
+              rule: has(self.source) == has(oldSelf.source) && has(self.target) ==
+                has(oldSelf.target)
           status:
             description: status reports progress. Conditions are authoritative; phase
               summarizes them.
@@ -5464,6 +6426,150 @@ spec:
                   tablesTotal:
                     format: int64
                     type: integer
+                type: object
+              proxy:
+                description: proxy reports a run with clone.mode proxy.
+                properties:
+                  bytesDone:
+                    description: bytesDone counts the bytes that every writer has
+                      acknowledged.
+                    format: int64
+                    type: integer
+                  bytesTotal:
+                    format: int64
+                    type: integer
+                  chunksDone:
+                    format: int64
+                    type: integer
+                  chunksTotal:
+                    format: int64
+                    type: integer
+                  claim:
+                    description: |-
+                      claim is the claim this run wrote on the cluster object, empty before
+                      the claim and after the release.
+                    type: string
+                  facts:
+                    additionalProperties:
+                      type: string
+                    description: facts are what this side found about its database,
+                      for the peer to compare.
+                    type: object
+                  filesDone:
+                    format: int64
+                    type: integer
+                  filesTotal:
+                    format: int64
+                    type: integer
+                  gates:
+                    description: gates lists the approvals the run waits for.
+                    items:
+                      description: |-
+                        ProxyGate is one approval a run waits for. A human copies token into the
+                        field of spec.proxy.approvals that has the name of the gate.
+                      properties:
+                        allows:
+                          description: allows says what the approval permits.
+                          type: string
+                        name:
+                          description: name is downtime, stopTarget or dataLoss.
+                          type: string
+                        token:
+                          description: token is random, and valid for this object
+                            only.
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                  held:
+                    description: |-
+                      held is true while a failure after a gate keeps the run waiting. The run
+                      continues by itself when the cause is gone.
+                    type: boolean
+                  heldReason:
+                    description: heldReason is the cause of the hold.
+                    type: string
+                  lastError:
+                    description: lastError is the last error a helper reported.
+                    type: string
+                  peers:
+                    description: peers reports both legs of a relay.
+                    items:
+                      description: ProxyPeerStatus is the state of one leg of a relay.
+                      properties:
+                        connected:
+                          description: |-
+                            connected is true while this peer is connected to the relay.
+                            Always written, so a wait for false can match.
+                          type: boolean
+                        role:
+                          description: role is sender or receiver.
+                          type: string
+                      required:
+                      - role
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - role
+                    x-kubernetes-list-type: map
+                  resumes:
+                    description: resumes counts how often the copy went on after an
+                      interruption.
+                    format: int32
+                    type: integer
+                  sessionID:
+                    description: sessionID is the spec.proxy.session.id this status
+                      belongs to.
+                    type: string
+                  step:
+                    description: step is the step of the procedure the run is in.
+                    type: string
+                  takeover:
+                    description: takeover records the address takeover of a listening
+                      helper.
+                    properties:
+                      endpointSlice:
+                        description: endpointSlice is the EndpointSlice the operator
+                          created for that Service.
+                        type: string
+                      service:
+                        description: service is the Service the helper listens behind.
+                        type: string
+                    type: object
+                  writers:
+                    description: writers holds one entry per target instance of a
+                      receiver.
+                    items:
+                      description: ProxyWriterStatus is the state of the writer of
+                        one target instance.
+                      properties:
+                        bytesDurable:
+                          description: bytesDurable counts the bytes this writer has
+                            synced to its volumes.
+                          format: int64
+                          type: integer
+                        instance:
+                          description: instance is the name of the target instance.
+                          type: string
+                        node:
+                          type: string
+                        pod:
+                          type: string
+                        verified:
+                          description: verified is true once the writer has read every
+                            file again and each checksum matched.
+                          type: boolean
+                      required:
+                      - instance
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - instance
+                    x-kubernetes-list-type: map
                 type: object
               replication:
                 description: replication reports streaming state while following.

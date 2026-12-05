@@ -1229,6 +1229,62 @@ func requireMultiArch(t *testing.T, path, platforms string) {
 	}
 }
 
+// A chart check that neither lint target runs guards nothing.
+func TestEveryChartCheckRuns(t *testing.T) {
+	checks, err := filepath.Glob("../../hack/check-chart-*.sh")
+	if err != nil || len(checks) == 0 {
+		t.Fatalf("found no chart check: %v", err)
+	}
+	ci, task := read(t, ciWorkflow), read(t, "../../Taskfile.yml")
+	for _, check := range checks {
+		run := "./hack/" + filepath.Base(check)
+		if !strings.Contains(ci, "run: "+run+"\n") {
+			t.Errorf("ci.yml has no step that runs %s", run)
+		}
+		if !strings.Contains(task, run) {
+			t.Errorf("task lint does not run %s", run)
+		}
+	}
+}
+
+// Proxy mode is opt-in: a default that turned it on would add a relay and
+// manager settings to every existing install on upgrade.
+func TestChartProxyModeIsOffAndDocumented(t *testing.T) {
+	var values map[string]any
+	if err := yaml.Unmarshal([]byte(read(t, chartValues)), &values); err != nil {
+		t.Fatalf("parse chart values: %v", err)
+	}
+	readme := read(t, chartReadme)
+	for _, block := range []string{"proxy", "relay"} {
+		keys, ok := values[block].(map[string]any)
+		if !ok {
+			t.Fatalf("chart values have no %s block", block)
+		}
+		if enabled, ok := keys["enabled"].(bool); !ok || enabled {
+			t.Errorf("%s.enabled is %v, want false", block, keys["enabled"])
+		}
+		for _, key := range leafKeys(block, keys) {
+			if !strings.Contains(readme, "| `"+key+"` |") {
+				t.Errorf("chart README has no table row for %s", key)
+			}
+		}
+	}
+}
+
+// leafKeys lists the dotted paths of the values below prefix. An empty map is
+// a leaf, because the chart takes it verbatim (resources, annotations).
+func leafKeys(prefix string, values map[string]any) []string {
+	var keys []string
+	for name, value := range values {
+		if nested, ok := value.(map[string]any); ok && len(nested) > 0 {
+			keys = append(keys, leafKeys(prefix+"."+name, nested)...)
+			continue
+		}
+		keys = append(keys, prefix+"."+name)
+	}
+	return keys
+}
+
 // The pinned pgcopydb version is a runtime exact-match allowlist, not a
 // hint: charts/values.yaml feeds gateScript()'s shell case, so an unlisted
 // version matches nothing and fails closed with no error logged anywhere.

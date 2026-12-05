@@ -62,6 +62,8 @@ func fullMigration() *Migration {
 	ttl := int32(600)
 	lagBytes := int64(1234)
 	workerLag := int64(99)
+	runAsUser := int64(1001)
+	chunk := resource.MustParse("64Mi")
 	// Fixed so two fullMigration() calls compare equal.
 	now := metav1.NewTime(time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC))
 	return &Migration{
@@ -84,6 +86,7 @@ func fullMigration() *Migration {
 			},
 			Target: PostgresConnection{URISecretRef: secretRef("dsn", "uri"), SynchronousCommit: SynchronousCommitLocal},
 			Clone: CloneOptions{
+				Mode:         CloneModeProxy,
 				AllDatabases: true,
 				TableJobs:    4, IndexJobs: 4, RestoreJobs: 2, LargeObjectsJobs: 2,
 				SplitTablesLargerThan: &split, SplitMaxParts: 8,
@@ -117,6 +120,34 @@ func fullMigration() *Migration {
 				AllowMissingReplicaIdentity: []string{"public.log"},
 				MaxCatchupLag:               &lag,
 				HoldSnapshot:                true,
+			},
+			Proxy: &ProxySpec{
+				Role:       ProxyRoleReceiver,
+				Session:    ProxySession{ID: "move-01", SecretRef: ProxyLocalRef{Name: "proxy-move-01"}},
+				Platform:   ProxyPlatformManual,
+				ClusterRef: &ProxyLocalRef{Name: "db"},
+				RunAsUser:  &runAsUser,
+				Link: &ProxyLink{
+					Mode: ProxyLinkListen, Address: "relay.example:5432",
+					Takeover: &ProxyTakeover{Service: "db-ha"},
+					Service: &ProxyLinkService{
+						Type: corev1.ServiceTypeLoadBalancer, Annotations: map[string]string{"a": "b"},
+						LoadBalancerSourceRanges: []string{"192.0.2.0/24"},
+					},
+				},
+				Transfer:  ProxyTransfer{Channels: 8, ChunkSize: &chunk},
+				Approvals: ProxyApprovals{Downtime: "t1", StopTarget: "t2", DataLoss: "t3"},
+				PostCopy:  ProxyPostCopy{RecreateStanza: true, FullBackup: true},
+				PeerFacts: map[string]string{"systemIdentifier": "1"},
+				Peers: &ProxyPeers{
+					Sender:   ProxyPeer{Mode: ProxyLinkDial, Address: "source.example:5432"},
+					Receiver: ProxyPeer{Mode: ProxyLinkListen},
+				},
+				Manual: &ProxyManual{
+					Volumes:   []ProxyVolume{{Name: "pgdata", ClaimName: "src-data"}},
+					Instances: []ProxyInstance{{Name: "a", Volumes: []ProxyVolume{{Name: "pgdata", ClaimName: "dst-a-data"}}}},
+					Exclude:   []string{"pgdata:lost+found"}, Only: []string{"pgdata:base/*"}, Hold: []string{"pgdata:global/pg_control"},
+				},
 			},
 			Cutover:      CutoverSpec{Mode: CutoverAutomatic, Approved: true},
 			Verification: &VerificationOptions{Schema: true, Data: true, Rehearsal: true},
@@ -175,6 +206,18 @@ func fullMigration() *Migration {
 				BytesDone:  resource.NewQuantity(512, resource.BinarySI),
 				ObservedAt: &now,
 			},
+			Proxy: &ProxyStatus{
+				Step: "Copy", SessionID: "move-01",
+				Peers:      []ProxyPeerStatus{{Role: ProxyRoleSender, Connected: true}},
+				Facts:      map[string]string{"systemIdentifier": "1"},
+				Gates:      []ProxyGate{{Name: "dataLoss", Token: "t3", Allows: "pruning the target volumes"}},
+				BytesTotal: 1024, BytesDone: 512, ChunksTotal: 4, ChunksDone: 2, FilesTotal: 2, FilesDone: 1,
+				Writers: []ProxyWriterStatus{{
+					Instance: "a", Pod: "full-proxy-write-a-x", Node: "node-a", BytesDurable: 512, Verified: true,
+				}},
+				Takeover: &ProxyTakeoverStatus{Service: "db-ha", EndpointSlice: "db-ha-proxy"},
+				Claim:    "ns/full", Resumes: 1, Held: true, HeldReason: "RelayUnreachable", LastError: "connection reset",
+			},
 			Replication: &ReplicationStatus{
 				SlotName: "slot_1", WriteLSN: "0/20", ReplayLSN: "0/10",
 				Endpos: "0/30", LagBytes: &lagBytes,
@@ -224,6 +267,8 @@ func TestDeepCopy_EqualAndUnaliased(t *testing.T) {
 		m.Status.Progress, m.Status.Replication, &m.Status.Replication.Workers[0], m.Status.RetryGate, m.Status.SnapshotHolder, m.Status.VerificationRehearsal,
 		m.Status.ForeignKeysViolated, m.Status.ForeignKeysUnvalidated,
 		&m.Status.Verification[0], &m.Status.VerificationProgress[0], &m.Status.VerificationProgress[0].InFlight[0],
+		m.Spec.Proxy, m.Spec.Proxy.Link, m.Spec.Proxy.Peers, m.Spec.Proxy.Manual, &m.Spec.Proxy.Manual.Instances[0],
+		m.Status.Proxy, &m.Status.Proxy.Writers[0],
 	}
 	for _, obj := range objs {
 		v := reflect.ValueOf(obj)
@@ -259,6 +304,24 @@ func TestDeepCopy_EqualAndUnaliased(t *testing.T) {
 	c.Spec.Runner.NodeSelector["zone"] = mutated
 	c.Spec.Runner.Tolerations[0].Key = mutated
 	*c.Spec.TTLSecondsAfterFinished = 1
+	*c.Spec.Proxy.RunAsUser = 1
+	c.Spec.Proxy.ClusterRef.Name = mutated
+	c.Spec.Proxy.Link.Takeover.Service = mutated
+	c.Spec.Proxy.Link.Service.Annotations["a"] = mutated
+	c.Spec.Proxy.Link.Service.LoadBalancerSourceRanges[0] = mutated
+	*c.Spec.Proxy.Transfer.ChunkSize = resource.MustParse("9Gi")
+	c.Spec.Proxy.PeerFacts["systemIdentifier"] = mutated
+	c.Spec.Proxy.Peers.Sender.Address = mutated
+	c.Spec.Proxy.Manual.Volumes[0].ClaimName = mutated
+	c.Spec.Proxy.Manual.Instances[0].Volumes[0].ClaimName = mutated
+	c.Spec.Proxy.Manual.Exclude[0] = mutated
+	c.Spec.Proxy.Manual.Only[0] = mutated
+	c.Spec.Proxy.Manual.Hold[0] = mutated
+	c.Status.Proxy.Peers[0].Role = mutated
+	c.Status.Proxy.Facts["systemIdentifier"] = mutated
+	c.Status.Proxy.Gates[0].Token = mutated
+	c.Status.Proxy.Writers[0].Pod = mutated
+	c.Status.Proxy.Takeover.Service = mutated
 	c.Status.Conditions[0].Reason = mutated
 	*c.Status.Progress.BytesDone = resource.MustParse("9Gi")
 	c.Status.Progress.ObservedAt.Time = time.Unix(1, 0)

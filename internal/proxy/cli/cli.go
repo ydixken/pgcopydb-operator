@@ -1,0 +1,302 @@
+/*
+Copyright 2026 pgcopydb-operator contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package cli is the command line of proxy mode: `manager proxy <subcommand>`.
+// It only turns flags and files into the configuration of the role packages.
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"syscall"
+
+	"github.com/ydixken/pgcopydb-operator/internal/proxy/link"
+	"github.com/ydixken/pgcopydb-operator/internal/proxy/manifest"
+	"github.com/ydixken/pgcopydb-operator/internal/proxy/receive"
+	"github.com/ydixken/pgcopydb-operator/internal/proxy/send"
+	"github.com/ydixken/pgcopydb-operator/internal/proxy/session"
+	"github.com/ydixken/pgcopydb-operator/internal/proxy/wire"
+	"github.com/ydixken/pgcopydb-operator/internal/proxy/write"
+)
+
+const usage = "usage: manager proxy keygen|relay|send|receive|write|install [flags]"
+
+// usageError marks a command line that cannot be run as it is. It exits with 2.
+type usageError struct{ error }
+
+type command func(ctx context.Context, fs *flag.FlagSet, args []string, stdout io.Writer) error
+
+var commands = map[string]command{
+	"keygen":  runKeygen,
+	"relay":   runRelay,
+	"send":    runSend,
+	"receive": runReceive,
+	"write":   runWrite,
+	"install": runInstall,
+}
+
+// Main runs `manager proxy <subcommand> [flags]` and returns the exit code.
+// args starts at the subcommand.
+func Main(args []string, stdout, stderr io.Writer) int {
+	// A pod is stopped with SIGTERM. The roles then close their connections and files in order.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return run(ctx, args, stdout, stderr)
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	// Nothing can be done about a failed write to stderr, here and below.
+	if len(args) == 0 || commands[args[0]] == nil {
+		_, _ = fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	fs := flag.NewFlagSet("manager proxy "+args[0], flag.ContinueOnError)
+	// The flag package would print an error and the whole flag list. One line is enough.
+	fs.SetOutput(io.Discard)
+	err := commands[args[0]](ctx, fs, args[1:], stdout)
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, flag.ErrHelp):
+		fs.SetOutput(stderr)
+		fs.Usage()
+		return 0
+	}
+	_, _ = fmt.Fprintf(stderr, "%s: %v\n", fs.Name(), err)
+	if _, ok := errors.AsType[usageError](err); ok {
+		return 2
+	}
+	return 1
+}
+
+// parse reads the flags and refuses what the flag package lets pass: a stray
+// argument and a required flag that is missing.
+func parse(fs *flag.FlagSet, args []string, required ...string) error {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		return usageError{err}
+	}
+	if fs.NArg() > 0 {
+		return usageError{fmt.Errorf("unexpected argument %q", fs.Arg(0))}
+	}
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	for _, name := range required {
+		if !set[name] {
+			return usageError{fmt.Errorf("--%s is required", name)}
+		}
+	}
+	return nil
+}
+
+// list registers a flag that may be given more than once.
+func list(fs *flag.FlagSet, name, text string) *[]string {
+	var values []string
+	fs.Func(name, text+" (repeatable)", func(s string) error {
+		values = append(values, s)
+		return nil
+	})
+	return &values
+}
+
+// pairs registers a K=V flag that may be given more than once.
+func pairs(fs *flag.FlagSet, name, text string) map[string]string {
+	values := map[string]string{}
+	fs.Func(name, text+" (repeatable)", func(s string) error {
+		k, v, ok := strings.Cut(s, "=")
+		if !ok || k == "" {
+			return errors.New("want K=V")
+		}
+		values[k] = v
+		return nil
+	})
+	return values
+}
+
+func rootFlag(fs *flag.FlagSet) *[]manifest.RootDir {
+	var roots []manifest.RootDir
+	fs.Func("root", "NAME=DIR, one root of the copy (repeatable)", func(s string) error {
+		name, dir, ok := strings.Cut(s, "=")
+		if !ok || name == "" || dir == "" {
+			return errors.New("want NAME=DIR")
+		}
+		roots = append(roots, manifest.RootDir{Name: name, Dir: dir})
+		return nil
+	})
+	return &roots
+}
+
+// peerFlags are the flags that every role with key material has.
+func peerFlags(fs *flag.FlagSet) (id, keys *string) {
+	return fs.String("session", "", "session id"), fs.String("keys", "", "directory written by keygen")
+}
+
+type linkFlags struct {
+	mode, address *string
+}
+
+func registerLink(fs *flag.FlagSet) linkFlags {
+	return linkFlags{
+		mode:    fs.String("link-mode", "", "dial: connect to the relay. listen: the relay connects to this side"),
+		address: fs.String("link-address", "", "the relay address to dial, or the address to bind"),
+	}
+}
+
+func (f linkFlags) open(id string, role wire.Role, peer *session.Peer) (link.Link, error) {
+	if *f.mode != "dial" && *f.mode != "listen" {
+		return nil, usageError{fmt.Errorf("--link-mode %q is neither dial nor listen", *f.mode)}
+	}
+	return link.New(link.Config{Mode: *f.mode, Address: *f.address, Session: id, Role: role, Key: peer.RelayKey()})
+}
+
+// progress prints every report as one JSON line. The operator reads the last line of the Job log.
+func progress(stdout io.Writer) func(wire.Progress) {
+	var mu sync.Mutex
+	enc := json.NewEncoder(stdout)
+	return func(p wire.Progress) {
+		mu.Lock()
+		defer mu.Unlock()
+		// A closed stdout must not stop a copy.
+		_ = enc.Encode(p)
+	}
+}
+
+func runKeygen(_ context.Context, fs *flag.FlagSet, args []string, _ io.Writer) error {
+	id := fs.String("session", "", "session id")
+	out := fs.String("out", "", "directory that gets relay/, sender/ and receiver/")
+	if err := parse(fs, args, "session", "out"); err != nil {
+		return err
+	}
+	return session.Generate(*id, *out)
+}
+
+func runSend(ctx context.Context, fs *flag.FlagSet, args []string, stdout io.Writer) error {
+	id, keys := peerFlags(fs)
+	lf := registerLink(fs)
+	channels := fs.Int("channels", 4, "data channels")
+	chunkSize := fs.Int64("chunk-size", 64<<20, "chunk size in bytes")
+	retryFor := fs.Duration("retry-for", 0, "how long a failed attempt may be followed by a new one, 0 is one attempt")
+	roots := rootFlag(fs)
+	exclude := list(fs, "exclude", "ROOT:GLOB, entries to leave out")
+	only := list(fs, "only", "ROOT:GLOB, the only files to take from that root")
+	hold := list(fs, "hold", "ROOT:PATH, a file that reaches its place only at the commit")
+	identity := pairs(fs, "identity", "K=V, part of the identity of the copy")
+	facts := pairs(fs, "fact", "K=V, a fact for the receiver")
+	if err := parse(fs, args, "session", "keys", "link-mode", "link-address", "root"); err != nil {
+		return err
+	}
+	peer, err := session.Load(*keys, "sender")
+	if err != nil {
+		return err
+	}
+	l, err := lf.open(*id, wire.RoleSender, peer)
+	if err != nil {
+		return err
+	}
+	err = send.Run(ctx, send.Config{
+		Link:     l,
+		Keys:     peer,
+		Session:  *id,
+		Channels: *channels,
+		Roots:    *roots,
+		Manifest: manifest.Options{ChunkSize: *chunkSize, Exclude: *exclude, Only: *only, Held: *hold, Identity: identity},
+		Facts:    facts,
+		Progress: progress(stdout),
+		RetryFor: *retryFor,
+	})
+	return errors.Join(err, l.Close())
+}
+
+func runReceive(ctx context.Context, fs *flag.FlagSet, args []string, stdout io.Writer) error {
+	id, keys := peerFlags(fs)
+	lf := registerLink(fs)
+	retryFor := fs.Duration("retry-for", 0, "how long a failed attempt may be followed by a new one, 0 is one attempt")
+	writers := list(fs, "writer", "ADDR of a writer")
+	facts := pairs(fs, "fact", "K=V, a fact for the sender")
+	if err := parse(fs, args, "session", "keys", "link-mode", "link-address", "writer"); err != nil {
+		return err
+	}
+	peer, err := session.Load(*keys, "receiver")
+	if err != nil {
+		return err
+	}
+	l, err := lf.open(*id, wire.RoleReceiver, peer)
+	if err != nil {
+		return err
+	}
+	err = receive.Run(ctx, receive.Config{
+		Link:     l,
+		Keys:     peer,
+		Session:  *id,
+		Writers:  *writers,
+		Facts:    facts,
+		Progress: progress(stdout),
+		RetryFor: *retryFor,
+	})
+	return errors.Join(err, l.Close())
+}
+
+func runWrite(ctx context.Context, fs *flag.FlagSet, args []string, stdout io.Writer) error {
+	id, keys := peerFlags(fs)
+	listen := fs.String("listen", "", "address the head connects to")
+	roots := rootFlag(fs)
+	if err := parse(fs, args, "session", "keys", "listen", "root"); err != nil {
+		return err
+	}
+	peer, err := session.Load(*keys, "writer")
+	if err != nil {
+		return err
+	}
+	w, err := write.New(write.Config{Listen: *listen, Keys: peer, Session: *id, Roots: *roots, Progress: progress(stdout)})
+	if err != nil {
+		return err
+	}
+	return w.Run(ctx)
+}
+
+// runInstall copies this executable, so an init container can hand it to a
+// container whose image does not hold it.
+func runInstall(_ context.Context, fs *flag.FlagSet, args []string, _ io.Writer) error {
+	to := fs.String("to", "", "path the executable is copied to")
+	if err := parse(fs, args, "to"); err != nil {
+		return err
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	src, err := os.Open(self)
+	if err != nil {
+		return err
+	}
+	dst, err := os.OpenFile(*to, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
+	if err != nil {
+		return errors.Join(err, src.Close())
+	}
+	_, err = io.Copy(dst, src)
+	// The umask and the mode of a file that was there before must not decide whether the copy can run.
+	return errors.Join(err, dst.Chmod(0o755), dst.Close(), src.Close())
+}

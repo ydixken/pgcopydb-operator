@@ -39,6 +39,11 @@ The one exception is a resumed Migration.
 While the gate holds its next attempt, the phase moves from `Suspended` to the phase where that attempt resumes.
 Thus the phase no longer reads as suspended.
 
+A Migration with `spec.clone.mode: proxy` uses four of these phases.
+It is `Validating` until its Jobs and Services exist, and it is `Cloning` while its Job runs.
+Then it is `Completed` or `Failed`.
+A relay Migration stays in `Cloning` until you delete it.
+
 ### Inside `Cloning` and `Finalizing`
 
 pgcopydb does not run its steps in sequence.
@@ -74,7 +79,7 @@ Zero on both counts is the unknown answer, not the tail, so the phase stays wher
 ## Condition types
 
 We named each type for what `True` means.
-Eight are normal-true: True is the desired state.
+Nine are normal-true: True is the desired state.
 Six are abnormal-true: True reports a problem.
 `Failed` means the migration ended in failure.
 `CommitsBlocked`, `RetryHeld`, and `CutoverStalled` report a wait that clears once its cause is gone.
@@ -90,6 +95,7 @@ Six are abnormal-true: True reports a problem.
 | `CutoverStalled` | abnormal-true | pgcopydb reached endpos, but the follow worker did not exit within 15 minutes. |
 | `OwnershipApplied` | normal-true | The restored objects belong to `clone.ownerAfterRestore`. The condition is present only when the spec sets that field. |
 | `Verified` | normal-true | Every requested `pgcopydb compare` found source and target matching. |
+| `PeersConnected` | normal-true | The relay pairs the sender and the receiver of a proxy session. The condition is present only on a Migration with `spec.proxy.role: relay`. |
 | `Complete` | normal-true | The migration finished. Terminal and absorbing. |
 | `Failed` | abnormal-true | The migration failed for good. Terminal and absorbing. |
 | `CommitsBlocked` | abnormal-true | Two progress samples in a row found a target session of the migration role whose commit waits for a synchronous standby. That wait is 30 seconds or more. The condition is present from the first sample on. |
@@ -107,6 +113,15 @@ This table lists every reason that the controller sets, spelled exactly as it ap
 | `Validated` | `Unknown` | `PreflightRunning` | The preflight Job is running. When its pod cannot start, the message carries the kubelet reason verbatim (misnamed Secret, unschedulable). |
 | `Validated` | `False` | `InvalidSpec` | The controller cannot render the spec into a worker Job. The Migration fails terminally with the same reason. |
 | `Validated` | `False` | `PreflightFailed` | A preflight test failed. The failed test can be connectivity, a PgBouncer in the source or target connection, the `synchronousCommit` test, or selected extension availability or ownership. It can also be a target clone privilege, a source table that row-level security would filter, or an all-databases superuser or database-listing probe. Or it can be a follow prerequisite, including unlogged tables in scope. The message names the failed test and the recovery action. A `superuserSecretRef` hint applies only to grant remediation. When the preflight log stays unreadable for two minutes after the Job fails, the message carries the read error and the Job name instead. Terminal. |
+| `Validated` | `False` | `UnsupportedMode` | The Migration has `spec.clone.mode: proxy`, and proxy mode is disabled in this install. The operator creates nothing and does not set `Failed`, because a different install of the operator can own the copy. See [Proxy mode](../configuration.md#proxy-mode). |
+| `Validated` | `False` | `PlatformUnsupported` | A proxy Migration names a `spec.proxy.platform` that the operator cannot run. The operator runs only `manual`. The result is terminal. |
+| `Validated` | `False` | `TakeoverUnsupported` | A proxy Migration sets `spec.proxy.link.takeover`, and the operator cannot do the takeover of an address. Use `spec.proxy.link.service`. The result is terminal. |
+| `Validated` | `False` | `ProxyImageUnset` | Proxy mode is enabled, but the install names no image for the helper Jobs (`PGCOPYDB_PROXY_IMAGE` on the manager). The operator creates nothing and does not set `Failed`. |
+| `Validated` | `False` | `RelayNamespaceMismatch` | A relay Migration is not in the namespace of the operator. The relay reads the session Secret only there. The operator registers nothing and does not set `Failed`. |
+| `Validated` | `False` | `RelayNotConfigured` | A relay Migration is in an install that has no relay (`PGCOPYDB_RELAY_URL` on the manager). The operator does not set `Failed`. |
+| `PeersConnected` | `True` | `Paired` | The relay pairs the sender and the receiver. The message counts the paired channels. |
+| `PeersConnected` | `False` | `NotPaired` | The relay has the session, and it waits for the sender, the receiver or both. |
+| `PeersConnected` | `Unknown` | `RelayUnreachable` | The relay did not answer, or it refused the session. The message and `status.proxy.lastError` contain the error. The operator asks again on the next pass. |
 | `CloneCompleted` | `False` | `CloneRunning` | A worker attempt is running the base copy. |
 | `CloneCompleted` | `False` | `CopyingData` | The probe saw copy, index or vacuum workers of this attempt connected to the target. This reason replaces `CloneRunning` for the rest of the attempt. The phase cannot reach `Finalizing` before the controller sets this reason. |
 | `CloneCompleted` | `False` | `CloneMarkerSeen` | Live migration: pgcopydb logged that the base copy finished, but a fresh database sample is not yet available. The reason remains until a sample shows that the copy finished. |
@@ -171,6 +186,9 @@ This table lists every reason that the controller sets, spelled exactly as it ap
 | `Failed` | `True` | `CloneIncomplete` | A clone-only worker exited 0 while pgcopydb's catalog counted tables that were not done. Do not use the target as a complete copy. |
 | `Failed` | `True` | `DrainIncomplete` | Cutover drain verification refuted completeness. |
 | `Failed` | `True` | `OwnershipFailed` | The ownership handover failed. The data is on the target. |
+| `Failed` | `True` | `PlatformUnsupported` | A proxy Migration names a platform that the operator cannot run. See the `Validated` reason. |
+| `Failed` | `True` | `TakeoverUnsupported` | A proxy Migration sets `spec.proxy.link.takeover`. See the `Validated` reason. |
+| `Failed` | `True` | `ProxyJobFailed` | The send Job, the receive Job or a writer Job of a proxy Migration failed. The message names the Job and contains its last log line or the failure message of the Job. The operator does not start the Job again. |
 
 Two of those terminal reasons need a recovery step rather than a new Migration.
 On `DrainIncomplete`, do not switch applications to the target.
@@ -206,6 +224,10 @@ Terminal failures also emit a Warning event whose reason equals the `Failed` con
 | `CutoverStalled` | Warning | `CutoverStalled` turned `True` (action `ObserveFollow`): once on each entry into `True`. |
 | `RetryHeld` | Warning | The retry gate holds the next attempt (action `Retry`): when a hold gets its first result, and whenever its reason changes. `GateProbing` emits none, because every retry passes through it. |
 | `WorkerZombie` | Warning | The pgcopydb supervisor died, but a child process kept the worker pod alive (upstream pgcopydb 0.18 defect). The operator deleted the pod so that the normal retry could run. |
+| `UnsupportedMode` | Warning | A Migration has `spec.clone.mode: proxy`, and proxy mode is disabled in this install. The action is `Validate`. The operator emits this event once for each refusal. |
+| `ProxyImageUnset` | Warning | Proxy mode is enabled, but the install names no image for the helper Jobs. The action is `Validate`. The operator emits this event once for each refusal. |
+| `RelayNamespaceMismatch` | Warning | A relay Migration is not in the namespace of the operator. The action is `Validate`. The operator emits this event once for each refusal. |
+| `RelayNotConfigured` | Warning | A relay Migration is in an install that has no relay. The action is `Validate`. The operator emits this event once for each refusal. |
 | `PreflightStarted` | Normal | The controller created the preflight Job. |
 | `PreflightPassed` | Normal | Every preflight test passed. The message counts the tests and the applied grants. In a dry run, it counts the grants that would be applied, in place of the applied grants. |
 | `PreflightRemediated` | Normal | The preflight applied missing grants through `superuserSecretRef`. There is one event per tier (clone, follow), and each message lists the exact statements of that tier. |

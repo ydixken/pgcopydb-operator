@@ -22,6 +22,18 @@ func backendFor(m *v1beta1.Migration) (v1beta1.MigrationEngine, error) {
 	}
 }
 
+// unsupportedEngineMessage explains why the engine dispatch rejects m. err is backendFor's.
+func unsupportedEngineMessage(m *v1beta1.Migration, err error) string {
+	if err != nil {
+		return err.Error()
+	}
+	msg := "rpgmigrate backend is not implemented or qualified"
+	if err := validateNativeConfig(m, nil); err != nil {
+		msg += ": " + err.Error()
+	}
+	return msg
+}
+
 // This checks a qualified profile, not whether a runner actually implements its capabilities.
 func validateNativeConfig(m *v1beta1.Migration, capabilities []native.Capability) error {
 	engine, err := backendFor(m)
