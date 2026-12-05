@@ -559,6 +559,21 @@ var _ = Describe("Proxy mode on a managed platform", func() {
 		Expect(jobs).To(BeEmpty())
 	})
 
+	It("follows a send Job that finished to its end when the connector refuses the volumes then", func() {
+		m := sender("mp-done")
+		create(m)
+		f := newFakePlatform("PostgresCluster")
+		r := managedReconciler(f)
+		until(r, f, m.Name, proxyStepCopy)
+		pass(r, f, m.Name)
+		finishJob(ctx, "mp-done-proxy-send", true)
+		// The copy is on the target: a mark that somebody removed from the source must not hold the release.
+		f.errs["Volumes"] = &platform.Refusal{Reason: platform.ReasonInstanceNotFound, Err: errors.New("no held StatefulSet")}
+		_, got := pass(r, f, m.Name)
+		Expect(got.Status.Proxy.Step).To(Equal(proxyStepReleaseSource))
+		expectCondition(got, v1beta1.ConditionCloneCompleted, metav1.ConditionTrue, "CloneSucceeded")
+	})
+
 	It("holds a sender at the downtime gate until the approval equals the UID of the cluster object", func() {
 		m := managedProxyMigration("mp-gate", v1beta1.ProxyRoleSender)
 		create(m)

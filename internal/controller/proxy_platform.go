@@ -597,19 +597,18 @@ func proxySourceLayout(p *v1beta1.ProxySpec, volumes v1beta1.ProxyVolumes) proxy
 }
 
 func (run *proxyRun) copySource(ctx context.Context) (*platform.Wait, error) {
-	volumes, err := run.source.Volumes(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return run.copy(ctx, proxySourceLayout(run.m.Spec.Proxy, volumes))
+	return run.copy(ctx, func() (proxyLayout, error) {
+		volumes, err := run.source.Volumes(ctx)
+		return proxySourceLayout(run.m.Spec.Proxy, volumes), err
+	})
 }
 
 func (run *proxyRun) copyTarget(ctx context.Context) (*platform.Wait, error) {
-	instances, err := run.target.Instances(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if wait, err := run.copy(ctx, proxyLayout{Instances: instances}); wait != nil || err != nil {
+	wait, err := run.copy(ctx, func() (proxyLayout, error) {
+		instances, err := run.target.Instances(ctx)
+		return proxyLayout{Instances: instances}, err
+	})
+	if wait != nil || err != nil {
 		return wait, err
 	}
 	// Patroni gets this identifier, so the run does not go on without it.
@@ -622,7 +621,8 @@ func (run *proxyRun) copyTarget(ctx context.Context) (*platform.Wait, error) {
 
 // copy does what reconcileProxyCopy does between its validation and its
 // completion: it creates the children and follows the main Job to its end.
-func (run *proxyRun) copy(ctx context.Context, layout proxyLayout) (*platform.Wait, error) {
+// It asks for the layout only while the Job can still need a child.
+func (run *proxyRun) copy(ctx context.Context, layoutOf func() (proxyLayout, error)) (*platform.Wait, error) {
 	r, m, st := run.r, run.m, run.m.Status.Proxy
 	job, err := r.proxyJob(ctx, m, proxyJobName(m))
 	if err != nil {
@@ -633,7 +633,12 @@ func (run *proxyRun) copy(ctx context.Context, layout proxyLayout) (*platform.Wa
 		done, ok = jobFinished(job)
 	}
 	// A finished Job needs no children: creating them again would start the writers again.
+	// It also needs no volumes, so a connector that refuses them now does not keep a finished copy from its end.
 	if !done {
+		layout, err := layoutOf()
+		if err != nil {
+			return nil, err
+		}
 		ready, failure, err := r.ensureProxyChildren(ctx, m, run.image, layout)
 		switch {
 		case err != nil:
