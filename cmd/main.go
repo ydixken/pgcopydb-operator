@@ -46,6 +46,7 @@ import (
 	"github.com/ydixken/pgcopydb-operator/internal/metrics"
 	"github.com/ydixken/pgcopydb-operator/internal/podexec"
 	"github.com/ydixken/pgcopydb-operator/internal/progress"
+	proxycli "github.com/ydixken/pgcopydb-operator/internal/proxy/cli"
 	"github.com/ydixken/pgcopydb-operator/internal/sentinel"
 	"github.com/ydixken/pgcopydb-operator/internal/telemetry"
 	// +kubebuilder:scaffold:imports
@@ -271,6 +272,10 @@ func buildManager(fs *flag.FlagSet, args []string) (ctrl.Manager, error) {
 }
 
 func main() {
+	// The proxy helpers run from the same binary, so one image serves the manager and its Jobs.
+	if len(os.Args) > 1 && os.Args[1] == "proxy" {
+		os.Exit(proxycli.Main(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	mgr, err := buildManager(flag.CommandLine, os.Args[1:])
 	if err != nil {
 		setupLog.Error(err, "Failed to set up manager")

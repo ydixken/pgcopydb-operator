@@ -1,0 +1,324 @@
+/*
+Copyright 2026 pgcopydb-operator contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package write is the writer role of proxy mode. A writer owns the volumes of
+// one target instance: it writes the chunks the head forwards, keeps the record
+// of what is durable, verifies the copy and commits it.
+package write
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"maps"
+	"net"
+	"os"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/ydixken/pgcopydb-operator/internal/proxy/manifest"
+	"github.com/ydixken/pgcopydb-operator/internal/proxy/session"
+	"github.com/ydixken/pgcopydb-operator/internal/proxy/wire"
+)
+
+const (
+	handshakeTimeout = 10 * time.Second
+
+	msgOpen      = "open"
+	msgBegin     = "begin"
+	msgReady     = "ready"
+	msgVerify    = "verify"
+	msgVerified  = "verified"
+	msgCommit    = "commit"
+	msgCommitted = "committed"
+	msgError     = "error"
+
+	stepBegin  = msgBegin
+	stepWrite  = "write"
+	stepVerify = msgVerify
+	stepCommit = msgCommit
+)
+
+// Config describes one writer.
+type Config struct {
+	Listen   string
+	Keys     *session.Peer // loaded with role "writer"
+	Session  string
+	Roots    []manifest.RootDir
+	Progress func(wire.Progress)
+}
+
+// head is one control connection. cancel ends everything it is doing.
+type head struct{ cancel context.CancelFunc }
+
+// Writer serves the head of one session.
+type Writer struct {
+	cfg   Config
+	ln    net.Listener
+	tls   *tls.Config
+	roots map[string]*os.Root
+
+	headMu sync.Mutex
+	head   *head // the control connection that ran the last begin
+	begins int
+
+	// begin, verify and commit hold mu alone, chunk writes share it.
+	mu  sync.RWMutex
+	cur *target
+}
+
+// New opens the roots and binds the listener. Every later file access goes
+// through os.Root, so no path of a manifest and no symlink leaves a root.
+func New(cfg Config) (*Writer, error) {
+	if cfg.Keys == nil {
+		return nil, errors.New("write: no key material")
+	}
+	if err := session.ValidID(cfg.Session); err != nil {
+		return nil, err
+	}
+	if len(cfg.Roots) == 0 {
+		return nil, errors.New("write: no roots")
+	}
+	w := &Writer{cfg: cfg, tls: cfg.Keys.ServerTLS("receiver", cfg.Session), roots: map[string]*os.Root{}}
+	for _, r := range cfg.Roots {
+		if r.Name == "" || w.roots[r.Name] != nil {
+			return nil, errors.Join(fmt.Errorf("write: root name %q is empty or repeated", r.Name), w.close())
+		}
+		root, err := os.OpenRoot(r.Dir)
+		if err != nil {
+			return nil, errors.Join(err, w.close())
+		}
+		w.roots[r.Name] = root
+	}
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return nil, errors.Join(err, w.close())
+	}
+	w.ln = ln
+	return w, nil
+}
+
+// Addr is the bound address.
+func (w *Writer) Addr() net.Addr { return w.ln.Addr() }
+
+func (w *Writer) close() error {
+	var errs []error
+	if w.cur != nil {
+		errs = append(errs, w.cur.log.Close())
+		w.cur = nil
+	}
+	for _, root := range w.roots {
+		errs = append(errs, root.Close())
+	}
+	return errors.Join(errs...)
+}
+
+// Run serves until the context ends. It returns after the last connection is
+// done, so no write is in flight when the caller goes on.
+func (w *Writer) Run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	var conns sync.WaitGroup
+	stop := context.AfterFunc(ctx, func() { _ = w.ln.Close() })
+	defer func() {
+		cancel()
+		conns.Wait()
+		stop()
+		_ = w.ln.Close()
+		_ = w.close()
+	}()
+	for {
+		conn, err := w.ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		conns.Go(func() { w.serve(ctx, conn) })
+	}
+}
+
+// serve runs one connection of the head. Only the head holds a certificate
+// that the TLS config accepts.
+func (w *Writer) serve(ctx context.Context, raw net.Conn) {
+	ctx, cancel := context.WithCancel(ctx)
+	// Closing is what interrupts a blocked read, at the end of Run and on a newer begin.
+	context.AfterFunc(ctx, func() { _ = raw.Close() })
+	defer cancel()
+	if err := raw.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
+		return
+	}
+	conn := tls.Server(raw, w.tls)
+	if err := conn.HandshakeContext(ctx); err != nil {
+		return
+	}
+	open, err := wire.ReadMessage(conn)
+	if err != nil || open.Type != msgOpen || open.Channel < 0 {
+		return
+	}
+	if open.Session != w.cfg.Session {
+		// A data connection carries acknowledgements only, so it gets no message.
+		if open.Channel == 0 {
+			_ = wire.WriteMessage(conn, &wire.Envelope{Type: msgError, Error: "write: this writer serves another session"})
+		}
+		return
+	}
+	if err := raw.SetDeadline(time.Time{}); err != nil {
+		return
+	}
+	if open.Channel == 0 {
+		w.control(ctx, &head{cancel}, conn)
+		return
+	}
+	w.data(conn)
+}
+
+func (w *Writer) control(ctx context.Context, h *head, conn net.Conn) {
+	for {
+		in, err := wire.ReadMessage(conn)
+		if err != nil {
+			return
+		}
+		var out *wire.Envelope
+		switch in.Type {
+		case msgBegin:
+			out, err = w.begin(ctx, h, in.Manifest)
+		case msgVerify, msgCommit:
+			out, err = w.finish(ctx, h, in.Type)
+		default:
+			err = fmt.Errorf("write: unexpected message %q", in.Type)
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			out = &wire.Envelope{Type: msgError, Error: err.Error()}
+		}
+		if wire.WriteMessage(conn, out) != nil {
+			return
+		}
+	}
+}
+
+// begin makes h the head in charge and reads the state of the target from
+// disk again, so the answer never rests on what an earlier head left in memory.
+func (w *Writer) begin(ctx context.Context, h *head, m *manifest.Manifest) (*wire.Envelope, error) {
+	if m == nil {
+		return nil, errors.New("write: begin without a manifest")
+	}
+	if err := m.Validate(); err != nil {
+		return nil, err
+	}
+	for _, r := range m.Roots {
+		if w.roots[r] == nil {
+			return nil, fmt.Errorf("write: this writer has no root %q", r)
+		}
+	}
+	w.headMu.Lock()
+	if w.head != nil && w.head != h {
+		w.head.cancel()
+	}
+	w.head = h
+	w.begins++
+	attempt := w.begins
+	w.headMu.Unlock()
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if w.cur != nil {
+		_ = w.cur.log.Close()
+		w.cur = nil
+	}
+	t, err := openTarget(w.roots, w.roots[w.cfg.Roots[0].Name], m)
+	if err != nil {
+		return nil, err
+	}
+	t.progress, t.attempt = w.cfg.Progress, attempt
+	w.cur = t
+	t.report(stepBegin, 0)
+	return &wire.Envelope{Type: msgReady, Chunks: slices.Sorted(maps.Keys(t.acked)), Committed: t.committed}, nil
+}
+
+// finish runs verify or commit for the head in charge.
+func (w *Writer) finish(ctx context.Context, h *head, step string) (*wire.Envelope, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.headMu.Lock()
+	inCharge := w.head == h
+	w.headMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	t := w.cur
+	if !inCharge || t == nil {
+		return nil, fmt.Errorf("write: %s without a begin on this connection", step)
+	}
+	if step == msgVerify {
+		bad, err := t.verify(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return &wire.Envelope{Type: msgVerified, OK: len(bad) == 0, Chunks: bad}, nil
+	}
+	if !t.verified.Load() {
+		return nil, errors.New("write: commit needs a verify without findings first")
+	}
+	if err := t.commit(); err != nil {
+		// Some held files may have moved. The next begin puts them back, nothing else may run.
+		_ = t.log.Close()
+		w.cur = nil
+		return nil, err
+	}
+	return &wire.Envelope{Type: msgCommitted}, nil
+}
+
+// data answers every chunk frame with an Ack. A connection belongs to the copy
+// of its first frame and ends when a begin replaces that copy, so a frame of
+// an old attempt never lands in a new copy.
+func (w *Writer) data(conn net.Conn) {
+	var bound *target
+	var buf []byte
+	for {
+		id, payload, sum, err := wire.ReadChunk(conn, buf)
+		if err != nil {
+			return
+		}
+		buf = payload
+		status, ok := w.store(&bound, id, payload, sum)
+		if !ok || wire.WriteAck(conn, id, status) != nil {
+			return
+		}
+	}
+}
+
+func (w *Writer) store(bound **target, id uint64, payload []byte, sum [32]byte) (status byte, ok bool) {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	t := w.cur
+	if *bound != nil && *bound != t {
+		return 0, false
+	}
+	if t == nil {
+		return wire.AckWriteFail, true
+	}
+	*bound = t
+	return t.store(id, payload, sum), true
+}
