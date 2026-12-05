@@ -418,6 +418,8 @@ type fakeWriter struct {
 	holdVerify chan struct{}                  // when set, verify waits until it is closed
 	twice      bool                           // every answer to a frame is written two times
 	noBeat     bool                           // the ready answer names no heartbeat interval, as an older version
+	mute       bool                           // no heartbeat between the answers
+	stop       chan struct{}                  // closed when the test ends
 	// checked is the progress that the writer reports in heartbeats before it answers a verify: chunks and bytes.
 	checked [][2]uint64
 
@@ -441,7 +443,7 @@ func (e *env) newWriter(addr string, setup ...func(*fakeWriter)) *fakeWriter {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	w := &fakeWriter{ln: ln, acked: map[uint64]bool{}, seen: map[uint64]int{}}
+	w := &fakeWriter{ln: ln, acked: map[uint64]bool{}, seen: map[uint64]int{}, stop: make(chan struct{})}
 	for _, f := range setup {
 		f(w)
 	}
@@ -459,6 +461,7 @@ func (e *env) newWriter(addr string, setup ...func(*fakeWriter)) *fakeWriter {
 	})
 	e.t.Cleanup(func() {
 		_ = ln.Close()
+		close(w.stop)
 		w.mu.Lock()
 		for _, c := range w.conns {
 			_ = c.Close()
@@ -508,6 +511,9 @@ func (w *fakeWriter) serve(conn net.Conn) {
 	w.mu.Lock()
 	w.opens = append(w.opens, open.Channel)
 	w.mu.Unlock()
+	if every, ok := open.Interval(); ok && !w.mute {
+		w.wg.Go(func() { w.beat(conn, open.Channel, every) })
+	}
 	if open.Channel == 0 {
 		w.control(conn, open.Heartbeat)
 		return
@@ -548,6 +554,28 @@ func (w *fakeWriter) serve(conn net.Conn) {
 			if err := wire.WriteAck(conn, id, status); err != nil {
 				return
 			}
+		}
+	}
+}
+
+// beat sends the heartbeats of a writer at the interval of the head, also while a hold keeps an answer back.
+func (w *fakeWriter) beat(conn net.Conn, channel int, every time.Duration) {
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-w.stop:
+			return
+		case <-tick.C:
+		}
+		var err error
+		if channel == 0 {
+			err = wire.WriteMessage(conn, &wire.Envelope{Type: wire.TypeHeartbeat})
+		} else {
+			err = wire.WriteAck(conn, wire.HeartbeatID, wire.AckOK)
+		}
+		if err != nil {
+			return
 		}
 	}
 }
@@ -1223,10 +1251,10 @@ func TestSilentSenderEndsTheAttempt(t *testing.T) {
 	e.wantSilent(run, start, "the sender")
 }
 
-// The fake writer sends a heartbeat only with an answer, so after its ready it is silent.
+// A writer that sends nothing after its ready is gone, also when no connection broke.
 func TestSilentWriterEndsTheAttempt(t *testing.T) {
 	e := newEnv(t, 4, 4)
-	w := e.newWriter(loopback)
+	w := e.newWriter(loopback, func(w *fakeWriter) { w.mute = true })
 	cfg := e.config(w)
 	cfg.Heartbeat = 100 * time.Millisecond
 	run := e.start(cfg)

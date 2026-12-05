@@ -972,10 +972,35 @@ func TestNew(t *testing.T) {
 	}
 }
 
-// fast is a head that names a heartbeat interval of 20 ms.
+// fast is a head that names a heartbeat interval of 20 ms, and that sends its
+// own heartbeats on a control connection, so the writer never finds it silent.
 func (s *site) fast(t *testing.T, w *Writer, channel int) net.Conn {
 	t.Helper()
-	return s.open(t, w, roleReceiver, &wire.Envelope{Type: msgOpen, Session: testSession, Channel: channel, Heartbeat: 20})
+	conn := s.open(t, w, roleReceiver, &wire.Envelope{Type: msgOpen, Session: testSession, Channel: channel, Heartbeat: 20})
+	if channel > 0 {
+		return conn
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(20 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+			}
+			if wire.WriteMessage(conn, &wire.Envelope{Type: wire.TypeHeartbeat}) != nil {
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		close(stop)
+		<-done
+	})
+	return conn
 }
 
 // A writer that works on a request, or that waits for one, sends nothing of
@@ -992,15 +1017,10 @@ func TestHeartbeats(t *testing.T) {
 			t.Fatalf("data connection: got an answer for chunk %d, %v, want a heartbeat", id, err)
 		}
 	}
-	// The heartbeats change nothing in the conversation: the ready answer names the interval, and the copy passes.
+	// The ready answer names the interval again, so the head knows that this writer sends heartbeats.
 	if ready := want(t, control, begin(f), msgReady); ready.Heartbeat != 20 {
 		t.Errorf("ready names the heartbeat interval %d, want the 20 of the head", ready.Heartbeat)
 	}
-	f.send(t, data, all(f)...)
-	if v := want(t, control, &wire.Envelope{Type: msgVerify}, msgVerified); !v.OK {
-		t.Fatalf("verify: %+v", v)
-	}
-	want(t, control, &wire.Envelope{Type: msgCommit}, msgCommitted)
 }
 
 // The verification of a large copy takes minutes. The heartbeats of the

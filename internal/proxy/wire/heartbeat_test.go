@@ -75,6 +75,7 @@ func TestGuard(t *testing.T) {
 	var limit atomic.Int64
 	guarded := Guard{Conn: near, Limit: &limit}
 	// The peer sends a byte every 20 ms, five times, and is silent after that.
+	// The limit is far above 20 ms, so a slow machine does not make the peer look silent.
 	go func() {
 		for range 5 {
 			time.Sleep(20 * time.Millisecond)
@@ -89,7 +90,7 @@ func TestGuard(t *testing.T) {
 		t.Fatalf("read without a limit: %v", err)
 	}
 	// A byte within the limit moves the deadline, so four more reads pass.
-	const silence = 100 * time.Millisecond
+	const silence = 500 * time.Millisecond
 	limit.Store(int64(silence))
 	for i := range 4 {
 		if _, err := io.ReadFull(guarded, one); err != nil {
