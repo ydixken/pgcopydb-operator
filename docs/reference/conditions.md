@@ -285,7 +285,7 @@ They do not end the run, and the operator examines the cause again after 10 seco
 |---|---|---|
 | `ClusterNotFound` | of the step | The cluster object in `spec.proxy.clusterRef` does not exist. |
 | `PlatformNotInstalled` | of the step | The cluster does not have the API of the database operator. |
-| `ClaimedByOtherSession` | `Validated` | The cluster object has the claim annotation of a different session. |
+| `ClaimedByOtherSession` | of the step | The cluster object has the claim annotation of a different session. |
 | `ClusterNotInitialized` | `Validated` | The target has no system identifier in its status. |
 | `ExecUnavailable` | of the step | The step runs a command in a database pod, and the manager has no pod exec. |
 | `SourcePaused`, `StoppingSource` | `SourceStopped` | The source does not stop, or it is not fully stopped. |
@@ -303,7 +303,7 @@ They do not end the run, and the operator examines the cause again after 10 seco
 | `Unfreezing`, `WaitingForLeader`, `WaitingForReplicas`, `IdentifierMismatch` | `TargetStarted` | The target is not healthy with the copied data. |
 | `RepoHostNotReady`, `UpgradingStanza` | `PostCopyDone` | The backup stanza does not accept the copied cluster. |
 | `WaitingForStatus` | `PostCopyDone` | The operator of the target did not apply the roles and the init SQL again. |
-| `BackupRunning`, `FullBackupFailed` | `PostCopyDone` | The full backup runs, or it failed. |
+| `BackupRunning`, `FullBackupFailed` | `PostCopyDone` | The full backup runs, it failed, or the operator cannot create it. |
 
 A reason that ends a run before its first stop is also a wait when it occurs later.
 Then the condition of the step is `False` with that reason, and `Failed` is not set.
