@@ -18,6 +18,7 @@ package platform
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -241,6 +242,7 @@ func (c *crunchyReplica) Stop(ctx context.Context) (*Wait, error) {
 	}
 	// Written in every call: a status write that failed after the scale, and a Migration that resumes, have no such facts.
 	c.Facts[FactSourceMode], c.Facts[FactSourceInstanceName] = v1beta1.ProxySourceReplica, held.Name
+	c.restoreCapture(held)
 	pod := &corev1.Pod{}
 	err = c.Reader.Get(ctx, types.NamespacedName{Namespace: held.Namespace, Name: crunchyReplicaPod(held)}, pod)
 	if client.IgnoreNotFound(err) != nil {
@@ -328,12 +330,19 @@ func (c *crunchyReplica) scale(ctx context.Context, sets []appsv1.StatefulSet) (
 			"the replica %s replayed up to %q, and the primary flushed up to %s", pod, replay, flush)}, nil
 	}
 	c.Facts[FactPrimaryFlushLSN], c.Facts[FactReplicaReplayLSN] = flush, replay
+	// The capture stays with the stop: the release of a Migration that resumes counts the transaction ids from it.
+	capture, err := json.Marshal(map[string]string{
+		FactPrimaryFlushLSN: flush, FactPrimaryXmax: c.Facts[FactPrimaryXmax], FactReplicaReplayLSN: replay,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
 	// One patch under the resourceVersion that was read: the mark and the scale go together, so a repeat finds the mark.
 	before := replica.DeepCopy()
 	if replica.Annotations == nil {
 		replica.Annotations = map[string]string{}
 	}
-	replica.Annotations[AnnotationHeld] = c.Session
+	replica.Annotations[AnnotationHeld], replica.Annotations[AnnotationCapture] = c.Session, string(capture)
 	replica.Spec.Replicas = ptr.To(int32(0))
 	if err := c.Client.Patch(ctx, replica, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 		return nil, nil, err
@@ -384,6 +393,20 @@ func (c *crunchyReplica) capture(ctx context.Context, primary string) (string, *
 	return flush, nil, nil
 }
 
+// restoreCapture writes the capture facts that the scale patch kept on the StatefulSet.
+// They are evidence: an annotation that is absent or does not hold two positions and a number restores nothing.
+func (c *crunchyReplica) restoreCapture(held *appsv1.StatefulSet) {
+	var kept map[string]string
+	if json.Unmarshal([]byte(held.Annotations[AnnotationCapture]), &kept) != nil {
+		return
+	}
+	flush, xmax, replay := kept[FactPrimaryFlushLSN], kept[FactPrimaryXmax], kept[FactReplicaReplayLSN]
+	if _, err := strconv.ParseUint(xmax, 10, 64); err != nil || !crunchyReplicaLSN.MatchString(flush) || !crunchyReplicaLSN.MatchString(replay) {
+		return
+	}
+	c.Facts[FactPrimaryFlushLSN], c.Facts[FactPrimaryXmax], c.Facts[FactReplicaReplayLSN] = flush, xmax, replay
+}
+
 // Volumes names the volumes of the replica that this session stopped.
 func (c *crunchyReplica) Volumes(ctx context.Context) (v1beta1.ProxyVolumes, error) {
 	none := v1beta1.ProxyVolumes{}
@@ -420,8 +443,9 @@ func (c *crunchyReplica) Release(ctx context.Context, completed bool) (*Wait, er
 	c.xidsAfterStop(ctx, sets)
 	// The mark goes before the claim: release does nothing without the claim, so the next call repairs a crash between the two.
 	if held := c.held(sets); held != nil {
-		// Written out, so the patch holds this one key and the resourceVersion, whatever else the object has.
-		patch := fmt.Appendf(nil, `{"metadata":{"annotations":{%q:null},"resourceVersion":%q}}`, AnnotationHeld, held.ResourceVersion)
+		// Written out, so the patch holds these two keys and the resourceVersion, whatever else the object has.
+		patch := fmt.Appendf(nil, `{"metadata":{"annotations":{%q:null,%q:null},"resourceVersion":%q}}`,
+			AnnotationHeld, AnnotationCapture, held.ResourceVersion)
 		if err := c.Client.Patch(ctx, held, client.RawPatch(types.MergePatchType, patch)); err != nil {
 			return nil, err
 		}

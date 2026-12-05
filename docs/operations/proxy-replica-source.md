@@ -124,12 +124,13 @@ In the step `stop-source`, the operator does these actions in this sequence:
 4. The operator compares the replay position of the replica with the flush position of the primary.
    It continues only when the replica replayed that position.
 5. The operator sets the StatefulSet of that replica to zero replicas and adds the annotation `pgcopydb-operator.io/proxy-held` with the session id.
+   The same patch adds the annotation `pgcopydb-operator.io/proxy-capture` with the two positions and the transaction counter of the primary.
 6. The operator waits until the pod of the replica is gone.
 
 The send Job then copies the volumes of that replica.
 It accepts only a data directory in the state `shut down in recovery`.
 
-When the send Job succeeds, the operator deletes the annotation `proxy-held`, sets `spec.paused` to `false` and deletes its claim annotation.
+When the send Job succeeds, the operator deletes the annotations `proxy-held` and `proxy-capture`, sets `spec.paused` to `false` and deletes its claim annotation.
 Crunchy PGO then sets the StatefulSet back to one replica, and the replica starts from its own data directory and streams again.
 
 `status.proxy.facts` records what the operator found:
@@ -175,6 +176,7 @@ Set the source to read-write immediately after the sender is `Completed`, becaus
 - To continue the copy, create a new Migration with a new name, the same `session.id` and the two approvals.
   Create the new Migration first, and then delete the failed Migration.
   The new Migration finds the stopped replica of its session and does not stop a replica again.
+  It reads the positions and the transaction counter of the stop from the annotation `proxy-capture`, so it also records `primaryXidsAfterStop`.
 - If you delete a sender and no other sender of that session with `sourceInstance: replica` exists, the operator gives the replica back.
   A sender that failed in its step `validate` does not count.
   The replica starts and changes its files, and the target then refuses the remaining part of that copy.

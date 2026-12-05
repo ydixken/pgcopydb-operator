@@ -523,9 +523,21 @@ var _ = Describe("Proxy sender on crunchy-pgo with a replica as the source", fun
 		_, claims := proxyPodLayout(fetchJob(ctx, "rs-fail-next-proxy-send").Spec.Template.Spec)
 		Expect(claims).To(Equal("pgdata=rs-fail-db-b-pgdata:ro pgwal=rs-fail-db-b-pgwal:ro"))
 
+		// The run that resumes took no capture. It reports what the primary did after the stop from the capture of the first run.
+		Expect(got.Status.Proxy.Facts).To(And(
+			HaveKeyWithValue(platform.FactPrimaryFlushLSN, proxyReplicaFlush), HaveKeyWithValue(platform.FactReplicaReplayLSN, proxyReplicaFlush),
+			HaveKeyWithValue(platform.FactPrimaryXmax, "750")))
 		finishJob(ctx, "rs-fail-next-proxy-send", true)
-		until(r, next.Name, proxyStepCompleted)
+		src.xidsAfter = 3
+		drainEvents(r.Recorder.(*events.FakeRecorder))
+		got = until(r, next.Name, proxyStepCompleted)
 		src.released(ctx)
+		Expect(src.set(ctx, src.replica()).Annotations).To(BeEmpty())
+		Expect(got.Status.Proxy.Facts).To(HaveKeyWithValue(platform.FactPrimaryXidsAfterStop, "3"))
+		Expect(drainEvents(r.Recorder.(*events.FakeRecorder))).To(ContainElement(ContainSubstring("SourceWroteAfterStop")))
+		_, got = pass(r, next.Name)
+		Expect(expectCondition(got, v1beta1.ConditionComplete, metav1.ConditionTrue, "MigrationSucceeded").Message).To(
+			ContainSubstring("used 3 transaction ids"))
 	})
 
 	It("waits in copy when the mark of the stopped replica is gone", func() {

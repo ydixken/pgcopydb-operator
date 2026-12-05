@@ -509,7 +509,7 @@ func TestCrunchyReplicaStop(t *testing.T) {
 	if setPatches() != 1 || scale.kind != crunchyReplicaTestSet || scale.name != crunchyReplicaTestC {
 		t.Fatalf("patches after the scale = %v", f.writes.patches)
 	}
-	for _, part := range []string{`"replicas":0`, `"` + AnnotationHeld + `":"` + testSession + `"`, `"resourceVersion"`} {
+	for _, part := range []string{`"replicas":0`, `"` + AnnotationHeld + `":"` + testSession + `"`, `"` + AnnotationCapture + `":`, `"resourceVersion"`} {
 		if !strings.Contains(scale.body, part) {
 			t.Errorf("the scale patch %s lacks %s", scale.body, part)
 		}
@@ -682,6 +682,58 @@ func TestCrunchyReplicaStopResumes(t *testing.T) {
 	want := map[string]string{FactSourceMode: v1beta1.ProxySourceReplica, FactSourceInstanceName: crunchyReplicaTestB}
 	if !maps.Equal(f.c.Facts, want) {
 		t.Errorf("facts = %v, want %v", f.c.Facts, want)
+	}
+}
+
+// A Migration that resumes after a failed send Job is the documented path. It took no capture, and
+// its release must still say how many transaction ids the primary used after the stop.
+func TestCrunchyReplicaResumeKeepsTheCapture(t *testing.T) {
+	ctx := context.Background()
+	f := newCrunchyReplicaFixture(t)
+	f.toStopped()
+	first := maps.Clone(f.c.Facts)
+	const capture = `{"primaryFlushLSN":"0/12000000","primaryXmax":"750","replicaReplayLSN":"0/12000000"}`
+	if got := f.set(crunchyReplicaTestB).Annotations[AnnotationCapture]; got != capture {
+		t.Errorf("the scale patch kept the capture %q, want %q", got, capture)
+	}
+
+	resumed := &crunchyReplica{f.c.Deps}
+	resumed.Facts = map[string]string{}
+	calls := len(f.exec.Calls)
+	if wait, err := resumed.Stop(ctx); wait != nil || err != nil {
+		t.Fatalf("Stop of the run that resumes = %+v, %v", wait, err)
+	}
+	if len(f.exec.Calls) != calls {
+		t.Errorf("the resume path ran SQL: %v", f.exec.Calls[calls:])
+	}
+	for _, fact := range []string{FactPrimaryFlushLSN, FactPrimaryXmax, FactReplicaReplayLSN} {
+		if resumed.Facts[fact] == "" || resumed.Facts[fact] != first[fact] {
+			t.Errorf("fact %s of the run that resumes = %q, and the run that stopped the replica had %q", fact, resumed.Facts[fact], first[fact])
+		}
+	}
+	// The primary used 150 transaction ids since the capture.
+	f.answers[crunchyReplicaTestPrimary][crunchyReplicaSQLXmax] = "900"
+	if wait, err := resumed.Release(ctx, true); wait != nil || err != nil {
+		t.Fatalf("Release = %+v, %v", wait, err)
+	}
+	if got := resumed.Facts[FactPrimaryXidsAfterStop]; got != "150" {
+		t.Errorf("primaryXidsAfterStop of the run that resumes = %q, want 150: facts %v", got, resumed.Facts)
+	}
+	if a := f.set(crunchyReplicaTestB).Annotations; len(a) != 0 {
+		t.Errorf("the release left annotations on the StatefulSet: %v", a)
+	}
+
+	// The annotation is text that anybody with access to the StatefulSet can write: only two positions and a number become facts.
+	for _, broken := range []string{
+		"", "750", `{"primaryFlushLSN":"0/1","primaryXmax":"many","replicaReplayLSN":"0/1"}`,
+		`{"primaryFlushLSN":"0/1'; drop table x; --","primaryXmax":"750","replicaReplayLSN":"0/1"}`,
+		`{"primaryFlushLSN":"0/1","primaryXmax":"750"}`,
+	} {
+		c := &crunchyReplica{Deps{Facts: map[string]string{}}}
+		c.restoreCapture(&appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{AnnotationCapture: broken}}})
+		if len(c.Facts) != 0 {
+			t.Errorf("the annotation %q became the facts %v", broken, c.Facts)
+		}
 	}
 }
 

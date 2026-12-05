@@ -904,13 +904,14 @@ The operator writes only these keys:
 #### The annotations on the cluster objects
 
 The operator writes these annotations on objects of the database operators.
-The value is always `spec.proxy.session.id`.
+The value is `spec.proxy.session.id`, except for `proxy-capture`.
 
 | Annotation | Object | Meaning |
 |---|---|---|
 | `pgcopydb-operator.io/proxy-claim` | The cluster object | This session uses the cluster. A Migration of a different session waits with the reason `ClaimedByOtherSession`. |
 | `pgcopydb-operator.io/proxy-completed` | The cluster object | This session completed its copy on the cluster. The operator also writes the annotation when you delete a receiver after its step `copy`. A new Migration with this session id fails with the reason `SessionAlreadyCompleted`. |
 | `pgcopydb-operator.io/proxy-held` | The StatefulSet of a replica | This session set the StatefulSet to zero replicas. |
+| `pgcopydb-operator.io/proxy-capture` | The StatefulSet of a replica | The facts `primaryFlushLSN`, `primaryXmax` and `replicaReplayLSN` at the stop of the replica, as JSON. A Migration that resumes the copy reads its facts from this annotation. |
 
 A new copy to the same cluster or from the same cluster needs a new session id.
 A sender Migration and a receiver Migration on these platforms have the finalizer `pgcopydb-operator.io/proxy-release`.

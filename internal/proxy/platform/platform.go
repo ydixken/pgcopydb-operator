@@ -52,11 +52,12 @@ const (
 	FactPreviousSystemIdentifier = "previousSystemIdentifier"
 )
 
-// The annotations on objects of the database operators. The value is always spec.proxy.session.id.
+// The annotations on objects of the database operators. The value is spec.proxy.session.id, but for AnnotationCapture.
 const (
 	AnnotationClaim     = "pgcopydb-operator.io/proxy-claim"     // cluster object: the session that holds it
 	AnnotationCompleted = "pgcopydb-operator.io/proxy-completed" // cluster object: the last session that completed on it
 	AnnotationHeld      = "pgcopydb-operator.io/proxy-held"      // StatefulSet of a replica: the session that scaled it to zero
+	AnnotationCapture   = "pgcopydb-operator.io/proxy-capture"   // the same StatefulSet: the capture facts of that stop, as JSON
 )
 
 // The reasons that more than one file of this package gives, or that the frame reads.
