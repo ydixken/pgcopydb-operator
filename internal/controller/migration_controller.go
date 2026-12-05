@@ -170,6 +170,9 @@ type MigrationReconciler struct {
 
 	// now is overridden only by controlled-clock tests.
 	now func() time.Time
+
+	// proxyEnv replaces the environment as the source of the proxy settings, in tests only.
+	proxyEnv func() proxySettings
 }
 
 // +kubebuilder:rbac:groups=pgcopydb-operator.io,resources=migrations,verbs=get;list;watch;create;update;patch;delete
@@ -177,6 +180,7 @@ type MigrationReconciler struct {
 // +kubebuilder:rbac:groups=pgcopydb-operator.io,resources=migrations/finalizers,verbs=update
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims;configmaps,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
@@ -222,15 +226,13 @@ func (r *MigrationReconciler) reconcile(ctx context.Context, req ctrl.Request) (
 	base := m.DeepCopy()
 	// Dispatch before lifecycle handling so an unavailable engine cannot reach legacy effects.
 	if engine, err := backendFor(m); err != nil || engine != v1beta1.MigrationEnginePGCopyDB {
-		msg := "rpgmigrate backend is not implemented or qualified"
-		if err != nil {
-			msg = err.Error()
-		} else if err := validateNativeConfig(m, nil); err != nil {
-			msg += ": " + err.Error()
-		}
+		msg := unsupportedEngineMessage(m, err)
 		r.setCondition(m, v1beta1.ConditionValidated, metav1.ConditionFalse, "UnsupportedEngine", msg)
 		r.fail(m, "UnsupportedEngine", "Validate", msg)
 		return ctrl.Result{}, r.updateStatus(ctx, m, base)
+	}
+	if m.Spec.Clone.Mode == v1beta1.CloneModeProxy {
+		return r.reconcileProxy(ctx, m, base)
 	}
 	if !m.DeletionTimestamp.IsZero() {
 		r.stopSampling(req.NamespacedName)

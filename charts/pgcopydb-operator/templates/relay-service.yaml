@@ -1,0 +1,42 @@
+{{- if (.Values.relay | default dict).enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "pgcopydb-operator.fullname" . }}-relay
+  labels:
+    {{- include "pgcopydb-operator.relayLabels" . | nindent 4 }}
+  {{- with .Values.relay.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.relay.service.type }}
+  {{- with .Values.relay.service.loadBalancerSourceRanges }}
+  loadBalancerSourceRanges:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  ports:
+    - name: relay
+      port: {{ .Values.relay.service.port }}
+      protocol: TCP
+      targetPort: relay
+  selector:
+    {{- include "pgcopydb-operator.relaySelectorLabels" . | nindent 4 }}
+---
+# Kept apart from the data port, so exposing that one never exposes this one.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "pgcopydb-operator.fullname" . }}-relay-admin
+  labels:
+    {{- include "pgcopydb-operator.relayLabels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: admin
+      port: {{ int .Values.relay.admin.port }}
+      protocol: TCP
+      targetPort: admin
+  selector:
+    {{- include "pgcopydb-operator.relaySelectorLabels" . | nindent 4 }}
+{{- end }}

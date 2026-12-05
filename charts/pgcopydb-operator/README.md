@@ -17,16 +17,16 @@ CRDs install as regular templates, annotated `helm.sh/resource-policy: keep`, so
 |-----|---------|-------------|
 | `image.repository` | `ghcr.io/ydixken/pgcopydb-operator` | Manager image. |
 | `image.tag` | `""` | Manager tag; empty uses the chart appVersion. |
-| `image.pullPolicy` | `IfNotPresent` | Manager pull policy. |
+| `image.pullPolicy` | `IfNotPresent` | Pull policy of the manager and of the relay. |
 | `runner.image.repository` | `ghcr.io/ydixken/pgcopydb-operator/runner` | Worker Job image, passed as `--runner-image`. |
 | `runner.image.tag` | `""` | Runner tag; empty uses the chart appVersion. |
 | `runner.progressPollVersions` | `["0.18.396.g9dce9c8", ...]` | The twenty-eight pgcopydb builds allowed to run the progress poll; `[]` disables it. |
-| `imagePullSecrets` | `[]` | Pull secrets for the manager pod. |
+| `imagePullSecrets` | `[]` | Pull secrets for the manager pod and the relay pod. |
 | `nameOverride` | `""` | Overrides the chart name in resource names. |
 | `fullnameOverride` | `""` | Overrides the full resource name. |
 | `serviceAccount.create` | `true` | Create the manager ServiceAccount. |
 | `serviceAccount.name` | `""` | Manager ServiceAccount name; empty uses the fullname if created, otherwise `default`. |
-| `rbac.create` | `true` | Create the manager's ClusterRoles, bindings, and leader-election Role. |
+| `rbac.create` | `true` | Create the manager's ClusterRoles, bindings, and leader-election Role, and the relay Role when `relay.enabled`. |
 | `watchNamespaces` | `[]` | Namespaces the manager watches (`--watch-namespaces`); empty is cluster-wide, and RBAC stays cluster-scoped either way. |
 | `replicaCount` | `1` | Manager replicas; extras are leader-election standbys. |
 | `leaderElection.enabled` | `true` | Pass `--leader-elect` and create the election Role. |
@@ -60,6 +60,20 @@ CRDs install as regular templates, annotated `helm.sh/resource-policy: keep`, so
 | `otel.tls.clientCertSecret.name` | `""` | `kubernetes.io/tls` Secret for mutual TLS. |
 | `otel.headersSecret.name` | `""` | Secret holding the OTLP headers. |
 | `otel.headersSecret.key` | `headers` | Key of the headers in that Secret. |
+| `proxy.enabled` | `false` | Turn on proxy mode in the manager; see [Proxy mode](#proxy-mode). |
+| `proxy.image.repository` | `""` | Image of the helper Jobs; empty uses the manager image. |
+| `proxy.image.tag` | `""` | Helper tag; empty uses the manager tag. |
+| `relay.enabled` | `false` | Run the relay of proxy mode. |
+| `relay.image.repository` | `""` | Relay image; empty uses the manager image. |
+| `relay.image.tag` | `""` | Relay tag; empty uses the manager tag. |
+| `relay.resources` | `{}` | Relay resources. |
+| `relay.service.type` | `ClusterIP` | Type of the Service for the data port. |
+| `relay.service.port` | `5432` | Data port of that Service. |
+| `relay.service.annotations` | `{}` | Annotations on that Service. |
+| `relay.service.loadBalancerSourceRanges` | `[]` | Source ranges allowed in; only valid with type `LoadBalancer`. |
+| `relay.admin.port` | `8080` | Port of the relay admin endpoint and of its ClusterIP Service. |
+| `relay.journal.size` | `1Gi` | Size of the relay journal volume. |
+| `relay.journal.storageClassName` | `""` | StorageClass of that volume; empty uses the default class. |
 | `extraEnv` | `[]` | Extra env vars for the manager container. |
 | `nodeSelector` / `tolerations` / `affinity` | `{}` / `[]` / `{}` | Manager pod scheduling. |
 
@@ -101,6 +115,33 @@ The `grafana_folder` annotation takes effect only when the sidecar's `folderAnno
 Migration detail carries two timeline tables: phases, sampled from `pgcopydb_migration_phase`, and condition transitions, read from `pgcopydb_migration_condition_transition_timestamp_seconds`.
 Only the second is exact, because a phase shorter than the scrape interval is never sampled while a transition timestamp keeps standing for as long as the condition holds.
 The [monitoring guide](https://github.com/ydixken/pgcopydb-operator/blob/main/docs/operations/monitoring.md) covers the panels, the metric reference, and manual import.
+
+## Proxy mode
+
+> [!warning]
+> Proxy mode is experimental.
+> Its values, its objects and its wire format can change in any release.
+
+Proxy mode copies the data directories of a PostgreSQL cluster to another cluster, where a Migration carries `spec.proxy`.
+Both switches are off by default, and an install that leaves them off renders the same objects as before.
+
+`proxy.enabled=true` sets `PGCOPYDB_PROXY_MODE=enabled` and `PGCOPYDB_PROXY_IMAGE` on the manager.
+While it is off, the manager refuses a Migration that has `spec.proxy`.
+The helper Jobs run `/manager` from that image, so an override must be a build of the manager image.
+
+`relay.enabled=true` adds the relay, for a sender and a receiver that cannot reach each other: a StatefulSet with one replica, a Service for the data port, a ClusterIP Service for the admin endpoint, a journal volume and a PodDisruptionBudget.
+With both switches on, the manager gets the address of the admin endpoint and its token, and registers the sessions there.
+A Migration with the relay role must live in the release namespace.
+
+- The relay ServiceAccount gets `get` on every Secret of the release namespace, because it learns the name of a session Secret only at runtime.
+  Keep unrelated Secrets out of that namespace.
+- `rbac.create=false` also leaves out the relay Role and its binding.
+  Bind `get` on `secrets` to the ServiceAccount `<fullname>-relay` yourself.
+- The chart generates the admin token once and keeps it across upgrades by reading the Secret `<fullname>-relay-admin` from the cluster.
+  A render without cluster access (`helm template`, and GitOps tools built on it) writes a new token every time, and the manager's calls to the relay can fail until both have read the new one.
+- The PodDisruptionBudget allows no eviction, because an eviction cuts every running copy.
+  Delete the relay pod yourself to let a node drain go on.
+- The relay pod sets `fsGroup: 65532`, so that the image's user can write the journal volume.
 
 ## First Migration
 

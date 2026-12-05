@@ -6,6 +6,10 @@ metadata:
     {{- include "pgcopydb-operator.labels" . | nindent 4 }}
 {{- /* A release made before the otel block reuses values that lack it. */}}
 {{- $otel := .Values.otel | default dict }}
+{{- /* The same holds for the proxy and relay blocks. */}}
+{{- $proxy := .Values.proxy | default dict }}
+{{- $relayAdmin := and $proxy.enabled (.Values.relay | default dict).enabled }}
+{{- $otelFiles := and $otel.enabled (or $otel.tls.caSecret.name $otel.tls.clientCertSecret.name) }}
 spec:
   replicas: {{ .Values.replicaCount }}
   selector:
@@ -46,7 +50,7 @@ spec:
             - --health-probe-bind-address=:8081
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          {{- if or $otel.enabled .Values.extraEnv }}
+          {{- if or $otel.enabled $proxy.enabled .Values.extraEnv }}
           env:
             {{- if $otel.enabled }}
             - name: POD_NAME
@@ -95,6 +99,24 @@ spec:
                   key: {{ $otel.headersSecret.key }}
             {{- end }}
             {{- end }}
+            {{- if $proxy.enabled }}
+            {{- if not $otel.enabled }}
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            {{- end }}
+            - name: PGCOPYDB_PROXY_MODE
+              value: enabled
+            - name: PGCOPYDB_PROXY_IMAGE
+              value: {{ include "pgcopydb-operator.proxyImage" (list . $proxy.image) | quote }}
+            {{- if $relayAdmin }}
+            - name: PGCOPYDB_RELAY_URL
+              value: {{ printf "http://%s-relay-admin.%s.svc:%d" (include "pgcopydb-operator.fullname" .) .Release.Namespace (int .Values.relay.admin.port) | quote }}
+            - name: PGCOPYDB_RELAY_TOKEN_FILE
+              value: /etc/relay-admin/token
+            {{- end }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -128,28 +150,38 @@ spec:
             periodSeconds: 10
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
-          {{- if and $otel.enabled (or $otel.tls.caSecret.name $otel.tls.clientCertSecret.name) }}
+          {{- if or $otelFiles $relayAdmin }}
           volumeMounts:
-            {{- if $otel.tls.caSecret.name }}
+            {{- if $relayAdmin }}
+            - name: relay-admin
+              mountPath: /etc/relay-admin
+              readOnly: true
+            {{- end }}
+            {{- if and $otelFiles $otel.tls.caSecret.name }}
             - name: otel-ca
               mountPath: /etc/otel/ca
               readOnly: true
             {{- end }}
-            {{- if $otel.tls.clientCertSecret.name }}
+            {{- if and $otelFiles $otel.tls.clientCertSecret.name }}
             - name: otel-client
               mountPath: /etc/otel/client
               readOnly: true
             {{- end }}
           {{- end }}
       terminationGracePeriodSeconds: 10
-      {{- if and $otel.enabled (or $otel.tls.caSecret.name $otel.tls.clientCertSecret.name) }}
+      {{- if or $otelFiles $relayAdmin }}
       volumes:
-        {{- if $otel.tls.caSecret.name }}
+        {{- if $relayAdmin }}
+        - name: relay-admin
+          secret:
+            secretName: {{ include "pgcopydb-operator.fullname" . }}-relay-admin
+        {{- end }}
+        {{- if and $otelFiles $otel.tls.caSecret.name }}
         - name: otel-ca
           secret:
             secretName: {{ $otel.tls.caSecret.name }}
         {{- end }}
-        {{- if $otel.tls.clientCertSecret.name }}
+        {{- if and $otelFiles $otel.tls.clientCertSecret.name }}
         - name: otel-client
           secret:
             secretName: {{ $otel.tls.clientCertSecret.name }}
