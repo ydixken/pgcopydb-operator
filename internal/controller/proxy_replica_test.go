@@ -565,6 +565,20 @@ var _ = Describe("Proxy sender on crunchy-pgo with a replica as the source", fun
 		Expect(got.Status.Proxy.Step).To(Equal(proxyStepReleaseSource))
 	})
 
+	It("gives the replica back when the claim annotation was lost during the copy", func() {
+		r, src, m := start("rs-noclaim", false)
+		toCopy(r, src, m.Name)
+		pass(r, m.Name)
+		obj := src.cluster(ctx)
+		obj.SetAnnotations(nil)
+		Expect(k8sClient.Update(ctx, obj)).To(Succeed())
+		finishJob(ctx, "rs-noclaim-proxy-send", true)
+		got := until(r, m.Name, proxyStepCompleted)
+		Expect(got.Status.Proxy.Claim).To(BeEmpty())
+		src.released(ctx)
+		Expect(src.cluster(ctx).GetAnnotations()).To(HaveKeyWithValue(platform.AnnotationCompleted, testProxySession))
+	})
+
 	It("completes when the last read of the primary fails, without the fact", func() {
 		r, src, m := start("rs-noxids", false)
 		toCopy(r, src, m.Name)

@@ -184,7 +184,9 @@ Set the source to read-write immediately after the sender is `Completed`, becaus
   Delete the failed sender without a new one.
   The operator gives the replica back.
   Then create a new sender with the same `session.id`.
-- If a person deleted the annotation `pgcopydb-operator.io/proxy-claim` from the `PostgresCluster`, the operator does not set `spec.paused` back.
-  Set `spec.paused` to `false` yourself.
+- If a person deleted the annotation `pgcopydb-operator.io/proxy-claim` from the `PostgresCluster`, the operator adds it again.
+  It does this only while the StatefulSet of the replica has the annotation `proxy-held` of the session.
+  If that annotation is gone too, the operator does not set `spec.paused` back.
+  Then set `spec.paused` to `false` yourself.
 - A sender with the session id of a completed copy ends with `SessionAlreadyCompleted`, and it changes nothing.
   A new copy needs a new session id.

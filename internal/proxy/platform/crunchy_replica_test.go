@@ -545,16 +545,18 @@ func TestCrunchyReplicaStop(t *testing.T) {
 	}
 }
 
+// crunchyReplicaEdit changes the cluster object as somebody else does, not through the connector.
+func crunchyReplicaEdit(t *testing.T, f *crunchyReplicaFixture, mutate func(*unstructured.Unstructured)) {
+	t.Helper()
+	obj := f.cluster()
+	mutate(obj)
+	if err := k8sClient.Update(context.Background(), obj); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCrunchyReplicaStopWaits(t *testing.T) {
 	ctx := context.Background()
-	patchCluster := func(t *testing.T, f *crunchyReplicaFixture, mutate func(*unstructured.Unstructured)) {
-		t.Helper()
-		obj := f.cluster()
-		mutate(obj)
-		if err := k8sClient.Update(ctx, obj); err != nil {
-			t.Fatal(err)
-		}
-	}
 	// frozen is a fixture whose pause this session set and PGO reported.
 	frozen := func(t *testing.T) *crunchyReplicaFixture {
 		t.Helper()
@@ -572,7 +574,7 @@ func TestCrunchyReplicaStopWaits(t *testing.T) {
 
 	t.Run("a pause of somebody else", func(t *testing.T) {
 		f := newCrunchyReplicaFixture(t)
-		patchCluster(t, f, func(o *unstructured.Unstructured) { _ = unstructured.SetNestedField(o.Object, true, "spec", "paused") })
+		crunchyReplicaEdit(t, f, func(o *unstructured.Unstructured) { _ = unstructured.SetNestedField(o.Object, true, "spec", "paused") })
 		f.reportPause()
 		f.stop(crunchyReplicaSourceAlreadyPaused)
 		untouched(t, f, 0)
@@ -583,7 +585,7 @@ func TestCrunchyReplicaStopWaits(t *testing.T) {
 
 	t.Run("the claim of another session", func(t *testing.T) {
 		f := newCrunchyReplicaFixture(t)
-		patchCluster(t, f, func(o *unstructured.Unstructured) {
+		crunchyReplicaEdit(t, f, func(o *unstructured.Unstructured) {
 			o.SetAnnotations(map[string]string{AnnotationClaim: crunchyReplicaTestOther})
 		})
 		f.stop(ReasonClaimedByOtherSession)
@@ -666,6 +668,10 @@ func TestCrunchyReplicaStopWaits(t *testing.T) {
 // A Migration that resumes has no facts. It finds the mark of its session and only waits.
 func TestCrunchyReplicaStopResumes(t *testing.T) {
 	f := newCrunchyReplicaFixture(t)
+	crunchyReplicaEdit(t, f, func(o *unstructured.Unstructured) {
+		o.SetAnnotations(map[string]string{AnnotationClaim: testSession})
+		_ = unstructured.SetNestedField(o.Object, true, "spec", "paused")
+	})
 	f.hold(crunchyReplicaTestB, testSession)
 	wait := f.stop(crunchyReplicaStoppingReplica)
 	if !strings.Contains(wait.Message, crunchyReplicaTestB) {
@@ -735,6 +741,88 @@ func TestCrunchyReplicaResumeKeepsTheCapture(t *testing.T) {
 			t.Errorf("the annotation %q became the facts %v", broken, c.Facts)
 		}
 	}
+}
+
+// Nobody proved that the claim annotation outlives every write to the cluster object. Without it the
+// release gave nothing back: the run completed, and the source stayed paused with the replica at zero.
+func TestCrunchyReplicaTakesALostClaimAgain(t *testing.T) {
+	ctx := context.Background()
+	loseClaim := func(t *testing.T, f *crunchyReplicaFixture) {
+		t.Helper()
+		crunchyReplicaEdit(t, f, func(o *unstructured.Unstructured) { o.SetAnnotations(nil) })
+	}
+	givenBack := func(t *testing.T, f *crunchyReplicaFixture) {
+		t.Helper()
+		if value, found := f.paused(); value || !found {
+			t.Errorf("spec.paused after the release = %v, found %v: nobody gives the replica back", value, found)
+		}
+		if a := f.cluster().GetAnnotations(); a[AnnotationClaim] != "" || a[AnnotationCompleted] != testSession {
+			t.Errorf("annotations of the cluster after the release = %v", a)
+		}
+		if a := f.set(crunchyReplicaTestB).Annotations; len(a) != 0 {
+			t.Errorf("annotations of db-b after the release = %v", a)
+		}
+	}
+
+	t.Run("in the Stop of a run that resumes", func(t *testing.T) {
+		f := newCrunchyReplicaFixture(t)
+		f.toStopped()
+		loseClaim(t, f)
+		resumed := &crunchyReplica{f.c.Deps}
+		resumed.Facts = map[string]string{}
+		before := len(f.writes.patches)
+		for range 2 {
+			if wait, err := resumed.Stop(ctx); wait != nil || err != nil {
+				t.Fatalf("Stop of the run that resumes = %+v, %v", wait, err)
+			}
+		}
+		got := f.writes.patches[before:]
+		if len(got) != 1 || got[0].kind != crunchyReplicaTestKind || strings.Contains(got[0].body, "spec") ||
+			!strings.Contains(got[0].body, `"`+AnnotationClaim+`":"`+testSession+`"`) {
+			t.Fatalf("patches of the Stop that resumes = %v, want one patch with the claim alone", got)
+		}
+		if value, _ := f.paused(); !value {
+			t.Error("Stop lifted the pause")
+		}
+		if wait, err := resumed.Release(ctx, true); wait != nil || err != nil {
+			t.Fatalf("Release = %+v, %v", wait, err)
+		}
+		givenBack(t, f)
+	})
+
+	t.Run("in the Release of the run that stopped the replica", func(t *testing.T) {
+		f := newCrunchyReplicaFixture(t)
+		f.toStopped()
+		loseClaim(t, f)
+		f.release(true)
+		givenBack(t, f)
+	})
+
+	t.Run("not from another session, and not without the mark", func(t *testing.T) {
+		f := newCrunchyReplicaFixture(t)
+		f.toStopped()
+		crunchyReplicaEdit(t, f, func(o *unstructured.Unstructured) {
+			o.SetAnnotations(map[string]string{AnnotationClaim: crunchyReplicaTestOther})
+		})
+		before := len(f.writes.patches)
+		f.stop(ReasonClaimedByOtherSession)
+		f.release(true)
+		if got := f.writes.patches[before:]; len(got) != 1 || got[0].kind != crunchyReplicaTestSet {
+			t.Errorf("patches on a cluster that another session holds = %v, want the removal of the mark alone", got)
+		}
+		if value, _ := f.paused(); !value || f.cluster().GetAnnotations()[AnnotationClaim] != crunchyReplicaTestOther {
+			t.Error("the release changed a cluster object that another session holds")
+		}
+
+		// No mark: a pause without a claim is the pause of somebody else.
+		loseClaim(t, f)
+		before = len(f.writes.patches)
+		f.stop(crunchyReplicaSourceAlreadyPaused)
+		f.release(true)
+		if got := f.writes.patches[before:]; len(got) != 0 {
+			t.Errorf("patches without the mark and without the claim = %v", got)
+		}
+	})
 }
 
 func TestCrunchyReplicaVolumes(t *testing.T) {

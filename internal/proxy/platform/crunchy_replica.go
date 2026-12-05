@@ -239,6 +239,8 @@ func (c *crunchyReplica) Stop(ctx context.Context) (*Wait, error) {
 		if held, wait, err = c.scale(ctx, sets); wait != nil || err != nil {
 			return wait, err
 		}
+	} else if err := c.reclaim(ctx, obj); err != nil {
+		return nil, err
 	}
 	// Written in every call: a status write that failed after the scale, and a Migration that resumes, have no such facts.
 	c.Facts[FactSourceMode], c.Facts[FactSourceInstanceName] = v1beta1.ProxySourceReplica, held.Name
@@ -255,6 +257,15 @@ func (c *crunchyReplica) Stop(ctx context.Context) (*Wait, error) {
 			held.Name, ptr.Deref(held.Spec.Replicas, 1), held.Status.Replicas, err == nil)}, nil
 	}
 	return nil, nil
+}
+
+// reclaim sets the claim again on a cluster object that lost it. The caller found the held StatefulSet,
+// which proves that the stop is the one of this session, and release gives nothing back without the claim.
+func (c *crunchyReplica) reclaim(ctx context.Context, obj *unstructured.Unstructured) error {
+	if obj.GetAnnotations()[AnnotationClaim] != "" {
+		return nil
+	}
+	return c.patchCluster(ctx, obj, c.setClaim)
 }
 
 // freeze sets spec.paused with the claim of this session, and waits until Crunchy PGO reports the pause.
@@ -443,6 +454,10 @@ func (c *crunchyReplica) Release(ctx context.Context, completed bool) (*Wait, er
 	c.xidsAfterStop(ctx, sets)
 	// The mark goes before the claim: release does nothing without the claim, so the next call repairs a crash between the two.
 	if held := c.held(sets); held != nil {
+		// A claim that was lost during the copy comes back first, or the pause would stay for good.
+		if err := c.reclaim(ctx, obj); err != nil {
+			return nil, err
+		}
 		// Written out, so the patch holds these two keys and the resourceVersion, whatever else the object has.
 		patch := fmt.Appendf(nil, `{"metadata":{"annotations":{%q:null,%q:null},"resourceVersion":%q}}`,
 			AnnotationHeld, AnnotationCapture, held.ResourceVersion)
