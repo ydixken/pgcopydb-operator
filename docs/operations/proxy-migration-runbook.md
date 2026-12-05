@@ -371,6 +371,9 @@ The receiver has these steps:
 - `commit`
 - `done`
 
+In the step `verify`, the numbers count the data that every writer verified.
+So they start again from zero in this step.
+
 `status.proxy.systemIdentifier` and `status.proxy.clusterState` of the receiver show the values of the source database.
 The receiver has them after it gets the list of files from the sender.
 

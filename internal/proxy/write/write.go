@@ -30,6 +30,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ydixken/pgcopydb-operator/internal/proxy/manifest"
@@ -66,10 +67,16 @@ type Config struct {
 	PGWALVolume, PGWALDirectory string
 
 	Progress func(wire.Progress)
+	// VerifyPace runs before the verification reads a chunk. A test makes the verification slow with it.
+	VerifyPace func()
 }
 
 // head is one control connection. cancel ends everything it is doing.
-type head struct{ cancel context.CancelFunc }
+type head struct {
+	cancel context.CancelFunc
+	// heartbeat is the interval that the head named, in milliseconds. The ready answer names it again.
+	heartbeat int64
+}
 
 // Writer serves the head of one session.
 type Writer struct {
@@ -85,6 +92,8 @@ type Writer struct {
 	// begin, verify and commit hold mu alone, chunk writes share it.
 	mu  sync.RWMutex
 	cur *target
+	// verifying is the target of the running verification. A heartbeat reads it without mu, which verify holds.
+	verifying atomic.Pointer[target]
 }
 
 // New opens the volumes and binds the listener. Every later file access goes
@@ -177,30 +186,83 @@ func (w *Writer) serve(ctx context.Context, raw net.Conn) {
 	if err != nil || open.Type != msgOpen || open.Channel < 0 {
 		return
 	}
-	if open.Session != w.cfg.Session {
+	every, beats := open.Interval()
+	refusal := ""
+	switch {
+	case open.Session != w.cfg.Session:
+		refusal = "write: this writer serves another session"
+	case !beats:
+		refusal = "write: the head names no heartbeat interval, so it has another version: " +
+			"the receive Job and the writer Jobs must run the same version of the operator"
+	}
+	if refusal != "" {
 		// A data connection carries acknowledgements only, so it gets no message.
 		if open.Channel == 0 {
-			_ = wire.WriteMessage(conn, &wire.Envelope{Type: msgError, Error: "write: this writer serves another session"})
+			_ = wire.WriteMessage(conn, &wire.Envelope{Type: msgError, Error: refusal})
 		}
 		return
 	}
 	if err := raw.SetDeadline(time.Time{}); err != nil {
 		return
 	}
+	var silent atomic.Int64
+	silent.Store(int64(wire.Silence(every)))
+	guarded := wire.Guard{Conn: conn, Limit: &silent}
+	beat := func() error { return wire.WriteAck(conn, wire.HeartbeatID, wire.AckOK) }
 	if open.Channel == 0 {
-		w.control(ctx, &head{cancel}, conn)
+		beat = func() error { return wire.WriteMessage(conn, w.heartbeat()) }
+	}
+	// The heartbeats go on while this connection works on a request, which can take long.
+	var side sync.WaitGroup
+	side.Go(func() { wire.Beat(ctx, every, beat) })
+	defer func() {
+		cancel()
+		side.Wait()
+	}()
+	if open.Channel == 0 {
+		requests := make(chan *wire.Envelope)
+		side.Go(func() { readRequests(ctx, guarded, requests) })
+		w.control(ctx, &head{cancel, open.Heartbeat}, conn, requests)
 		return
 	}
-	w.data(conn)
+	w.data(guarded)
 }
 
-func (w *Writer) control(ctx context.Context, h *head, conn net.Conn) {
+// readRequests reads the control connection while a request is at work. A
+// verification can take hours, and the heartbeats of the head must not fill
+// the buffers of the connection in that time.
+func readRequests(ctx context.Context, conn net.Conn, requests chan<- *wire.Envelope) {
+	defer close(requests)
 	for {
 		in, err := wire.ReadMessage(conn)
 		if err != nil {
 			return
 		}
+		if in.Type == wire.TypeHeartbeat {
+			continue
+		}
+		select {
+		case requests <- in:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// heartbeat is the heartbeat of a control connection. During a verification
+// it tells the head how far this writer is.
+func (w *Writer) heartbeat() *wire.Envelope {
+	e := &wire.Envelope{Type: wire.TypeHeartbeat}
+	if t := w.verifying.Load(); t != nil {
+		e.Count, e.Bytes = t.checked.Load(), t.checkedBytes.Load()
+	}
+	return e
+}
+
+func (w *Writer) control(ctx context.Context, h *head, conn net.Conn, requests <-chan *wire.Envelope) {
+	for in := range requests {
 		var out *wire.Envelope
+		var err error
 		switch in.Type {
 		case msgBegin:
 			out, err = w.begin(ctx, h, in.Manifest)
@@ -252,10 +314,10 @@ func (w *Writer) begin(ctx context.Context, h *head, m *manifest.Manifest) (*wir
 	if err != nil {
 		return nil, err
 	}
-	t.progress, t.attempt = w.cfg.Progress, attempt
+	t.progress, t.attempt, t.pace = w.cfg.Progress, attempt, w.cfg.VerifyPace
 	w.cur = t
 	t.report(stepBegin, 0)
-	return &wire.Envelope{Type: msgReady, Chunks: slices.Sorted(maps.Keys(t.acked)), Committed: t.committed}, nil
+	return &wire.Envelope{Type: msgReady, Chunks: slices.Sorted(maps.Keys(t.acked)), Committed: t.committed, Heartbeat: h.heartbeat}, nil
 }
 
 // finish runs verify or commit for the head in charge.
@@ -273,6 +335,8 @@ func (w *Writer) finish(ctx context.Context, h *head, step string) (*wire.Envelo
 		return nil, fmt.Errorf("write: %s without a begin on this connection", step)
 	}
 	if step == msgVerify {
+		w.verifying.Store(t)
+		defer w.verifying.Store(nil)
 		bad, err := t.verify(ctx)
 		if err != nil {
 			return nil, err
@@ -303,6 +367,9 @@ func (w *Writer) data(conn net.Conn) {
 			return
 		}
 		buf = payload
+		if id == wire.HeartbeatID {
+			continue
+		}
 		status, ok := w.store(&bound, id, payload, sum)
 		if !ok || wire.WriteAck(conn, id, status) != nil {
 			return
