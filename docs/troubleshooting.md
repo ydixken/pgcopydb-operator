@@ -1363,11 +1363,15 @@ The receiver waits for the new sender.
 
 A receiver is `Failed` with the reason `ProxyJobFailed`, and `status.proxy.lastError` contains a message with `write:`.
 A writer verifies its volumes when the sender connects, and before it writes a file.
-The log of the writer Job of that instance shows the same message.
+A writer that refuses its volumes sends the message to the receive Job, and writes no line to its own log.
+The message is the last line of the log of the receive Job.
 
 ```sh
-kubectl logs job/<name>-proxy-write-<instance> --tail=5
+kubectl logs job/<name>-proxy-receive --tail=5
 ```
+
+Before the message, that line shows the address of the writer: `<name>-proxy-write-<instance>.<namespace>.svc:7000`.
+The address contains the name of the instance.
 
 Find the message in this list:
 
