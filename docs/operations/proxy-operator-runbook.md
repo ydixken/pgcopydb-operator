@@ -6,16 +6,16 @@ The [migration runbook](proxy-migration-runbook.md) is for the person who migrat
 > [!important]
 > Proxy mode is experimental.
 > Proxy mode is disabled by default.
-> This runbook is for `spec.proxy.platform: manual`.
-> On that platform, the operator has these limits:
+> The operator does no address takeover.
+> On the platform `manual`, the operator has these limits:
 >
 > - It stops no database.
 > - It starts no database.
-> - It does no address takeover.
-> - It has no gates.
+> - It has no approvals.
 >
-> The platforms `crunchy-pgo` and `percona-pg` stop and start the databases, and they have approval gates.
-> See [The platforms `crunchy-pgo` and `percona-pg`](../configuration.md#the-platforms-crunchy-pgo-and-percona-pg).
+> On the platforms `crunchy-pgo` and `percona-pg`, the operator stops and starts the databases after an approval.
+> Those platforms need more permissions.
+> See [The permissions of the platforms](#the-permissions-of-the-platforms).
 
 The commands on this page use the release name `pgcopydb-operator` and the namespace `pgcopydb-system`.
 If you use a different release name, the names of the objects of the relay also change.
@@ -101,6 +101,52 @@ So keep in that namespace only the Secrets that the relay is permitted to read.
 The helper Jobs run `/manager` from the manager image.
 `proxy.image` and `relay.image` select a different image.
 That image must be a manager image.
+
+### The permissions of the platforms
+
+The platforms `crunchy-pgo` and `percona-pg` read and patch objects of the database operators.
+With `proxy.enabled` and `rbac.create`, the chart adds the ClusterRole `<fullname>-proxy` and binds it to the ServiceAccount of the manager.
+An install without `proxy.enabled` does not get this ClusterRole.
+The ClusterRole has these rules:
+
+| API group | Resource | Verbs | Why the operator needs it |
+|---|---|---|---|
+| `postgres-operator.crunchydata.com` | `postgresclusters` | `get`, `patch` | It sets `spec.shutdown` or `spec.paused` of the source, and its annotations. |
+| `pgv2.percona.com` | `perconapgclusters` | `get`, `patch` | It sets `spec.pause` and `spec.unmanaged` of the target, and its annotations. |
+| `upstream.pgv2.percona.com` | `postgresclusters` | `get` | It reads the stop, the freeze and the system identifier of the target. |
+| `upstream.pgv2.percona.com` | `postgresclusters/status` | `patch` | It deletes the hashes of the roles and of the init SQL after the copy. |
+| `pgv2.percona.com` | `perconapgbackups` | `get`, `list`, `create` | It finds a backup that runs, and it creates the full backup after the copy. |
+| `apps` | `statefulsets` | `get`, `list`, `patch` | It finds the instances, and it sets the StatefulSet of one replica to zero replicas. |
+| core | `endpoints` | `get`, `patch` | It reads and writes the Patroni state of the target. |
+
+The ClusterRole has no `delete` verb, no `watch` verb and no rule for Secrets.
+The manager starts in a cluster that does not have the CRDs of the two database operators.
+The connectors also use these rules of the usual ClusterRole of the manager:
+
+- `pods`: `get` and `list`
+- `pods/exec`: `create`
+- `persistentvolumeclaims`: `get`
+- `jobs` and `services`
+
+The manager uses `pods/exec` to run `psql` in the container `database` of the database pods.
+It also runs `pgbackrest` in the container `pgbackrest` of the repository host pod of the target.
+The ClusterRole applies to all namespaces.
+An install with `rbac.create=false` must give the manager the rules of `config/rbac/proxy_role.yaml`.
+
+Check the result in the source cluster and in the target cluster:
+
+```sh
+kubectl get clusterrole,clusterrolebinding pgcopydb-operator-proxy
+kubectl auth can-i patch postgresclusters.postgres-operator.crunchydata.com \
+  --as system:serviceaccount:pgcopydb-system:pgcopydb-operator -n billing
+kubectl auth can-i patch perconapgclusters.pgv2.percona.com \
+  --as system:serviceaccount:pgcopydb-system:pgcopydb-operator -n billing
+```
+
+The last two commands print `yes`.
+Run the second command in the source cluster and the third command in the target cluster.
+If a permission is absent, a Migration of these platforms does not go to its next step.
+The log of the manager then shows a `forbidden` error.
 
 ## Create the session Secrets
 
@@ -196,7 +242,7 @@ The operator writes these fields of `status.proxy`:
 | Field | Role | Meaning |
 |---|---|---|
 | `sessionID` | all | This field shows the session id of the Migration. |
-| `step` | sender, receiver | This field shows the step of the last progress line. |
+| `step` | sender, receiver | On the platform `manual`, this field shows the step of the last progress line. On the platforms `crunchy-pgo` and `percona-pg`, it shows the step of the run. |
 | `bytesTotal`, `bytesDone` | sender, receiver | These fields show the bytes of the copy, and the bytes that every writer acknowledged. |
 | `chunksTotal`, `chunksDone` | sender, receiver | These fields show the chunks of the copy, and the chunks that every writer acknowledged. A chunk is one piece of a file. |
 | `systemIdentifier` | sender, receiver | This field shows the system identifier of the source database, from `global/pg_control`. |
@@ -204,8 +250,11 @@ The operator writes these fields of `status.proxy`:
 | `peers` | relay | This field contains `connected` for the sender leg and for the receiver leg. |
 | `bytesDone` | relay | This field shows the bytes that the relay process forwarded to the receiver. |
 | `lastError` | all | This field shows the last error, or the cause if a pod cannot start. |
+| `facts` | sender, receiver | Platforms `crunchy-pgo` and `percona-pg` only. This field shows what the operator found about the cluster object and its database. |
+| `gates` | sender, receiver | Platforms `crunchy-pgo` and `percona-pg` only. This field lists the approvals that the run waits for. |
+| `claim` | sender, receiver | Platforms `crunchy-pgo` and `percona-pg` only. This field shows the session id while the cluster object has the claim annotation of this session. |
 
-A sender has these steps:
+On the platform `manual`, a sender has these steps:
 
 - `walk`
 - `send`
@@ -214,7 +263,7 @@ A sender has these steps:
 The sender writes the `walk` line after it reads the source volumes and before its peer connects.
 So a sender Migration shows `systemIdentifier` and `clusterState` while it waits for the receiver.
 A receiver shows these two fields after it gets the list of files from the sender.
-A receiver has these steps:
+On the platform `manual`, a receiver has these steps:
 
 - `ready`
 - `copy`
@@ -222,6 +271,9 @@ A receiver has these steps:
 - `attest`
 - `commit`
 - `done`
+
+On the platforms `crunchy-pgo` and `percona-pg`, the step is a step of the run, and the helper steps are in the message of `CloneCompleted`.
+[The steps of the proxy platforms](../reference/conditions.md#the-steps-of-the-proxy-platforms) lists the steps of a run.
 
 `status.progress` shows the same bytes, as it does in the other clone modes.
 
@@ -237,7 +289,9 @@ kubectl -n billing describe migration billing-target
 | `CloneCompleted` | `False`, `CloneRunning` | The Job runs. |
 | `CloneCompleted` | `True`, `CloneSucceeded` | The Job ended without an error. |
 | `Complete` | `True`, `MigrationSucceeded` | The copy is complete on this side. |
-| `Failed` | `True`, `ProxyJobFailed` | A Job failed. The message contains the last line of the log of that Job. |
+| `Failed` | `True`, `ProxyJobFailed` | A Job failed, and the message names it. For a writer Job, the message contains the failure message of the Job. For each other Job, it contains the last line of the log of that Job. If the manager cannot read that log, it contains the failure message of the Job. |
+| `Approved` | `False`, for example `DowntimeApprovalRequired` | Platforms `crunchy-pgo` and `percona-pg` only. The run waits for an approval, and the message gives the value and the effect. |
+| `SourceStopped`, `TargetStopped`, `TargetEmptied`, `TargetStarted`, `PostCopyDone` | `False` | Platforms `crunchy-pgo` and `percona-pg` only. The step of that condition waits, and the reason and the message give the cause. |
 | `PeersConnected` | `True`, `Paired` | Only a relay Migration has this condition. The relay pairs the two sides. |
 | `PeersConnected` | `False`, `NotPaired` | Only a relay Migration has this condition. The relay waits for one side or for the two sides. |
 | `PeersConnected` | `Unknown`, `RelayUnreachable` | Only a relay Migration has this condition. The manager cannot connect to the admin endpoint. |
@@ -356,6 +410,24 @@ A Job also fails when an attempt fails later than 24 hours after the start of th
 A Job that waits at the relay for its peer has no time limit.
 In that case, create the Migration of that side again in the same way.
 
+### A Migration of the platforms `crunchy-pgo` and `percona-pg` fails
+
+On these platforms, a failed helper Job also ends the Migration with the reason `ProxyJobFailed`.
+The operator releases nothing: a stopped source instance stays stopped, and the target stays stopped.
+A new Migration with a new name, the same `session.id` and the same approvals resumes the copy.
+The sequence of the deletion and of the new Migration depends on the role:
+
+- Receiver: delete the failed Migration first, and then create the new Migration.
+  The writer pods of the failed Migration have the target volumes.
+- Sender with `sourceInstance: replica`: create the new Migration first, and then delete the failed Migration.
+  If no other sender of the session exists at the deletion, the operator lets Crunchy PGO start the replica again.
+  The replica then changes its files, and the writers refuse the remaining part of the copy.
+- Sender with `sourceInstance: primary`: the sequence has no effect.
+  The source stays stopped.
+
+The empty Jobs of the new receiver delete nothing, because the volumes have the marker of the session.
+You can resume a copy only until the step `copy` of the receiver is done.
+
 ### The send Job refuses the source
 
 The sender reads `global/pg_control` and the WAL directory before it connects.
@@ -388,6 +460,11 @@ kubectl -n pgcopydb-system delete migration billing-relay
 ```
 
 When you delete a sender Migration or a receiver Migration, its Jobs and Services are also deleted.
+On the platforms `crunchy-pgo` and `percona-pg`, the Migration has the finalizer `pgcopydb-operator.io/proxy-release`.
+The manager first deletes the Jobs and the Services, and it waits until their pods are gone.
+Then it deletes the claim annotation of the session from the cluster object.
+For a sender with `sourceInstance: replica`, it also sets `spec.paused` of the source to `false`, and Crunchy PGO starts the replica again.
+The manager does not start a stopped source, and it does not start the target.
 When you delete a relay Migration, the manager first deletes the session at the relay.
 So the relay Migration stays while the manager cannot connect to the relay.
 
@@ -433,6 +510,8 @@ The items below apply to an upgrade that does not change the form of `spec.proxy
 > A manager without proxy mode does not delete the session at the relay.
 > As a result, that Migration stays when you delete it.
 > Delete the relay Migrations first.
+> The same applies to a sender Migration and a receiver Migration of the platforms `crunchy-pgo` and `percona-pg`.
+> A manager without proxy mode does not release the cluster object, so those Migrations also stay.
 
 ## Cleanup
 

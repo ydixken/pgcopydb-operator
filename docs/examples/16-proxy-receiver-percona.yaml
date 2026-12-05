@@ -7,6 +7,7 @@
 # Create this Migration after the relay and before the sender.
 # Proxy mode is experimental.
 # For details, see docs/operations/proxy-percona-target.md.
+# For the full procedure with a Crunchy PGO source, see docs/operations/proxy-migration-runbook.md.
 apiVersion: pgcopydb-operator.io/v1beta1
 kind: Migration
 metadata:

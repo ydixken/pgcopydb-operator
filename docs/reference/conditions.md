@@ -196,7 +196,7 @@ This table lists every reason that the controller sets, spelled exactly as it ap
 | `Failed` | `True` | `OwnershipFailed` | The ownership handover failed. The data is on the target. |
 | `Failed` | `True` | `PlatformUnsupported` | A proxy Migration names a platform that the operator cannot run. See the `Validated` reason. |
 | `Failed` | `True` | `TakeoverUnsupported` | A proxy Migration sets `spec.proxy.link.takeover`. See the `Validated` reason. |
-| `Failed` | `True` | `ProxyJobFailed` | The send Job, the receive Job, a writer Job or an empty Job of a proxy Migration failed. The message names the Job and contains its last log line or the failure message of the Job. The operator does not start the Job again. On the platforms `crunchy-pgo` and `percona-pg`, the operator releases nothing: a stopped instance stays stopped. |
+| `Failed` | `True` | `ProxyJobFailed` | The send Job, the receive Job, a writer Job or an empty Job of a proxy Migration failed. The message names the Job. For a writer Job, it contains the failure message of the Job. For each other Job, it contains the last log line, or the failure message of the Job if the manager cannot read the log. The operator does not start the Job again. On the platforms `crunchy-pgo` and `percona-pg`, the operator releases nothing: a stopped instance stays stopped. |
 | `Failed` | `True` | `SessionAlreadyCompleted` | The cluster object has the annotation `pgcopydb-operator.io/proxy-completed` with the session id of this proxy Migration. A new copy needs a new session id. `Validated` is `False` with the same reason. |
 | `Failed` | `True` | `ClusterReplaced` | The cluster object in `spec.proxy.clusterRef` has a different `metadata.uid` than at the start of the run. The approvals were for the old object. `Validated` is `False` with the same reason. |
 | `Failed` | `True` | `PostgresVersionUnsupported`, `StandbyClusterUnsupported`, `VolumesUnsupported`, `InstanceNotFound`, `UpstreamNotOwned` | A proxy platform refused the cluster object before it stopped or changed anything. The message gives the cause. `Validated` is `False` with the same reason. See [The steps of the proxy platforms](#the-steps-of-the-proxy-platforms). |
@@ -260,6 +260,15 @@ The steps of a receiver, in sequence:
 | `completed` | `Completed` | `Complete` | `MigrationSucceeded` |
 
 The operator skips the work of `full-backup` when `spec.proxy.postCopy.fullBackup` is not set.
+While the send Job or the receive Job runs, `status.proxy.step` stays `copy`.
+The message of `CloneCompleted` then gives the step of the helper, for example `verify`.
+The steps `release-source` and `release-target` delete the claim annotation from the cluster object.
+In these two steps, `Complete` is `False` with the reason of the wait until the release is done.
+On the platform `manual`, `status.proxy.step` is the step of the helper, and the run has none of these steps.
+
+Each pass of the operator does one step.
+The operator writes the name of a step to the status before it does the first change of that step.
+A run does not go back to an earlier step.
 
 ### The approvals
 
@@ -268,6 +277,10 @@ The operator accepts it only when the value is the `metadata.uid` of the cluster
 A value that is absent and a value that is wrong have the same result: the run waits.
 While the run waits, the operator stops nothing, empties nothing and changes no object of the database operator.
 `status.proxy.gates` lists the open approvals of the current step, and the message of `Approved` gives the UID and the effect of each approval.
+For each open approval, the message has one line of this form: `spec.proxy.approvals.<name> must be "<uid>": it allows <effect>`.
+The operator examines an approval only in its step, and it does not examine the approval again in a later step.
+While the run waits for an approval, the operator does not examine the Migration at intervals.
+A change of the spec starts the next pass.
 
 | Reason of `Approved=False` | Field | Step |
 |---|---|---|
@@ -280,6 +293,7 @@ While the run waits, the operator stops nothing, empties nothing and changes no 
 
 These reasons are waits.
 They do not end the run, and the operator examines the cause again after 10 seconds.
+A wait has no time limit.
 
 | Reason | Condition | The run waits because |
 |---|---|---|
@@ -305,8 +319,25 @@ They do not end the run, and the operator examines the cause again after 10 seco
 | `WaitingForStatus` | `PostCopyDone` | The operator of the target did not apply the roles and the init SQL again. |
 | `BackupRunning`, `FullBackupFailed` | `PostCopyDone` | The full backup runs, it failed, or the operator cannot create it. |
 
+`InstanceNotFound` in the condition `CloneCompleted` is a wait of the sender.
+The operator did not find the stopped instance, and it creates no send Job while this is the case.
+
+### The reasons that end a run
+
+These reasons end a run with `Failed=True`:
+
+- `PlatformUnsupported`, `TakeoverUnsupported` and `InvalidSpec`: the spec cannot run.
+  `InvalidSpec` also applies when the name of a helper Job or of the full backup is longer than 63 characters.
+- `SessionAlreadyCompleted`: only in the step `validate`.
+- `PostgresVersionUnsupported`, `StandbyClusterUnsupported`, `VolumesUnsupported`, `InstanceNotFound` and `UpstreamNotOwned`: only in the steps `validate` and `approve-downtime`.
+  The operator stopped and changed nothing at that time.
+- `ClusterReplaced`: in each step after `validate`.
+- `ProxyJobFailed`: in the steps `empty-target` and `copy`.
+
 A reason that ends a run before its first stop is also a wait when it occurs later.
 Then the condition of the step is `False` with that reason, and `Failed` is not set.
+The operator releases nothing when a run ends.
+[Physical copy](../operations/physical-copy.md#after-a-failure-and-after-a-deletion) gives the state after a failure and after a deletion.
 
 ## Event reasons
 

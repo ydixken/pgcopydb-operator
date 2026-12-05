@@ -2,7 +2,10 @@
 
 Every example is a complete resource that applies as-is after you swap in your hosts and Secrets.
 The proxy examples 11 to 13 belong to one copy on the platform `manual`, and the [migration runbook](operations/proxy-migration-runbook.md) gives their sequence.
-The proxy examples 14 to 16 are the sender and the receiver for the platforms that stop and start the databases.
+The proxy examples 14 to 16 are the sender and the receiver for the platforms `crunchy-pgo` and `percona-pg`.
+On these platforms, the operator stops and starts the databases.
+One copy uses the relay Migration of example 11, the receiver of example 16, and the sender of example 14 or of example 15.
+The migration runbook gives their sequence and their approvals in [From Crunchy PGO to Percona](operations/proxy-migration-runbook.md#from-crunchy-pgo-to-percona).
 
 | Example | Shows | Start here when |
 |---|---|---|
