@@ -66,6 +66,8 @@ type Config struct {
 	PGWALVolume, PGWALDirectory string
 
 	Progress func(wire.Progress)
+	// VerifyPace runs before the verification reads a chunk. A test makes the verification slow with it.
+	VerifyPace func()
 }
 
 // head is one control connection. cancel ends everything it is doing.
@@ -252,7 +254,7 @@ func (w *Writer) begin(ctx context.Context, h *head, m *manifest.Manifest) (*wir
 	if err != nil {
 		return nil, err
 	}
-	t.progress, t.attempt = w.cfg.Progress, attempt
+	t.progress, t.attempt, t.pace = w.cfg.Progress, attempt, w.cfg.VerifyPace
 	w.cur = t
 	t.report(stepBegin, 0)
 	return &wire.Envelope{Type: msgReady, Chunks: slices.Sorted(maps.Keys(t.acked)), Committed: t.committed}, nil

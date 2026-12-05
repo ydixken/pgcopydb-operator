@@ -77,6 +77,7 @@ type target struct {
 	vol       volumes
 	rec       *os.Root // the data volume, it holds the record
 	progress  func(wire.Progress)
+	pace      func() // see Config.VerifyPace
 	attempt   int
 	chunks    uint64
 	total     uint64
@@ -468,6 +469,9 @@ func (t *target) verify(ctx context.Context) ([]uint64, error) {
 					_ = f.Close()
 				}
 				return nil, err
+			}
+			if t.pace != nil {
+				t.pace()
 			}
 			offset := int64(k) * t.m.ChunkSize
 			n := int(min(t.m.ChunkSize, e.Size-offset))

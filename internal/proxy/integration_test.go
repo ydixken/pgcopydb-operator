@@ -69,6 +69,7 @@ const (
 	modeDial   = "dial"
 	stepSend   = "send"
 	stepVerify = "verify"
+	stepDone   = "done"
 
 	recordDir = ".pgcopydb-proxy"
 	bigFile   = "base/16384/big"
@@ -439,6 +440,8 @@ type rig struct {
 	senderLink, headLink link.Link
 	headEvents           *events
 	headHook             func(wire.Progress) // runs inside the head, before it goes on
+	// pace is how long every writer waits before it verifies a chunk, in nanoseconds.
+	pace atomic.Int64
 }
 
 // newRig makes a source with a WAL volume and starts the writers. Every second
@@ -479,6 +482,7 @@ func (r *rig) startWriter(i int) {
 		Listen: r.writerAddrs[i], Keys: r.keys.writer, Session: r.keys.id,
 		PGDataVolume: r.targets[i].dataVolume, PGDataDirectory: r.targets[i].dataDirectory,
 		PGWALVolume: r.targets[i].walVolume, PGWALDirectory: r.targets[i].walDirectory,
+		VerifyPace: func() { time.Sleep(time.Duration(r.pace.Load())) },
 	})
 	if err != nil {
 		r.t.Fatal(err)
@@ -903,7 +907,7 @@ func TestHeldFilesArriveAtCommit(t *testing.T) {
 	checks := 0
 	// Every report but the last comes before the head asks for the commit.
 	r.headHook = func(p wire.Progress) {
-		if p.Step == "done" {
+		if p.Step == stepDone {
 			return
 		}
 		checks++
@@ -1152,7 +1156,7 @@ func TestCLI(t *testing.T) {
 				if err := errors.Join(json.Unmarshal(lines[0], &first), json.Unmarshal(lines[len(lines)-1], &last)); err != nil {
 					t.Fatalf("%s: progress lines %q and %q: %v", name, lines[0], lines[len(lines)-1], err)
 				}
-				if last.Step != "done" || last.ChunksTotal == 0 || last.ChunksDone != last.ChunksTotal || last.BytesDone != last.BytesTotal {
+				if last.Step != stepDone || last.ChunksTotal == 0 || last.ChunksDone != last.ChunksTotal || last.BytesDone != last.BytesTotal {
 					t.Errorf("%s: last progress line is %+v, want a finished copy", name, last)
 				}
 				// The operator copies these two fields of a line into the status of the Migration.
