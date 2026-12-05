@@ -1445,6 +1445,10 @@ The operator examines the cause again after 10 seconds.
 - `ClaimedByOtherSession`: the cluster object has the annotation `pgcopydb-operator.io/proxy-claim` with a different session id.
   Let that session end.
   If no Migration of that session exists, delete the annotation.
+- `SessionBusy`: a different Migration with the same role and the same session id uses the cluster object.
+  The message gives its name.
+  Only one Migration of a session uses a cluster object at a time.
+  This Migration continues when that Migration fails, completes or is deleted.
 - `ClusterNotInitialized`: the target has no system identifier in its status.
   The target must run one time before a copy.
 

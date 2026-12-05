@@ -301,6 +301,7 @@ A wait has no time limit.
 | `PlatformNotInstalled` | of the step | The cluster does not have the API of the database operator. |
 | `ClaimedByOtherSession` | of the step | The cluster object has the claim annotation of a different session. This applies to each step. |
 | `SessionAlreadyCompleted` | of the step | A different Migration of the session completed the copy on the cluster object. This Migration stops nothing and copies nothing. Delete it. |
+| `SessionBusy` | `Validated` | A different Migration with the same role and the same session id uses the cluster object. Only one Migration of a session uses a cluster object at a time. The run continues when that Migration fails, completes or is deleted. Of two Migrations that are in the step `validate`, the older one goes first. |
 | `ClusterNotInitialized` | `Validated` | The target has no system identifier in its status. |
 | `ExecUnavailable` | of the step | The step runs a command in a database pod, and the manager has no pod exec. |
 | `SourcePaused`, `StoppingSource` | `SourceStopped` | The source does not stop, or it is not fully stopped. |

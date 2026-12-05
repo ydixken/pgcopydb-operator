@@ -86,6 +86,7 @@ const (
 	reasonPlatformNotInstalled    = "PlatformNotInstalled"
 	reasonClusterNotInitialized   = "ClusterNotInitialized"
 	reasonSessionAlreadyCompleted = "SessionAlreadyCompleted"
+	reasonSessionBusy             = "SessionBusy"
 	reasonClusterReplaced         = "ClusterReplaced"
 	reasonIdentifierUnknown       = "IdentifierUnknown"
 	reasonEmptying                = "Emptying"
@@ -473,7 +474,59 @@ func (run *proxyRun) describe(ctx context.Context, step platformStep) (*platform
 	if run.info.Claim != "" && run.info.Claim != session {
 		return platform.ClaimedBy(run.info.Kind, types.NamespacedName{Namespace: m.Namespace, Name: m.Spec.Proxy.ClusterRef.Name}, run.info.Claim), nil
 	}
+	// The claim is the one of the session, so it does not keep two Migrations of the session apart. This does.
+	if step.name == proxyStepValidate {
+		first, err := run.r.proxyRunsFirst(ctx, m)
+		if err != nil {
+			return nil, err
+		}
+		if first != "" {
+			return &platform.Wait{Reason: reasonSessionBusy, Message: fmt.Sprintf(
+				"Migration %s of proxy session %q works on %s %s: this run waits until that Migration ends or is deleted",
+				first, session, run.info.Kind, ref)}, nil
+		}
+	}
 	return nil, nil
+}
+
+// proxySameCluster reports another Migration with the role and the session of m on the same cluster object.
+func proxySameCluster(m, other *v1beta1.Migration) bool {
+	p, o := m.Spec.Proxy, other.Spec.Proxy
+	return other.UID != m.UID && o != nil && o.ClusterRef != nil && p.ClusterRef != nil &&
+		o.Role == p.Role && o.Session.ID == p.Session.ID && o.Platform == p.Platform && o.ClusterRef.Name == p.ClusterRef.Name
+}
+
+// proxyRunnable reports a Migration that the proxy path runs and that did not fail.
+func proxyRunnable(m *v1beta1.Migration) bool {
+	engine, err := backendFor(m)
+	return err == nil && engine == v1beta1.MigrationEnginePGCopyDB && m.Spec.Clone.Mode == v1beta1.CloneModeProxy &&
+		!meta.IsStatusConditionTrue(m.Status.Conditions, v1beta1.ConditionFailed)
+}
+
+// proxyRunsFirst names the Migration that m waits for in step validate, or "": one that is past
+// that step, or an older one that is in it. So only one run of a session works on a cluster.
+// shortcut: needs serial passes (the default), with MaxConcurrentReconciles above 1 the cluster object needs a mark of the Migration.
+func (r *MigrationReconciler) proxyRunsFirst(ctx context.Context, m *v1beta1.Migration) (string, error) {
+	list := &v1beta1.MigrationList{}
+	// Not cached: the step of the other Migration decides.
+	if err := r.uncached().List(ctx, list, client.InNamespace(m.Namespace)); err != nil {
+		return "", err
+	}
+	for i := range list.Items {
+		other := &list.Items[i]
+		// One that ended works on nothing: a new run takes what a failed one left.
+		if !proxySameCluster(m, other) || !proxyRunnable(other) ||
+			meta.IsStatusConditionTrue(other.Status.Conditions, v1beta1.ConditionComplete) {
+			continue
+		}
+		works := other.Status.Proxy != nil && other.Status.Proxy.Step != "" && other.Status.Proxy.Step != proxyStepValidate
+		older := other.CreationTimestamp.Before(&m.CreationTimestamp) ||
+			(other.CreationTimestamp.Equal(&m.CreationTimestamp) && other.UID < m.UID)
+		if works || older {
+			return other.Name, nil
+		}
+	}
+	return "", nil
 }
 
 // endProxyPlatform ends the Migration. Nothing is released: a stopped
@@ -984,19 +1037,15 @@ func (r *MigrationReconciler) proxySibling(ctx context.Context, m *v1beta1.Migra
 	if err := r.uncached().List(ctx, list, client.InNamespace(m.Namespace)); err != nil {
 		return "", err
 	}
-	p := m.Spec.Proxy
-	replica := func(p *v1beta1.ProxySpec) bool { return p.SourceInstance == v1beta1.ProxySourceReplica }
+	replica := func(m *v1beta1.Migration) bool { return m.Spec.Proxy.SourceInstance == v1beta1.ProxySourceReplica }
 	for i := range list.Items {
 		other := &list.Items[i]
-		o := other.Spec.Proxy
-		if other.UID == m.UID || !other.DeletionTimestamp.IsZero() || o == nil || o.ClusterRef == nil || p.ClusterRef == nil {
-			continue
-		}
-		if o.Role != p.Role || o.Session.ID != p.Session.ID || o.Platform != p.Platform || o.ClusterRef.Name != p.ClusterRef.Name {
+		// One that is deleted too releases for itself, so it does not stand in.
+		if !proxySameCluster(m, other) || !other.DeletionTimestamp.IsZero() {
 			continue
 		}
 		// The release of a sender in primary mode only removes the claim: it cannot give back the replica and the pause of this one.
-		if replica(p) && !replica(o) {
+		if replica(m) && !replica(other) {
 			continue
 		}
 		if controllerutil.ContainsFinalizer(other, proxyReleaseFinalizer) {
@@ -1004,9 +1053,7 @@ func (r *MigrationReconciler) proxySibling(ctx context.Context, m *v1beta1.Migra
 		}
 		// Without the finalizer its deletion releases nothing. One that failed never takes it, and one
 		// that the proxy path does not run never gives it back.
-		engine, err := backendFor(other)
-		if meta.IsStatusConditionTrue(other.Status.Conditions, v1beta1.ConditionFailed) ||
-			err != nil || engine != v1beta1.MigrationEnginePGCopyDB || other.Spec.Clone.Mode != v1beta1.CloneModeProxy {
+		if !proxyRunnable(other) {
 			continue
 		}
 		// It did not finish its first step. It gets the finalizer here, because it can be deleted before it does.
