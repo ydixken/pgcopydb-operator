@@ -1,0 +1,31 @@
+# Proxy mode, sender role: reads the volumes of the stopped source database
+# and sends every file through the relay. Create it last, after the relay
+# and the receiver. The operator mounts the volumes read-only and stops no
+# database: stop the source first, and make sure that no pod mounts the claim.
+# Experimental. Details: docs/operations/proxy-migration-runbook.md.
+apiVersion: pgcopydb-operator.io/v1beta1
+kind: Migration
+metadata:
+  name: billing-source
+  namespace: billing
+spec:
+  clone:
+    mode: proxy
+  proxy:
+    role: sender
+    session:
+      id: move-01
+      secretRef: {name: move-01-sender}  # the sender directory of keygen
+    platform: manual  # the only platform this release runs
+    runAsUser: 26  # MUST own the database files
+    link:
+      mode: dial  # this side dials the relay
+      address: "relay.example.com:5432"
+    transfer:
+      channels: 4
+      chunkSize: 64Mi
+    manual:
+      volumes:
+        - {name: pgdata, claimName: billing-source-data}  # root name, claim
+      exclude:
+        - "pgdata:lost+found"  # root:glob, drops the entry and all below it

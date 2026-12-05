@@ -1,0 +1,28 @@
+# Proxy mode, receiver role: one writer per target instance writes the files
+# that the sender sends, reads them again and compares the checksums. Create
+# it after the relay and before the sender. The target volumes MUST NOT hold
+# a file of the copy, and the operator does not start the target database.
+# Experimental. Details: docs/operations/proxy-migration-runbook.md.
+apiVersion: pgcopydb-operator.io/v1beta1
+kind: Migration
+metadata:
+  name: billing-target
+  namespace: billing
+spec:
+  clone:
+    mode: proxy
+  proxy:
+    role: receiver
+    session:
+      id: move-01
+      secretRef: {name: move-01-receiver}  # the receiver directory of keygen
+    platform: manual
+    runAsUser: 26  # uid and fsGroup of the writers
+    link:
+      mode: dial
+      address: "relay.example.com:5432"
+    manual:
+      instances:
+        - name: a  # part of the writer name: billing-target-proxy-write-a
+          volumes:
+            - {name: pgdata, claimName: billing-target-data}  # same root name

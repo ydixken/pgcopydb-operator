@@ -664,6 +664,9 @@ The mode is immutable.
 > While it is off, the operator sets `Validated=False` with reason `UnsupportedMode` on a proxy Migration and emits one event.
 > It creates nothing, and it does not set `Failed`, because a different install of the operator can own the run.
 
+[Physical copy](operations/physical-copy.md) explains the mode and the limits of this release.
+The [operator runbook](operations/proxy-operator-runbook.md) and the [migration runbook](operations/proxy-migration-runbook.md) give the steps.
+
 One run has three Migrations that carry the same `spec.proxy.session.id`:
 
 - The **sender** lives next to the source and reads its volumes.
