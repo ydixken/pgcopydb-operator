@@ -169,6 +169,7 @@ func TestValidateProxy(t *testing.T) {
 		{"dial without address", v1beta1.ProxyRoleReceiver, func(m *v1beta1.Migration) { m.Spec.Proxy.Link.Address = "" }, reasonInvalidSpec},
 		{"no volumes", v1beta1.ProxyRoleSender, func(m *v1beta1.Migration) { m.Spec.Proxy.Manual.Volumes = nil }, reasonInvalidSpec},
 		{"no instances", v1beta1.ProxyRoleReceiver, func(m *v1beta1.Migration) { m.Spec.Proxy.Manual.Instances = nil }, reasonInvalidSpec},
+		{"instance without volumes", v1beta1.ProxyRoleReceiver, func(m *v1beta1.Migration) { m.Spec.Proxy.Manual.Instances[0].Volumes = nil }, reasonInvalidSpec},
 		{"unknown role", "observer", func(*v1beta1.Migration) {}, reasonInvalidSpec},
 		{"long name", v1beta1.ProxyRoleReceiver, func(m *v1beta1.Migration) { m.Name = strings.Repeat("m", 50) }, reasonInvalidSpec},
 	}

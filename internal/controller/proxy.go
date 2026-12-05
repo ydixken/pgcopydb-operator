@@ -168,6 +168,10 @@ func validateProxy(m *v1beta1.Migration) (reason, msg string) {
 			return reasonInvalidSpec, "proxy.manual.instances is required for a receiver"
 		}
 		for _, inst := range p.Manual.Instances {
+			// A writer without a root exits with a usage error.
+			if len(inst.Volumes) == 0 {
+				return reasonInvalidSpec, fmt.Sprintf("proxy.manual.instances: instance %q has no volumes", inst.Name)
+			}
 			names = append(names, proxyWriterName(m, inst.Name))
 		}
 	}

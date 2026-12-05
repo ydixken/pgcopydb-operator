@@ -275,11 +275,11 @@ var _ = Describe("Migration CRD validation", func() {
 		Entry("owner handover left empty", "cel-owner-empty", owner(""), ""),
 		// Every sink quotes the role name (%I, :"list"), so the CRD admits any
 		// quoted identifier except one the user already quoted (#294).
-		Entry("owner name with hyphens", "cel-owner-hyphens", owner("kkp-db-medium-dev"), ""),
+		Entry("owner name with hyphens", "cel-owner-hyphens", owner("app-db-owner-dev"), ""),
 		Entry("owner name with one hyphen", "cel-owner-hyphen", owner("db-admin"), ""),
 		Entry("owner name with a space", "cel-owner-space", owner("app owner"), ""),
 		Entry("owner name with a leading digit", "cel-owner-digit", owner("1app"), ""),
-		Entry("owner name quoted by the user", "cel-owner-quoted", owner(`"kkp-db-medium-dev"`), "should match"),
+		Entry("owner name quoted by the user", "cel-owner-quoted", owner(`"app-db-owner-dev"`), "should match"),
 		Entry("owner name with a newline", "cel-owner-newline", owner("app\nowner"), "should match"),
 		// NAMEDATALEN counts bytes: 32 characters, 64 bytes, passes MaxLength.
 		Entry("owner name over 63 bytes", "cel-owner-bytes", owner(strings.Repeat("é", 32)), "limited to 63 bytes"),

@@ -51,6 +51,7 @@ const (
 	msgManualShape       = "platform manual requires manual, with volumes for a sender and instances for a receiver"
 	msgClusterRefFixed   = "clusterRef is immutable"
 	msgManualFixed       = "manual is immutable"
+	msgMinItems          = "should have at least 1 items"
 	msgUnsupportedValue  = "Unsupported value"
 )
 
@@ -268,7 +269,9 @@ proxy:
 		{"manual without manual", senderSpec, `proxy: {manual: null}`, msgManualShape},
 		{"manual sender with instances only", receiverSpec, `proxy: {role: sender}`, msgManualShape},
 		{"manual receiver with volumes only", senderSpec, `proxy: {role: receiver}`, msgManualShape},
-		{"manual with empty volumes", senderSpec, `proxy: {manual: {volumes: []}}`, "should have at least 1 items"},
+		{"manual with empty volumes", senderSpec, `proxy: {manual: {volumes: []}}`, msgMinItems},
+		{"manual with empty instances", receiverSpec, `proxy: {manual: {instances: []}}`, msgMinItems},
+		{"manual with an instance with empty volumes", receiverSpec, `proxy: {manual: {instances: [{name: a, volumes: []}]}}`, msgMinItems},
 		{"manual with a path as root", senderSpec, `proxy: {manual: {volumes: [{name: ../etc, claimName: c}]}}`, "volumes[0].name"},
 		{"manual with an instance without volumes", receiverSpec, `proxy: {manual: {instances: [{name: a}]}}`, "instances[0].volumes: Required value"},
 
