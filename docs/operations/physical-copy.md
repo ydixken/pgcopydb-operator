@@ -149,21 +149,30 @@ When all chunks are there, the copy does three checks before it ends:
 
 The sender Migration and the receiver Migration get the phase `Completed` only after these three checks.
 
+## The platforms that stop and start the databases
+
+On the platforms `crunchy-pgo` and `percona-pg`, the operator does the steps that you do by hand on the platform `manual`.
+It stops the source through Crunchy PGO.
+It stops the target through the Percona operator, empties the target volumes, and starts the target with the copied data.
+Each of these effects waits for an approval in `spec.proxy.approvals`.
+See [The platforms `crunchy-pgo` and `percona-pg`](../configuration.md#the-platforms-crunchy-pgo-and-percona-pg).
+
 ## The limits of this release
 
 - The mode is experimental and disabled by default.
   If you do not enable the chart value `proxy.enabled`, the operator refuses a Migration in proxy mode with the reason `UnsupportedMode`.
-- Only `spec.proxy.platform: manual` runs.
-  `crunchy-pgo` and `percona-pg` fail with the reason `PlatformUnsupported`.
-- The operator stops no database and starts no database.
+- `spec.proxy.platform: manual` runs for a sender and for a receiver.
+  `crunchy-pgo` runs only for a sender, and `percona-pg` runs only for a receiver.
+  Each other pairing fails with the reason `PlatformUnsupported`.
+- On the platform `manual`, the operator stops no database and starts no database.
   You stop the source and the target before the copy.
   You start the target after the copy.
 - The operator does no address takeover.
   `spec.proxy.link.takeover` fails with the reason `TakeoverUnsupported`.
-- The operator has no gates.
-  It ignores `spec.proxy.approvals`, `spec.proxy.postCopy`, `spec.proxy.peerFacts` and `spec.proxy.clusterRef`.
-  It does not write `status.proxy.gates`, `facts`, `writers`, `takeover`, `claim` or `resumes`.
-- The operator does not empty the target volumes.
+- On the platform `manual`, the operator has no gates.
+  There it ignores `spec.proxy.approvals`, `spec.proxy.postCopy` and `spec.proxy.clusterRef`, and it does not write `status.proxy.gates`, `facts` or `claim`.
+  On each platform, it ignores `spec.proxy.peerFacts`, and it does not write `status.proxy.writers`, `takeover` or `resumes`.
+- On the platform `manual`, the operator does not empty the target volumes.
   A writer refuses a volume that contains a file of the copy.
 - The operator does not compare the PostgreSQL versions of the two sides.
 - A writer sets only the permission bits of a file or of a directory.

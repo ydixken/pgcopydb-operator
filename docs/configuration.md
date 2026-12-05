@@ -725,6 +725,9 @@ Admission applies these rules:
 - The role `relay` requires `peers` and forbids `platform`, `clusterRef`, `link` and `manual`.
 - The roles `sender` and `receiver` require `platform` and `link` and forbid `peers`.
 - The platform `manual` requires `manual`, with `volumes` for a sender and `instances` for a receiver.
+- The platforms `crunchy-pgo` and `percona-pg` require `clusterRef` and forbid `manual`.
+- `sourceInstance` requires the role `sender` and the platform `crunchy-pgo`.
+- The platform `percona-pg` requires `postCopy.recreateStanza`.
 
 Every name in `spec.proxy` refers to an object in the namespace of the Migration.
 The fields of `spec.proxy` are:
@@ -734,8 +737,9 @@ The fields of `spec.proxy` are:
 | `role` | all | `relay`, `sender` or `receiver`. |
 | `session.id` | all | The name of the session: a DNS label of 32 characters or less. |
 | `session.secretRef.name` | all | The Secret with the key material of this role. |
-| `platform` | sender, receiver | `crunchy-pgo`, `percona-pg` or `manual`. |
-| `clusterRef.name` | sender, receiver | The object of the platform that describes the database. |
+| `platform` | sender, receiver | `crunchy-pgo`, `percona-pg` or `manual`. `crunchy-pgo` runs for a sender, and `percona-pg` runs for a receiver. |
+| `clusterRef.name` | sender, receiver | The cluster object of the platform: the `PostgresCluster` of `crunchy-pgo` or the `PerconaPGCluster` of `percona-pg`. |
+| `sourceInstance` | sender | `primary` or `replica`, for the platform `crunchy-pgo`. `primary` stops the full source cluster. `replica` stops one replica, and the primary continues to run. The default is `primary`. |
 | `runAsUser` | sender, receiver | The uid of the helper pods. The default is `26`. |
 | `link.mode` | sender, receiver | `listen`: the relay dials this side. `dial`: this side dials the relay. |
 | `link.address` | sender, receiver | With `dial`, the `host:port` of the relay. |
@@ -743,8 +747,8 @@ The fields of `spec.proxy` are:
 | `link.takeover.service` | sender, receiver | With `listen`, a Service of the stopped database that this side listens behind. |
 | `transfer.channels` | sender, relay | The number of data channels, 1 to 64. The default is `4`. |
 | `transfer.chunkSize` | sender | The size of one chunk. A chunk is one piece of a file. The default is `64Mi`. |
-| `approvals` | sender, receiver | The tokens `downtime`, `stopTarget` and `dataLoss`. This field is mutable. |
-| `postCopy` | receiver | `recreateStanza` and `fullBackup`. |
+| `approvals` | sender, receiver | The approvals `downtime`, `replicaLoss`, `stopTarget` and `dataLoss`. Each value must be the `metadata.uid` of the cluster object in `clusterRef`. This field is mutable. |
+| `postCopy` | receiver | `recreateStanza` and `fullBackup`. The platform `percona-pg` requires `recreateStanza`. |
 | `peerFacts` | receiver | The facts that the sender published. This field is mutable. |
 | `peers.sender`, `peers.receiver` | relay | The `mode` and `address` of each leg. |
 | `manual.volumes` | sender | The volumes that the sender reads, each with `name` and `claimName`. |
@@ -776,12 +780,32 @@ The session Secret in `session.secretRef` contains, as keys, the files that `man
 - receiver: `relay.key`, `ca.crt`, `tls.crt`, `tls.key`, `writer.crt`, `writer.key`
 
 > [!warning]
-> Before you create the Migrations, stop the source database and the target database.
-> Before you create the Migrations, also free their volumes.
-> The operator runs only the platform `manual`, and it stops and starts no database there.
-> A different platform gets `Validated=False` with the reason `PlatformUnsupported`.
+> On the platform `manual`, the operator stops and starts no database.
+> For that platform, stop the source database and the target database before you create the Migrations.
+> Also free their volumes.
+> `crunchy-pgo` for a receiver and `percona-pg` for a sender get `Validated=False` with the reason `PlatformUnsupported`.
 > `link.takeover` gets `Validated=False` with the reason `TakeoverUnsupported`.
 > The platform `manual` has no approval gates and no post-copy steps, so this platform does not read `approvals` and `postCopy`.
+
+### The platforms `crunchy-pgo` and `percona-pg`
+
+On these two platforms, the operator stops the databases and takes their volumes through the database operators.
+A sender on `crunchy-pgo` stops the source, or one replica of the source, and copies the volumes of that instance.
+A receiver on `percona-pg` stops the target, empties the volumes of each target instance, writes the copy, and starts the target with the copied data.
+The target cluster must exist before the copy, and the operator does not create it.
+
+Each effect that stops a database or deletes data needs an approval in `spec.proxy.approvals`.
+The value of an approval is the `metadata.uid` of the cluster object, and the condition `Approved` gives that value and the effect.
+[The steps of the proxy platforms](reference/conditions.md#the-steps-of-the-proxy-platforms) lists the steps, the approvals and the wait reasons.
+
+These pages give the procedure for each platform:
+
+- [Crunchy PGO as the source](operations/proxy-crunchy-source.md)
+- [A replica as the source](operations/proxy-replica-source.md)
+- [A Percona cluster as the target](operations/proxy-percona-target.md)
+- [From Crunchy PGO to Percona](operations/proxy-crunchy-to-percona.md)
+
+The two platforms need the ClusterRole `<fullname>-proxy`, which the chart adds with `proxy.enabled`.
 
 ### What the operator creates
 

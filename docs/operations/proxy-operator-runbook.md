@@ -6,13 +6,16 @@ The [migration runbook](proxy-migration-runbook.md) is for the person who migrat
 > [!important]
 > Proxy mode is experimental.
 > Proxy mode is disabled by default.
-> This release runs only `spec.proxy.platform: manual`.
-> This release has these limits:
+> This runbook is for `spec.proxy.platform: manual`.
+> On that platform, the operator has these limits:
 >
 > - It stops no database.
 > - It starts no database.
 > - It does no address takeover.
 > - It has no gates.
+>
+> The platforms `crunchy-pgo` and `percona-pg` stop and start the databases, and they have approval gates.
+> See [The platforms `crunchy-pgo` and `percona-pg`](../configuration.md#the-platforms-crunchy-pgo-and-percona-pg).
 
 The commands on this page use the release name `pgcopydb-operator` and the namespace `pgcopydb-system`.
 If you use a different release name, the names of the objects of the relay also change.

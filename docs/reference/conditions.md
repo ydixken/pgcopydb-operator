@@ -43,6 +43,8 @@ A Migration with `spec.clone.mode: proxy` uses four of these phases.
 It is `Validating` until its Jobs and Services exist, and it is `Cloning` while its Job runs.
 Then it is `Completed` or `Failed`.
 A relay Migration stays in `Cloning` until you delete it.
+A sender or a receiver on the platform `crunchy-pgo` or `percona-pg` also uses `Finalizing`.
+[The steps of the proxy platforms](#the-steps-of-the-proxy-platforms) gives the phase of each step.
 
 ### Inside `Cloning` and `Finalizing`
 
@@ -79,7 +81,7 @@ Zero on both counts is the unknown answer, not the tail, so the phase stays wher
 ## Condition types
 
 We named each type for what `True` means.
-Nine are normal-true: True is the desired state.
+Fifteen are normal-true: True is the desired state.
 Six are abnormal-true: True reports a problem.
 `Failed` means the migration ended in failure.
 `CommitsBlocked`, `RetryHeld`, and `CutoverStalled` report a wait that clears once its cause is gone.
@@ -96,6 +98,12 @@ Six are abnormal-true: True reports a problem.
 | `OwnershipApplied` | normal-true | The restored objects belong to `clone.ownerAfterRestore`. The condition is present only when the spec sets that field. |
 | `Verified` | normal-true | Every requested `pgcopydb compare` found source and target matching. |
 | `PeersConnected` | normal-true | The relay pairs the sender and the receiver of a proxy session. The condition is present only on a Migration with `spec.proxy.role: relay`. |
+| `Approved` | normal-true | A human gave every approval that the current step of a proxy Migration needs. Proxy platforms `crunchy-pgo` and `percona-pg` only. |
+| `SourceStopped` | normal-true | The source instance that a proxy sender copies is stopped, and its volumes are free. Platform `crunchy-pgo` only. |
+| `TargetStopped` | normal-true | The target of a proxy receiver is stopped, and its operator does not reconcile it. Platform `percona-pg` only. |
+| `TargetEmptied` | normal-true | The data and WAL volumes of every target instance are empty. Platform `percona-pg` only. |
+| `TargetStarted` | normal-true | The target runs with the copied data: one leader, and every other instance streams. Platform `percona-pg` only. |
+| `PostCopyDone` | normal-true | The steps after the copy are done: the backup stanza, the roles and passwords of the target manifest, and the full backup. Platform `percona-pg` only. |
 | `Complete` | normal-true | The migration finished. Terminal and absorbing. |
 | `Failed` | abnormal-true | The migration failed for good. Terminal and absorbing. |
 | `CommitsBlocked` | abnormal-true | Two progress samples in a row found a target session of the migration role whose commit waits for a synchronous standby. That wait is 30 seconds or more. The condition is present from the first sample on. |
@@ -114,7 +122,7 @@ This table lists every reason that the controller sets, spelled exactly as it ap
 | `Validated` | `False` | `InvalidSpec` | The controller cannot render the spec into a worker Job. The Migration fails terminally with the same reason. |
 | `Validated` | `False` | `PreflightFailed` | A preflight test failed. The failed test can be connectivity, a PgBouncer in the source or target connection, the `synchronousCommit` test, or selected extension availability or ownership. It can also be a target clone privilege, a source table that row-level security would filter, or an all-databases superuser or database-listing probe. Or it can be a follow prerequisite, including unlogged tables in scope. The message names the failed test and the recovery action. A `superuserSecretRef` hint applies only to grant remediation. When the preflight log stays unreadable for two minutes after the Job fails, the message carries the read error and the Job name instead. Terminal. |
 | `Validated` | `False` | `UnsupportedMode` | The Migration has `spec.clone.mode: proxy`, and proxy mode is disabled in this install. The operator creates nothing and does not set `Failed`, because a different install of the operator can own the copy. See [Proxy mode](../configuration.md#proxy-mode). |
-| `Validated` | `False` | `PlatformUnsupported` | A proxy Migration names a `spec.proxy.platform` that the operator cannot run. The operator runs only `manual`. The result is terminal. |
+| `Validated` | `False` | `PlatformUnsupported` | A proxy Migration names a `spec.proxy.platform` that the operator cannot run for the role. `manual` runs for a sender and for a receiver, `crunchy-pgo` runs only for a sender, and `percona-pg` runs only for a receiver. The result is terminal. |
 | `Validated` | `False` | `TakeoverUnsupported` | A proxy Migration sets `spec.proxy.link.takeover`, and the operator cannot do the takeover of an address. Use `spec.proxy.link.service`. The result is terminal. |
 | `Validated` | `False` | `ProxyImageUnset` | Proxy mode is enabled, but the install names no image for the helper Jobs (`PGCOPYDB_PROXY_IMAGE` on the manager). The operator creates nothing and does not set `Failed`. |
 | `Validated` | `False` | `RelayNamespaceMismatch` | A relay Migration is not in the namespace of the operator. The relay reads the session Secret only there. The operator registers nothing and does not set `Failed`. |
@@ -188,7 +196,10 @@ This table lists every reason that the controller sets, spelled exactly as it ap
 | `Failed` | `True` | `OwnershipFailed` | The ownership handover failed. The data is on the target. |
 | `Failed` | `True` | `PlatformUnsupported` | A proxy Migration names a platform that the operator cannot run. See the `Validated` reason. |
 | `Failed` | `True` | `TakeoverUnsupported` | A proxy Migration sets `spec.proxy.link.takeover`. See the `Validated` reason. |
-| `Failed` | `True` | `ProxyJobFailed` | The send Job, the receive Job or a writer Job of a proxy Migration failed. The message names the Job and contains its last log line or the failure message of the Job. The operator does not start the Job again. |
+| `Failed` | `True` | `ProxyJobFailed` | The send Job, the receive Job, a writer Job or an empty Job of a proxy Migration failed. The message names the Job and contains its last log line or the failure message of the Job. The operator does not start the Job again. On the platforms `crunchy-pgo` and `percona-pg`, the operator releases nothing: a stopped instance stays stopped. |
+| `Failed` | `True` | `SessionAlreadyCompleted` | The cluster object has the annotation `pgcopydb-operator.io/proxy-completed` with the session id of this proxy Migration. A new copy needs a new session id. `Validated` is `False` with the same reason. |
+| `Failed` | `True` | `ClusterReplaced` | The cluster object in `spec.proxy.clusterRef` has a different `metadata.uid` than at the start of the run. The approvals were for the old object. `Validated` is `False` with the same reason. |
+| `Failed` | `True` | `PostgresVersionUnsupported`, `StandbyClusterUnsupported`, `VolumesUnsupported`, `InstanceNotFound`, `UpstreamNotOwned` | A proxy platform refused the cluster object before it stopped or changed anything. The message gives the cause. `Validated` is `False` with the same reason. See [The steps of the proxy platforms](#the-steps-of-the-proxy-platforms). |
 
 Two of those terminal reasons need a recovery step rather than a new Migration.
 On `DrainIncomplete`, do not switch applications to the target.
@@ -206,6 +217,96 @@ See [Verification](../operations/verification.md).
 The `RetryHeld` reason names the first test that did not pass, in this order: census, `synchronous_commit`, test commit.
 The message lists every test that did not pass.
 A new probe every 30 seconds keeps the reason until its own result differs.
+
+## The steps of the proxy platforms
+
+A proxy sender on the platform `crunchy-pgo` and a proxy receiver on the platform `percona-pg` do their work in steps.
+`status.proxy.step` names the step that the run is in.
+Each step reports a wait in one condition: the condition is `False`, and its reason and message give the cause.
+The run continues when the cause is gone.
+After the first stop or change, only two events end a run: a helper Job that failed, and a cluster object that was replaced.
+
+The steps of a sender, in sequence:
+
+| Step | Phase | Condition | `True` reason |
+|---|---|---|---|
+| `validate` | `Validating` | `Validated` | `SpecValid` |
+| `approve-downtime` | `Validating` | `Approved` | `Approved` |
+| `stop-source` | `Validating` | `SourceStopped` | `Stopped` |
+| `copy` | `Cloning` | `CloneCompleted` | `CloneSucceeded` |
+| `release-source` | `Finalizing` | `Complete` | none |
+| `completed` | `Completed` | `Complete` | `MigrationSucceeded` |
+
+The steps of a receiver, in sequence:
+
+| Step | Phase | Condition | `True` reason |
+|---|---|---|---|
+| `validate` | `Validating` | `Validated` | `SpecValid` |
+| `approve-stop-target` | `Validating` | `Approved` | `Approved` |
+| `stop-target` | `Validating` | `TargetStopped` | none |
+| `freeze-target` | `Validating` | `TargetStopped` | `StoppedAndFrozen` |
+| `approve-data-loss` | `Validating` | `Approved` | `Approved` |
+| `empty-target` | `Validating` | `TargetEmptied` | `Emptied` |
+| `copy` | `Cloning` | `CloneCompleted` | `CloneSucceeded` |
+| `remove-helpers` | `Finalizing` | `TargetStarted` | none |
+| `patroni-state` | `Finalizing` | `TargetStarted` | none |
+| `start-target` | `Finalizing` | `TargetStarted` | none |
+| `wait-healthy` | `Finalizing` | `TargetStarted` | `Healthy` |
+| `upgrade-stanza` | `Finalizing` | `PostCopyDone` | none |
+| `reset-status` | `Finalizing` | `PostCopyDone` | none |
+| `wait-status` | `Finalizing` | `PostCopyDone` | none |
+| `full-backup` | `Finalizing` | `PostCopyDone` | `PostCopyDone` |
+| `release-target` | `Finalizing` | `Complete` | none |
+| `completed` | `Completed` | `Complete` | `MigrationSucceeded` |
+
+The operator skips the work of `full-backup` when `spec.proxy.postCopy.fullBackup` is not set.
+
+### The approvals
+
+An approval is a value in `spec.proxy.approvals`.
+The operator accepts it only when the value is the `metadata.uid` of the cluster object in `spec.proxy.clusterRef`.
+A value that is absent and a value that is wrong have the same result: the run waits.
+While the run waits, the operator stops nothing, empties nothing and changes no object of the database operator.
+`status.proxy.gates` lists the open approvals of the current step, and the message of `Approved` gives the UID and the effect of each approval.
+
+| Reason of `Approved=False` | Field | Step |
+|---|---|---|
+| `DowntimeApprovalRequired` | `approvals.downtime` | `approve-downtime` |
+| `ReplicaLossApprovalRequired` | `approvals.replicaLoss` | `approve-downtime`, with `sourceInstance: replica` |
+| `StopTargetApprovalRequired` | `approvals.stopTarget` | `approve-stop-target` |
+| `DataLossApprovalRequired` | `approvals.dataLoss` | `approve-data-loss` |
+
+### The wait reasons
+
+These reasons are waits.
+They do not end the run, and the operator examines the cause again after 10 seconds.
+
+| Reason | Condition | The run waits because |
+|---|---|---|
+| `ClusterNotFound` | of the step | The cluster object in `spec.proxy.clusterRef` does not exist. |
+| `PlatformNotInstalled` | of the step | The cluster does not have the API of the database operator. |
+| `ClaimedByOtherSession` | `Validated` | The cluster object has the claim annotation of a different session. |
+| `ClusterNotInitialized` | `Validated` | The target has no system identifier in its status. |
+| `ExecUnavailable` | of the step | The step runs a command in a database pod, and the manager has no pod exec. |
+| `SourcePaused`, `StoppingSource` | `SourceStopped` | The source does not stop, or it is not fully stopped. |
+| `SourceNotRunning`, `NoReplica` | `Approved`, `SourceStopped` | A copy from a replica needs a primary that runs and a replica that streams. |
+| `SourceAlreadyPaused`, `FreezingSource` | `SourceStopped` | The operator of the source does not reconcile the cluster, or the freeze is not in effect. |
+| `WaitingForTransactions`, `WaitingForReplay` | `SourceStopped` | The primary has an open transaction, or the replica did not replay the last commit. |
+| `StoppingReplica` | `SourceStopped` | The pod of the replica is not gone. |
+| `SynchronousModeUnsupported`, `TargetUnmanaged`, `BackupRunning` | `TargetStopped` | The target is in a state in which the stop does not work. |
+| `StoppingTarget`, `FreezingTarget` | `TargetStopped` | The target is not fully stopped, or the freeze is not in effect. |
+| `Emptying` | `TargetEmptied` | The empty Jobs run. |
+| `CloneRunning` | `CloneCompleted` | The send Job or the receive Job runs. The message gives the step of the helper. |
+| `IdentifierUnknown` | `CloneCompleted` | The receive Job succeeded, and its log does not give the system identifier of the copy. |
+| `RemovingHelpers` | `TargetStarted` | Pods of the writers or of the empty Jobs have the target volumes. |
+| `TargetNotStopped`, `PatroniStateMissing`, `PatroniStateForeign`, `SameSystemIdentifier` | `TargetStarted` | The operator cannot write the Patroni state for the copied data. |
+| `Unfreezing`, `WaitingForLeader`, `WaitingForReplicas`, `IdentifierMismatch` | `TargetStarted` | The target is not healthy with the copied data. |
+| `RepoHostNotReady`, `UpgradingStanza` | `PostCopyDone` | The backup stanza does not accept the copied cluster. |
+| `WaitingForStatus` | `PostCopyDone` | The operator of the target did not apply the roles and the init SQL again. |
+| `BackupRunning`, `FullBackupFailed` | `PostCopyDone` | The full backup runs, or it failed. |
+
+A reason that ends a run before its first stop is also a wait when it occurs later.
+Then the condition of the step is `False` with that reason, and `Failed` is not set.
 
 ## Event reasons
 
@@ -228,6 +329,8 @@ Terminal failures also emit a Warning event whose reason equals the `Failed` con
 | `ProxyImageUnset` | Warning | Proxy mode is enabled, but the install names no image for the helper Jobs. The action is `Validate`. The operator emits this event once for each refusal. |
 | `RelayNamespaceMismatch` | Warning | A relay Migration is not in the namespace of the operator. The action is `Validate`. The operator emits this event once for each refusal. |
 | `RelayNotConfigured` | Warning | A relay Migration is in an install that has no relay. The action is `Validate`. The operator emits this event once for each refusal. |
+| `DowntimeApprovalRequired`, `ReplicaLossApprovalRequired`, `StopTargetApprovalRequired`, `DataLossApprovalRequired` | Warning | A proxy Migration waits for an approval. The action is `Approve`. The operator emits one event for each reason, with the message of the condition `Approved`. |
+| `SourceWroteAfterStop` | Warning | A proxy sender copied a replica, and the primary of the source used transaction ids after the replica stopped. The action is `Release`. The message gives the number. The changes of those transactions are not in the copy. |
 | `PreflightStarted` | Normal | The controller created the preflight Job. |
 | `PreflightPassed` | Normal | Every preflight test passed. The message counts the tests and the applied grants. In a dry run, it counts the grants that would be applied, in place of the applied grants. |
 | `PreflightRemediated` | Normal | The preflight applied missing grants through `superuserSecretRef`. There is one event per tier (clone, follow), and each message lists the exact statements of that tier. |

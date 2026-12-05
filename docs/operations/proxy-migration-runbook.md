@@ -11,9 +11,10 @@ The [operator runbook](proxy-operator-runbook.md) describes these subjects:
 
 > [!important]
 > Proxy mode is experimental.
-> The operator does not stop a database.
-> The operator does not start a database.
-> The operator does not empty a volume.
+> This runbook is for `spec.proxy.platform: manual`.
+> On that platform, the operator does not stop a database.
+> On that platform, the operator does not start a database.
+> On that platform, the operator does not empty a volume.
 > You do these steps with the tools of your platform.
 > This runbook tells you when to do each step.
 
@@ -347,7 +348,7 @@ The relay Migration stays in `Cloning` until you delete it.
 
 ## Start the target database
 
-The operator does not start the target database.
+On the platform `manual`, the operator does not start the target database.
 
 1. Check that the operator deleted the writer Jobs.
    Check that no pod uses a target claim.
