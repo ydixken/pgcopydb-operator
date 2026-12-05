@@ -27,10 +27,13 @@ import (
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/ydixken/pgcopydb-operator/api/v1alpha1"
@@ -148,9 +151,11 @@ var _ = Describe("Migration CRD validation", func() {
 			func(m *v1beta1.Migration) {
 				m.Spec.Source = v1beta1.PostgresConnection{Database: testDB}
 			}, "inline form needs both host and username"),
-		Entry("connection with no fields at all", "cel-conn-empty",
+		// The port keeps the connection in the request: omitzero leaves an empty
+		// one out, and the proxy block below covers that answer.
+		Entry("connection with no form at all", "cel-conn-empty",
 			func(m *v1beta1.Migration) {
-				m.Spec.Source = v1beta1.PostgresConnection{}
+				m.Spec.Source = v1beta1.PostgresConnection{Port: 5432}
 			}, "set exactly one of secretRef, uriSecretRef"),
 		Entry("connection with host but no username", "cel-conn-inline-partial",
 			func(m *v1beta1.Migration) {
@@ -1026,4 +1031,276 @@ var _ = Describe("Migration CRD validation", func() {
 		fkSkipStrictEntries(v1beta1.GroupVersion),
 		fkSkipStrictEntries(v1alpha1.GroupVersion),
 	)
+})
+
+// validProxyMigration is a proxy-mode Migration that admission accepts for the
+// role. Sender and receiver use platform manual.
+func validProxyMigration(name, role string) *v1beta1.Migration {
+	proxy := &v1beta1.ProxySpec{
+		Role:    role,
+		Session: v1beta1.ProxySession{ID: "move-01", SecretRef: v1beta1.ProxyLocalRef{Name: "proxy-move-01"}},
+	}
+	pgdata := func(claim string) []v1beta1.ProxyVolume {
+		return []v1beta1.ProxyVolume{{Name: "pgdata", ClaimName: claim}}
+	}
+	switch role {
+	case v1beta1.ProxyRoleRelay:
+		proxy.Peers = &v1beta1.ProxyPeers{
+			Sender:   v1beta1.ProxyPeer{Mode: v1beta1.ProxyLinkDial, Address: "source.example:5432"},
+			Receiver: v1beta1.ProxyPeer{Mode: v1beta1.ProxyLinkListen},
+		}
+	case v1beta1.ProxyRoleSender:
+		proxy.Platform = v1beta1.ProxyPlatformManual
+		proxy.Link = &v1beta1.ProxyLink{Mode: v1beta1.ProxyLinkListen}
+		proxy.Manual = &v1beta1.ProxyManual{Volumes: pgdata("src-data")}
+	case v1beta1.ProxyRoleReceiver:
+		proxy.Platform = v1beta1.ProxyPlatformManual
+		proxy.Link = &v1beta1.ProxyLink{Mode: v1beta1.ProxyLinkDial, Address: "relay.example:5432"}
+		proxy.Manual = &v1beta1.ProxyManual{
+			Instances: []v1beta1.ProxyInstance{{Name: "a", Volumes: pgdata("dst-a-data")}},
+		}
+	}
+	return &v1beta1.Migration{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNS},
+		Spec:       v1beta1.MigrationSpec{Clone: v1beta1.CloneOptions{Mode: v1beta1.CloneModeProxy}, Proxy: proxy},
+	}
+}
+
+// The proxy rules through the envtest apiserver, with the typed client: it
+// proves that a typed proxy Migration leaves source and target out.
+var _ = Describe("Migration CRD validation in proxy mode", func() {
+	ctx := context.Background()
+
+	const (
+		forbids       = "clone.mode proxy forbids source, target, follow and verification"
+		endpoints     = "source and target are required unless clone.mode is proxy"
+		relayShape    = "role relay requires peers and forbids platform, clusterRef, link and manual"
+		peerShape     = "roles sender and receiver require platform and link and forbid peers"
+		manualShape   = "platform manual requires manual, with volumes for a sender and instances for a receiver"
+		modeImmutable = "clone.mode is immutable: create a separate Migration"
+	)
+	role := func(r string) func(string) *v1beta1.Migration {
+		return func(name string) *v1beta1.Migration { return validProxyMigration(name, r) }
+	}
+	relay, sender, receiver := role(v1beta1.ProxyRoleRelay), role(v1beta1.ProxyRoleSender), role(v1beta1.ProxyRoleReceiver)
+	// managed moves a sender or receiver to a platform that an operator manages.
+	managed := func(base func(string) *v1beta1.Migration, platform string) func(string) *v1beta1.Migration {
+		return func(name string) *v1beta1.Migration {
+			m := base(name)
+			m.Spec.Proxy.Platform, m.Spec.Proxy.Manual = platform, nil
+			m.Spec.Proxy.ClusterRef = &v1beta1.ProxyLocalRef{Name: "db"}
+			return m
+		}
+	}
+	endpoint := v1beta1.PostgresConnection{Host: "db.example.com", Username: "migrator"}
+	peers := relay("").Spec.Proxy.Peers
+
+	DescribeTable("create-time rules",
+		func(name string, base func(string) *v1beta1.Migration, mutate func(*v1beta1.Migration), wantErr string) {
+			m := base("proxy-" + name)
+			if mutate != nil {
+				mutate(m)
+			}
+			err := k8sClient.Create(ctx, m)
+			if wantErr == "" {
+				Expect(err).NotTo(HaveOccurred())
+				Expect(k8sClient.Delete(ctx, m)).To(Succeed())
+				return
+			}
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid, got: %v", err)
+			Expect(err).To(MatchError(ContainSubstring(wantErr)))
+		},
+		Entry("relay", "relay", relay, nil, ""),
+		Entry("sender on platform manual", "sender", sender, nil, ""),
+		Entry("receiver on platform manual", "receiver", receiver, nil, ""),
+		Entry("sender on a managed platform with takeover", "sender-managed", managed(sender, v1beta1.ProxyPlatformCrunchyPGO),
+			func(m *v1beta1.Migration) {
+				m.Spec.Proxy.Link.Takeover = &v1beta1.ProxyTakeover{Service: "db-ha"}
+			}, ""),
+		Entry("receiver with every optional block", "receiver-full", managed(receiver, v1beta1.ProxyPlatformPerconaPG),
+			func(m *v1beta1.Migration) {
+				chunk := resource.MustParse("64Mi")
+				p := m.Spec.Proxy
+				p.Link = &v1beta1.ProxyLink{Mode: v1beta1.ProxyLinkListen, Service: &v1beta1.ProxyLinkService{
+					Type: corev1.ServiceTypeLoadBalancer, Annotations: map[string]string{"a": "b"},
+					LoadBalancerSourceRanges: []string{"192.0.2.0/24"},
+				}}
+				p.Transfer = v1beta1.ProxyTransfer{Channels: 64, ChunkSize: &chunk}
+				p.Approvals = v1beta1.ProxyApprovals{StopTarget: "t1", DataLoss: "t2"}
+				p.PostCopy = v1beta1.ProxyPostCopy{RecreateStanza: true, FullBackup: true}
+				p.PeerFacts = map[string]string{"systemIdentifier": "1"}
+			}, ""),
+		Entry("pgcopydb with its mode named", "named", validMigration,
+			func(m *v1beta1.Migration) { m.Spec.Clone.Mode = v1beta1.CloneModePGCopyDB }, ""),
+
+		Entry("unknown clone.mode", "mode-unknown", validMigration,
+			func(m *v1beta1.Migration) { m.Spec.Clone.Mode = "physical" }, "Unsupported value"),
+		Entry("pgcopydb without source", "no-source", validMigration,
+			func(m *v1beta1.Migration) { m.Spec.Source = v1beta1.PostgresConnection{} }, endpoints),
+		Entry("pgcopydb without target", "no-target", validMigration,
+			func(m *v1beta1.Migration) { m.Spec.Target = v1beta1.PostgresConnection{} }, endpoints),
+		Entry("pgcopydb with a proxy block", "block-only", validMigration,
+			func(m *v1beta1.Migration) { m.Spec.Proxy = relay("").Spec.Proxy }, "spec.proxy requires clone.mode proxy"),
+		Entry("proxy without its block", "no-block", relay,
+			func(m *v1beta1.Migration) { m.Spec.Proxy = nil }, "clone.mode proxy requires spec.proxy"),
+		Entry("proxy with source", "source", relay, func(m *v1beta1.Migration) { m.Spec.Source = endpoint }, forbids),
+		Entry("proxy with target", "target", relay, func(m *v1beta1.Migration) { m.Spec.Target = endpoint }, forbids),
+		Entry("proxy with follow", "follow", relay,
+			func(m *v1beta1.Migration) { m.Spec.Follow = &v1beta1.FollowOptions{} }, forbids),
+		Entry("proxy with verification", "verification", relay,
+			func(m *v1beta1.Migration) { m.Spec.Verification = &v1beta1.VerificationOptions{} }, forbids),
+
+		Entry("relay without peers", "relay-no-peers", relay, func(m *v1beta1.Migration) { m.Spec.Proxy.Peers = nil }, relayShape),
+		Entry("relay with platform", "relay-platform", relay,
+			func(m *v1beta1.Migration) { m.Spec.Proxy.Platform = v1beta1.ProxyPlatformCrunchyPGO }, relayShape),
+		Entry("relay with clusterRef", "relay-cluster", relay,
+			func(m *v1beta1.Migration) { m.Spec.Proxy.ClusterRef = &v1beta1.ProxyLocalRef{Name: "db"} }, relayShape),
+		Entry("relay with link", "relay-link", relay,
+			func(m *v1beta1.Migration) { m.Spec.Proxy.Link = &v1beta1.ProxyLink{Mode: v1beta1.ProxyLinkListen} }, relayShape),
+		Entry("relay with manual", "relay-manual", relay,
+			func(m *v1beta1.Migration) { m.Spec.Proxy.Manual = sender("").Spec.Proxy.Manual }, relayShape),
+		Entry("sender without platform", "sender-no-platform", sender,
+			func(m *v1beta1.Migration) { m.Spec.Proxy.Platform, m.Spec.Proxy.Manual = "", nil }, peerShape),
+		Entry("sender without link", "sender-no-link", sender, func(m *v1beta1.Migration) { m.Spec.Proxy.Link = nil }, peerShape),
+		Entry("sender with peers", "sender-peers", sender, func(m *v1beta1.Migration) { m.Spec.Proxy.Peers = peers }, peerShape),
+		Entry("receiver without platform", "receiver-no-platform", receiver,
+			func(m *v1beta1.Migration) { m.Spec.Proxy.Platform, m.Spec.Proxy.Manual = "", nil }, peerShape),
+		Entry("receiver without link", "receiver-no-link", receiver, func(m *v1beta1.Migration) { m.Spec.Proxy.Link = nil }, peerShape),
+		Entry("receiver with peers", "receiver-peers", receiver, func(m *v1beta1.Migration) { m.Spec.Proxy.Peers = peers }, peerShape),
+
+		Entry("platform manual without manual", "manual-none", sender,
+			func(m *v1beta1.Migration) { m.Spec.Proxy.Manual = nil }, manualShape),
+		Entry("manual sender with instances only", "manual-sender", sender,
+			func(m *v1beta1.Migration) { m.Spec.Proxy.Manual = receiver("").Spec.Proxy.Manual }, manualShape),
+		Entry("manual receiver with volumes only", "manual-receiver", receiver,
+			func(m *v1beta1.Migration) { m.Spec.Proxy.Manual = sender("").Spec.Proxy.Manual }, manualShape),
+		Entry("a root named twice", "manual-twice", sender, func(m *v1beta1.Migration) {
+			m.Spec.Proxy.Manual.Volumes = append(m.Spec.Proxy.Manual.Volumes, v1beta1.ProxyVolume{Name: "pgdata", ClaimName: "src-data-2"})
+		}, "Duplicate value"),
+		Entry("a root named like a path", "manual-path", sender,
+			func(m *v1beta1.Migration) { m.Spec.Proxy.Manual.Volumes[0].Name = "../etc" }, "spec.proxy.manual.volumes[0].name"),
+		Entry("a session id that is no DNS label", "session-label", relay,
+			func(m *v1beta1.Migration) { m.Spec.Proxy.Session.ID = "Move_01" }, "spec.proxy.session.id"),
+		Entry("a session id above 32 characters", "session-long", relay,
+			func(m *v1beta1.Migration) { m.Spec.Proxy.Session.ID = strings.Repeat("a", 33) }, "spec.proxy.session.id"),
+		Entry("an unknown role", "role-unknown", relay,
+			func(m *v1beta1.Migration) { m.Spec.Proxy.Role = "writer" }, "Unsupported value"),
+		Entry("more than 64 channels", "channels", sender,
+			func(m *v1beta1.Migration) { m.Spec.Proxy.Transfer.Channels = 65 }, "spec.proxy.transfer.channels"),
+	)
+
+	It("stores a proxy Migration without source and target, with the defaults", func() {
+		m := sender("proxy-stored")
+		m.Spec.Proxy.Transfer.ChunkSize = ptr.To(resource.MustParse("32Mi"))
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, m) })
+
+		u := &unstructured.Unstructured{}
+		u.SetGroupVersionKind(v1beta1.GroupVersion.WithKind("Migration"))
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(m), u)).To(Succeed())
+		spec := u.Object["spec"].(map[string]any)
+		Expect(spec).NotTo(Or(HaveKey("source"), HaveKey("target"), HaveKey("follow"), HaveKey("verification")))
+		Expect(spec["proxy"]).To(And(HaveKeyWithValue("runAsUser", int64(26)),
+			HaveKeyWithValue("transfer", HaveKeyWithValue("channels", int64(4)))))
+	})
+
+	It("pins role, session, platform, clusterRef, manual and clone.mode, and leaves the rest mutable", func() {
+		m := managed(sender, v1beta1.ProxyPlatformCrunchyPGO)("proxy-immutable")
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, m) })
+		manual := sender("proxy-immutable-manual")
+		Expect(k8sClient.Create(ctx, manual)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, manual) })
+
+		rejects := func(of *v1beta1.Migration, wantErr string, mutate func(*v1beta1.Migration)) {
+			GinkgoHelper()
+			got := &v1beta1.Migration{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(of), got)).To(Succeed())
+			mutate(got)
+			err := k8sClient.Update(ctx, got)
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid, got: %v", err)
+			Expect(err).To(MatchError(ContainSubstring(wantErr)))
+		}
+		rejects(m, "role is immutable", func(g *v1beta1.Migration) { g.Spec.Proxy.Role = v1beta1.ProxyRoleReceiver })
+		rejects(m, "session is immutable", func(g *v1beta1.Migration) { g.Spec.Proxy.Session.ID = "move-02" })
+		rejects(m, "session is immutable", func(g *v1beta1.Migration) { g.Spec.Proxy.Session.SecretRef.Name = "proxy-move-02" })
+		rejects(m, "platform is immutable", func(g *v1beta1.Migration) { g.Spec.Proxy.Platform = v1beta1.ProxyPlatformPerconaPG })
+		rejects(m, "clusterRef is immutable", func(g *v1beta1.Migration) { g.Spec.Proxy.ClusterRef.Name = "db-2" })
+		rejects(m, "clusterRef is immutable", func(g *v1beta1.Migration) { g.Spec.Proxy.ClusterRef = nil })
+		rejects(m, "manual is immutable", func(g *v1beta1.Migration) { g.Spec.Proxy.Manual = manual.Spec.Proxy.Manual })
+		rejects(manual, "manual is immutable", func(g *v1beta1.Migration) { g.Spec.Proxy.Manual.Volumes[0].ClaimName = "src-data-2" })
+		rejects(manual, "manual is immutable", func(g *v1beta1.Migration) { g.Spec.Proxy.Manual.Exclude = []string{"pgdata:lost+found"} })
+		rejects(manual, "clusterRef is immutable", func(g *v1beta1.Migration) {
+			g.Spec.Proxy.ClusterRef = &v1beta1.ProxyLocalRef{Name: "db"}
+		})
+		for _, wantErr := range []string{modeImmutable, "source and target cannot be added or removed"} {
+			rejects(m, wantErr, func(g *v1beta1.Migration) {
+				g.Spec = validMigration("").Spec
+			})
+		}
+
+		// Control: a typed read-modify-write passes, so the object stays usable.
+		got := &v1beta1.Migration{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(m), got)).To(Succeed())
+		got.Spec.Proxy.Approvals.Downtime = "token"
+		got.Spec.Proxy.PeerFacts = map[string]string{"systemIdentifier": "1"}
+		got.Spec.Proxy.Link = &v1beta1.ProxyLink{Mode: v1beta1.ProxyLinkDial, Address: "relay.example:5432"}
+		got.Spec.Proxy.Transfer.Channels = 8
+		got.Spec.Suspend = true
+		Expect(k8sClient.Update(ctx, got)).To(Succeed())
+	})
+
+	// A typed client always sends clone: {}, a manifest can leave spec.clone out.
+	// Both are objects that exist today, and both must stay valid and mutable.
+	DescribeTable("keeps a pgcopydb Migration without clone.mode valid and mutable",
+		func(gv schema.GroupVersion, withClone bool) {
+			name := fmt.Sprintf("proxy-legacy-%s-%t", gv.Version, withClone)
+			obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(validMigration(name))
+			Expect(err).NotTo(HaveOccurred())
+			u := &unstructured.Unstructured{Object: obj}
+			u.SetGroupVersionKind(gv.WithKind("Migration"))
+			if !withClone {
+				unstructured.RemoveNestedField(u.Object, "spec", "clone")
+			}
+			Expect(k8sClient.Create(ctx, u)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, u) })
+
+			Expect(unstructured.SetNestedField(u.Object, true, "spec", "suspend")).To(Succeed())
+			Expect(unstructured.SetNestedField(u.Object, int64(8), "spec", "clone", "tableJobs")).To(Succeed())
+			Expect(k8sClient.Update(ctx, u)).To(Succeed())
+			Expect(unstructured.SetNestedField(u.Object, v1beta1.CloneModePGCopyDB, "spec", "clone", "mode")).To(Succeed())
+			Expect(k8sClient.Update(ctx, u)).To(Succeed())
+
+			// It cannot become a proxy Migration, whatever else the update moves.
+			relayObj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(relay(name))
+			Expect(err).NotTo(HaveOccurred())
+			u.Object["spec"] = relayObj["spec"]
+			err = k8sClient.Update(ctx, u)
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid, got: %v", err)
+			Expect(err).To(MatchError(ContainSubstring(modeImmutable)))
+		},
+		Entry("v1beta1, typed", v1beta1.GroupVersion, true),
+		Entry("v1beta1, manifest", v1beta1.GroupVersion, false),
+		Entry("v1alpha1, typed", v1alpha1.GroupVersion, true),
+		Entry("v1alpha1, manifest", v1alpha1.GroupVersion, false),
+	)
+
+	It("enforces the proxy rules on v1alpha1 too", func() {
+		obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(relay("proxy-alpha"))
+		Expect(err).NotTo(HaveOccurred())
+		u := &unstructured.Unstructured{Object: obj}
+		u.SetGroupVersionKind(v1alpha1.GroupVersion.WithKind("Migration"))
+		Expect(k8sClient.Create(ctx, u)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, u) })
+
+		Expect(unstructured.SetNestedField(u.Object, v1beta1.ProxyRoleSender, "spec", "proxy", "role")).To(Succeed())
+		Expect(k8sClient.Update(ctx, u)).To(MatchError(ContainSubstring("role is immutable")))
+
+		bad := u.DeepCopy()
+		bad.SetName("proxy-alpha-bad")
+		bad.SetResourceVersion("")
+		Expect(unstructured.SetNestedField(bad.Object, v1beta1.ProxyRoleRelay, "spec", "proxy", "role")).To(Succeed())
+		unstructured.RemoveNestedField(bad.Object, "spec", "proxy", "peers")
+		Expect(k8sClient.Create(ctx, bad)).To(MatchError(ContainSubstring(relayShape)))
+	})
 })

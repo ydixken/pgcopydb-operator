@@ -177,6 +177,12 @@ type SkipOption string
 // reports on, and the one skip value that leaves its section copied.
 const SkipForeignKeyValidation SkipOption = "foreignKeyValidation"
 
+// The spec.clone.mode values. An empty value is pgcopydb.
+const (
+	CloneModePGCopyDB = "pgcopydb"
+	CloneModeProxy    = "proxy"
+)
+
 // CloneOptions maps the pgcopydb clone surface. All fields are optional; a zero
 // value means the operator decides, which for most fields is pgcopydb's own default.
 // It overrides three: tableJobs follows the worker's CPU request, and
@@ -187,6 +193,13 @@ const SkipForeignKeyValidation SkipOption = "foreignKeyValidation"
 // +kubebuilder:validation:XValidation:rule="has(self.ownerAfterRestore) == has(oldSelf.ownerAfterRestore) && (!has(self.ownerAfterRestore) || self.ownerAfterRestore == oldSelf.ownerAfterRestore)",message="ownerAfterRestore is immutable: the preflight probes the target role before the first attempt, and the handover Job is built once"
 // +kubebuilder:validation:XValidation:rule="!(has(self.failOnForeignKeyViolation) && self.failOnForeignKeyViolation && has(self.skip) && 'foreignKeyValidation' in self.skip)",message="failOnForeignKeyViolation cannot be combined with the foreignKeyValidation skip entry: the entry refuses the scan that finds a violated foreign key, so the field would have nothing to fail on and the run would succeed over violating rows"
 type CloneOptions struct {
+	// mode selects how the base copy runs. Unset or pgcopydb is the logical copy
+	// with pgcopydb. proxy copies the data directory of a stopped cluster through
+	// a relay and takes its settings from spec.proxy. Immutable.
+	// +kubebuilder:validation:Enum=pgcopydb;proxy
+	// +optional
+	Mode string `json:"mode,omitempty"`
+
 	// allDatabases clones the whole instance, including postgres, and creates missing target databases; roles are implied.
 	// Both connections must name a maintenance database and use superuser roles.
 	// Filters and skips apply to every database; job counts are global across databases.
@@ -813,9 +826,319 @@ const (
 	MigrationEngineRPGMigrate MigrationEngine = "rpgmigrate"
 )
 
+// The spec.proxy.role values.
+const (
+	ProxyRoleRelay    = "relay"
+	ProxyRoleSender   = "sender"
+	ProxyRoleReceiver = "receiver"
+)
+
+// The spec.proxy.platform values.
+const (
+	ProxyPlatformCrunchyPGO = "crunchy-pgo"
+	ProxyPlatformPerconaPG  = "percona-pg"
+	ProxyPlatformManual     = "manual"
+)
+
+// The modes of spec.proxy.link and of the legs under spec.proxy.peers.
+const (
+	ProxyLinkListen = "listen"
+	ProxyLinkDial   = "dial"
+)
+
+// ProxyLocalRef names an object in the namespace of the Migration.
+type ProxyLocalRef struct {
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +required
+	Name string `json:"name"`
+}
+
+// ProxySession identifies one proxy run and its key material.
+type ProxySession struct {
+	// id names the run. The sender, the relay and the receiver object carry the same id.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +required
+	ID string `json:"id"`
+
+	// secretRef names the Secret with the key material of this role, as
+	// "manager proxy keygen" writes it for that role.
+	// +required
+	SecretRef ProxyLocalRef `json:"secretRef"`
+}
+
+// ProxyTakeover makes the helper listen behind a Service that exists already.
+type ProxyTakeover struct {
+	// service names a Service without selector that belongs to the cluster in clusterRef.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +required
+	Service string `json:"service"`
+}
+
+// ProxyLinkService configures the Service the operator creates for a listening
+// helper. It takes no external or fixed address.
+type ProxyLinkService struct {
+	// type is the Service type. Unset means ClusterIP.
+	// +kubebuilder:validation:Enum=ClusterIP;NodePort;LoadBalancer
+	// +optional
+	Type corev1.ServiceType `json:"type,omitempty"`
+
+	// annotations are copied to the Service.
+	// +kubebuilder:validation:MaxProperties=32
+	// +optional
+	Annotations map[string]string `json:"annotations,omitempty"`
+
+	// loadBalancerSourceRanges limits the clients of a LoadBalancer Service to these CIDRs.
+	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:MaxLength=43
+	// +listType=atomic
+	// +optional
+	LoadBalancerSourceRanges []string `json:"loadBalancerSourceRanges,omitempty"`
+}
+
+// ProxyLink configures the connection between a sender or receiver and the relay.
+type ProxyLink struct {
+	// mode is listen when the relay dials this side, and dial when this side
+	// dials the relay at address.
+	// +kubebuilder:validation:Enum=listen;dial
+	// +required
+	Mode string `json:"mode"`
+
+	// takeover, with mode listen, listens behind the Service of the stopped cluster.
+	// +optional
+	Takeover *ProxyTakeover `json:"takeover,omitempty"`
+
+	// service, with mode listen, configures the Service the operator creates.
+	// +optional
+	Service *ProxyLinkService `json:"service,omitempty"`
+
+	// address, with mode dial, is the host:port of the relay.
+	// +kubebuilder:validation:MaxLength=259
+	// +optional
+	Address string `json:"address,omitempty"`
+}
+
+// ProxyTransfer tunes the copy.
+type ProxyTransfer struct {
+	// channels is the number of parallel data connections of a sender, and how
+	// many a relay serves: the relay MUST NOT carry less than the sender.
+	// An absent transfer block means 4 too.
+	// +kubebuilder:default=4
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=64
+	// +optional
+	Channels int32 `json:"channels,omitempty"`
+
+	// chunkSize is the size of one piece of a file that a sender transfers. Unset means 64Mi.
+	// +optional
+	ChunkSize *resource.Quantity `json:"chunkSize,omitempty"`
+}
+
+// ProxyApprovals carries the tokens a human copies from status.proxy.gates.
+// A token is valid for one object only, so a token in a stored manifest never matches.
+type ProxyApprovals struct {
+	// downtime allows a sender to stop the source.
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	Downtime string `json:"downtime,omitempty"`
+
+	// stopTarget allows a receiver to stop the target and to take over its address.
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	StopTarget string `json:"stopTarget,omitempty"`
+
+	// dataLoss allows a receiver to prune the target volumes and to delete its backups.
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	DataLoss string `json:"dataLoss,omitempty"`
+}
+
+// ProxyPostCopy selects what a receiver does after the target has started.
+type ProxyPostCopy struct {
+	// recreateStanza creates the backup stanza again for the copied cluster.
+	// +optional
+	RecreateStanza bool `json:"recreateStanza,omitempty"`
+
+	// fullBackup runs one full backup of the copied cluster.
+	// +optional
+	FullBackup bool `json:"fullBackup,omitempty"`
+}
+
+// ProxyPeer is one leg of a relay.
+type ProxyPeer struct {
+	// mode is listen when the peer dials the relay, and dial when the relay
+	// dials the peer at address.
+	// +kubebuilder:validation:Enum=listen;dial
+	// +required
+	Mode string `json:"mode"`
+
+	// address, with mode dial, is the host:port of the peer.
+	// +kubebuilder:validation:MaxLength=259
+	// +optional
+	Address string `json:"address,omitempty"`
+}
+
+// ProxyPeers configures both legs of a relay.
+type ProxyPeers struct {
+	// +required
+	Sender ProxyPeer `json:"sender"`
+	// +required
+	Receiver ProxyPeer `json:"receiver"`
+}
+
+// ProxyVolume is one volume of a database instance.
+type ProxyVolume struct {
+	// name is the root name both sides use for this volume, for example pgdata.
+	// The helper mounts the volume at /roots/<name>.
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +required
+	Name string `json:"name"`
+
+	// claimName is the PersistentVolumeClaim in the namespace of the Migration.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +required
+	ClaimName string `json:"claimName"`
+}
+
+// ProxyInstance is one target instance. Each instance gets its own writer.
+type ProxyInstance struct {
+	// name becomes part of the names of the writer Job and of its Service.
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +required
+	Name string `json:"name"`
+
+	// volumes are the volumes of this instance, with the root names of the sender.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
+	// +listType=map
+	// +listMapKey=name
+	// +required
+	Volumes []ProxyVolume `json:"volumes"`
+}
+
+// ProxyManual names the volumes for platform manual. The operator stops and
+// starts no database there, so the volumes MUST be unmounted.
+type ProxyManual struct {
+	// volumes are the volumes a sender reads.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	Volumes []ProxyVolume `json:"volumes,omitempty"`
+
+	// instances are the target instances a receiver writes to.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	Instances []ProxyInstance `json:"instances,omitempty"`
+
+	// exclude drops the entries a "root:glob" pattern matches, and all below them.
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=512
+	// +listType=atomic
+	// +optional
+	Exclude []string `json:"exclude,omitempty"`
+
+	// only keeps, in a root that has a "root:glob" pattern here, the files a pattern matches.
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=512
+	// +listType=atomic
+	// +optional
+	Only []string `json:"only,omitempty"`
+
+	// hold names files as "root:path" that the target moves into place last,
+	// when the copy is verified.
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=512
+	// +listType=atomic
+	// +optional
+	Hold []string `json:"hold,omitempty"`
+}
+
+// ProxySpec configures one role of a proxy run. Three Migrations with the same
+// session.id make one run: a sender at the source, a receiver at the target and
+// a relay between them. Every reference resolves in the namespace of the Migration.
+// +kubebuilder:validation:XValidation:rule="self.role == oldSelf.role",message="role is immutable: create a separate Migration"
+// +kubebuilder:validation:XValidation:rule="self.session == oldSelf.session",message="session is immutable: create a separate Migration"
+// +kubebuilder:validation:XValidation:rule="has(self.platform) == has(oldSelf.platform) && (!has(self.platform) || self.platform == oldSelf.platform)",message="platform is immutable: create a separate Migration"
+// +kubebuilder:validation:XValidation:rule="has(self.clusterRef) == has(oldSelf.clusterRef) && (!has(self.clusterRef) || self.clusterRef == oldSelf.clusterRef)",message="clusterRef is immutable: create a separate Migration"
+// +kubebuilder:validation:XValidation:rule="has(self.manual) == has(oldSelf.manual) && (!has(self.manual) || self.manual == oldSelf.manual)",message="manual is immutable: create a separate Migration"
+// +kubebuilder:validation:XValidation:rule="self.role != 'relay' || (has(self.peers) && !has(self.platform) && !has(self.clusterRef) && !has(self.link) && !has(self.manual))",message="role relay requires peers and forbids platform, clusterRef, link and manual"
+// +kubebuilder:validation:XValidation:rule="self.role == 'relay' || (has(self.platform) && has(self.link) && !has(self.peers))",message="roles sender and receiver require platform and link and forbid peers"
+// +kubebuilder:validation:XValidation:rule="!(has(self.platform) && self.platform == 'manual') || (has(self.manual) && (self.role != 'sender' || has(self.manual.volumes)) && (self.role != 'receiver' || has(self.manual.instances)))",message="platform manual requires manual, with volumes for a sender and instances for a receiver"
+type ProxySpec struct {
+	// role is what this Migration does in the run. Immutable.
+	// +kubebuilder:validation:Enum=relay;sender;receiver
+	// +required
+	Role string `json:"role"`
+
+	// session identifies the run and its key material. Immutable.
+	// +required
+	Session ProxySession `json:"session"`
+
+	// platform names the operator that manages the database, or manual when
+	// the Migration names the volumes itself. Sender and receiver only. Immutable.
+	// +kubebuilder:validation:Enum=crunchy-pgo;percona-pg;manual
+	// +optional
+	Platform string `json:"platform,omitempty"`
+
+	// clusterRef names the cluster object of the platform. Immutable.
+	// +optional
+	ClusterRef *ProxyLocalRef `json:"clusterRef,omitempty"`
+
+	// runAsUser is the uid, and on the writers the fsGroup, of the helper pods.
+	// It MUST own the files of the database.
+	// +kubebuilder:default=26
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	RunAsUser *int64 `json:"runAsUser,omitempty"`
+
+	// link configures the connection to the relay. Sender and receiver only.
+	// +optional
+	Link *ProxyLink `json:"link,omitempty"`
+
+	// transfer tunes the copy.
+	// +optional
+	Transfer ProxyTransfer `json:"transfer,omitzero"`
+
+	// approvals carries the tokens of the gates in status.proxy.gates. Mutable.
+	// +optional
+	Approvals ProxyApprovals `json:"approvals,omitzero"`
+
+	// postCopy selects the steps of a receiver after the target has started.
+	// +optional
+	PostCopy ProxyPostCopy `json:"postCopy,omitzero"`
+
+	// peerFacts are the facts the sender published in its status.proxy.facts,
+	// for a receiver to compare before the relay connects both. Mutable.
+	// +kubebuilder:validation:MaxProperties=64
+	// +optional
+	PeerFacts map[string]string `json:"peerFacts,omitempty"`
+
+	// peers configures both legs of a relay. Relay only.
+	// +optional
+	Peers *ProxyPeers `json:"peers,omitempty"`
+
+	// manual names the volumes for platform manual. Immutable.
+	// +optional
+	Manual *ProxyManual `json:"manual,omitempty"`
+}
+
 // MigrationSpec is the desired state of a Migration. source and target are
 // immutable after creation (a migration is a one-shot job, like batch/v1 Job),
-// except target.synchronousCommit.
+// except target.synchronousCommit. With clone.mode proxy, spec.proxy replaces both.
 // +kubebuilder:validation:XValidation:rule="!(has(self.clone) && has(self.clone.allDatabases) && self.clone.allDatabases && has(self.follow) && has(self.follow.enabled) && self.follow.enabled)",message="allDatabases cannot be combined with follow.enabled: pgcopydb ignores follow in this mode"
 // +kubebuilder:validation:XValidation:rule="!(has(self.clone) && has(self.clone.allDatabases) && self.clone.allDatabases && has(self.verification) && has(self.verification.data) && self.verification.data)",message="allDatabases cannot be combined with verification.data: pgcopydb produces no JSON verdict in this mode"
 // +kubebuilder:validation:XValidation:rule="!(has(self.clone) && has(self.clone.allDatabases) && self.clone.allDatabases && has(self.follow) && has(self.follow.walWorkers) && self.follow.walWorkers > 1)",message="follow.walWorkers above 1 cannot be combined with clone.allDatabases"
@@ -829,6 +1152,12 @@ const (
 // +kubebuilder:validation:XValidation:rule="!has(self.follow) || !has(self.follow.unloggedTables) || size(self.follow.unloggedTables) == 0 || ((has(self.clone) && has(self.clone.filters)) == (has(oldSelf.clone) && has(oldSelf.clone.filters)) && (!(has(self.clone) && has(self.clone.filters)) || self.clone.filters == oldSelf.clone.filters))",message="clone.filters is immutable with unloggedTables"
 // +kubebuilder:validation:XValidation:rule="!has(self.follow) || !has(self.follow.insertOnlyTables) || size(self.follow.insertOnlyTables) == 0 || ((has(self.clone) && has(self.clone.filters)) == (has(oldSelf.clone) && has(oldSelf.clone.filters)) && (!(has(self.clone) && has(self.clone.filters)) || self.clone.filters == oldSelf.clone.filters))",message="clone.filters is immutable with insertOnlyTables"
 // +kubebuilder:validation:XValidation:rule="!(has(self.follow) && has(self.follow.holdSnapshot) && self.follow.holdSnapshot && has(self.clone) && has(self.clone.filters)) || ((!has(self.clone.filters.includeOnlyTables) || size(self.clone.filters.includeOnlyTables) == 0) && (!has(self.clone.filters.excludeTables) || size(self.clone.filters.excludeTables) == 0) && (!has(self.clone.filters.includeOnlySchemas) || size(self.clone.filters.includeOnlySchemas) == 0) && (!has(self.clone.filters.excludeSchemas) || size(self.clone.filters.excludeSchemas) == 0))",message="follow.holdSnapshot cannot be combined with table or schema filters: the snapshot holder creates the publication without them"
+// +kubebuilder:validation:XValidation:rule="!(has(self.clone) && has(self.clone.mode) && self.clone.mode == 'proxy') || has(self.proxy)",message="clone.mode proxy requires spec.proxy"
+// +kubebuilder:validation:XValidation:rule="!(has(self.clone) && has(self.clone.mode) && self.clone.mode == 'proxy') || (!has(self.source) && !has(self.target) && !has(self.follow) && !has(self.verification))",message="clone.mode proxy forbids source, target, follow and verification"
+// +kubebuilder:validation:XValidation:rule="(has(self.clone) && has(self.clone.mode) && self.clone.mode == 'proxy') || (has(self.source) && has(self.target))",message="source and target are required unless clone.mode is proxy"
+// +kubebuilder:validation:XValidation:rule="(has(self.clone) && has(self.clone.mode) && self.clone.mode == 'proxy') || !has(self.proxy)",message="spec.proxy requires clone.mode proxy"
+// +kubebuilder:validation:XValidation:rule="(has(self.clone) && has(self.clone.mode) ? self.clone.mode : 'pgcopydb') == (has(oldSelf.clone) && has(oldSelf.clone.mode) ? oldSelf.clone.mode : 'pgcopydb')",message="clone.mode is immutable: create a separate Migration"
+// +kubebuilder:validation:XValidation:rule="has(self.source) == has(oldSelf.source) && has(self.target) == has(oldSelf.target)",message="source and target cannot be added or removed"
 type MigrationSpec struct {
 	// engine defaults to pgcopydb; rpgmigrate requires explicit selection.
 	// The effective engine is immutable, including for existing Migrations that omit it.
@@ -837,21 +1166,27 @@ type MigrationSpec struct {
 	Engine MigrationEngine `json:"engine,omitempty"`
 
 	// source is the PostgreSQL endpoint to migrate from. Immutable.
+	// Required unless clone.mode is proxy, which forbids it.
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="source is immutable"
 	// +kubebuilder:validation:XValidation:rule="!has(self.synchronousCommit)",message="synchronousCommit applies to the target only"
-	// +required
-	Source PostgresConnection `json:"source"`
+	// +optional
+	Source PostgresConnection `json:"source,omitzero"`
 
 	// target is the PostgreSQL endpoint to migrate to. Immutable except
 	// synchronousCommit, which applies from the next attempt.
+	// Required unless clone.mode is proxy, which forbids it.
 	// +kubebuilder:validation:XValidation:rule="has(self.host) == has(oldSelf.host) && (!has(self.host) || self.host == oldSelf.host) && has(self.port) == has(oldSelf.port) && (!has(self.port) || self.port == oldSelf.port) && has(self.database) == has(oldSelf.database) && (!has(self.database) || self.database == oldSelf.database) && has(self.username) == has(oldSelf.username) && (!has(self.username) || self.username == oldSelf.username) && has(self.passwordSecretRef) == has(oldSelf.passwordSecretRef) && (!has(self.passwordSecretRef) || self.passwordSecretRef == oldSelf.passwordSecretRef) && has(self.sslMode) == has(oldSelf.sslMode) && (!has(self.sslMode) || self.sslMode == oldSelf.sslMode) && has(self.tls) == has(oldSelf.tls) && (!has(self.tls) || self.tls == oldSelf.tls) && has(self.uriSecretRef) == has(oldSelf.uriSecretRef) && (!has(self.uriSecretRef) || self.uriSecretRef == oldSelf.uriSecretRef) && has(self.secretRef) == has(oldSelf.secretRef) && (!has(self.secretRef) || self.secretRef == oldSelf.secretRef) && has(self.superuserSecretRef) == has(oldSelf.superuserSecretRef) && (!has(self.superuserSecretRef) || self.superuserSecretRef == oldSelf.superuserSecretRef)",message="target is immutable except synchronousCommit"
 	// +kubebuilder:validation:XValidation:rule="!(has(self.synchronousCommit) && has(self.uriSecretRef))",message="synchronousCommit cannot be combined with uriSecretRef: the operator never reads that Secret, so it cannot add the option; use secretRef or the inline fields"
-	// +required
-	Target PostgresConnection `json:"target"`
+	// +optional
+	Target PostgresConnection `json:"target,omitzero"`
 
 	// clone configures the base copy.
 	// +optional
 	Clone CloneOptions `json:"clone,omitempty"`
+
+	// proxy configures a Migration with clone.mode proxy, and is forbidden without it.
+	// +optional
+	Proxy *ProxySpec `json:"proxy,omitempty"`
 
 	// follow enables live migration (CDC after the base copy). Immutable:
 	// a one-shot clone cannot become a live migration after the fact.
@@ -1114,6 +1449,128 @@ type ForeignKeysUnvalidatedStatus struct {
 	ObservedAt *metav1.Time `json:"observedAt,omitempty"`
 }
 
+// ProxyPeerStatus is the state of one leg of a relay.
+type ProxyPeerStatus struct {
+	// role is sender or receiver.
+	Role string `json:"role"`
+	// connected is true while this peer is connected to the relay.
+	// Always written, so a wait for false can match.
+	// +optional
+	Connected bool `json:"connected"`
+}
+
+// ProxyGate is one approval a run waits for. A human copies token into the
+// field of spec.proxy.approvals that has the name of the gate.
+type ProxyGate struct {
+	// name is downtime, stopTarget or dataLoss.
+	Name string `json:"name"`
+	// token is random, and valid for this object only.
+	// +optional
+	Token string `json:"token,omitempty"`
+	// allows says what the approval permits.
+	// +optional
+	Allows string `json:"allows,omitempty"`
+}
+
+// ProxyWriterStatus is the state of the writer of one target instance.
+type ProxyWriterStatus struct {
+	// instance is the name of the target instance.
+	Instance string `json:"instance"`
+	// +optional
+	Pod string `json:"pod,omitempty"`
+	// +optional
+	Node string `json:"node,omitempty"`
+	// bytesDurable counts the bytes this writer has synced to its volumes.
+	// +optional
+	BytesDurable int64 `json:"bytesDurable,omitempty"`
+	// verified is true once the writer has read every file again and each checksum matched.
+	// +optional
+	Verified bool `json:"verified,omitempty"`
+}
+
+// ProxyTakeoverStatus records an address takeover, written before the takeover starts.
+type ProxyTakeoverStatus struct {
+	// service is the Service the helper listens behind.
+	// +optional
+	Service string `json:"service,omitempty"`
+	// endpointSlice is the EndpointSlice the operator created for that Service.
+	// +optional
+	EndpointSlice string `json:"endpointSlice,omitempty"`
+}
+
+// ProxyStatus is the observed state of a run with clone.mode proxy.
+type ProxyStatus struct {
+	// step is the step of the procedure the run is in.
+	// +optional
+	Step string `json:"step,omitempty"`
+
+	// sessionID is the spec.proxy.session.id this status belongs to.
+	// +optional
+	SessionID string `json:"sessionID,omitempty"`
+
+	// peers reports both legs of a relay.
+	// +listType=map
+	// +listMapKey=role
+	// +optional
+	Peers []ProxyPeerStatus `json:"peers,omitempty"`
+
+	// facts are what this side found about its database, for the peer to compare.
+	// +optional
+	Facts map[string]string `json:"facts,omitempty"`
+
+	// gates lists the approvals the run waits for.
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	Gates []ProxyGate `json:"gates,omitempty"`
+
+	// +optional
+	BytesTotal int64 `json:"bytesTotal,omitempty"`
+	// bytesDone counts the bytes that every writer has acknowledged.
+	// +optional
+	BytesDone int64 `json:"bytesDone,omitempty"`
+	// +optional
+	ChunksTotal int64 `json:"chunksTotal,omitempty"`
+	// +optional
+	ChunksDone int64 `json:"chunksDone,omitempty"`
+	// +optional
+	FilesTotal int64 `json:"filesTotal,omitempty"`
+	// +optional
+	FilesDone int64 `json:"filesDone,omitempty"`
+
+	// writers holds one entry per target instance of a receiver.
+	// +listType=map
+	// +listMapKey=instance
+	// +optional
+	Writers []ProxyWriterStatus `json:"writers,omitempty"`
+
+	// takeover records the address takeover of a listening helper.
+	// +optional
+	Takeover *ProxyTakeoverStatus `json:"takeover,omitempty"`
+
+	// claim is the claim this run wrote on the cluster object, empty before
+	// the claim and after the release.
+	// +optional
+	Claim string `json:"claim,omitempty"`
+
+	// resumes counts how often the copy went on after an interruption.
+	// +optional
+	Resumes int32 `json:"resumes,omitempty"`
+
+	// held is true while a failure after a gate keeps the run waiting. The run
+	// continues by itself when the cause is gone.
+	// +optional
+	Held bool `json:"held,omitempty"`
+
+	// heldReason is the cause of the hold.
+	// +optional
+	HeldReason string `json:"heldReason,omitempty"`
+
+	// lastError is the last error a helper reported.
+	// +optional
+	LastError string `json:"lastError,omitempty"`
+}
+
 // MigrationStatus is the observed state of a Migration.
 type MigrationStatus struct {
 	// observedGeneration is the .metadata.generation last reconciled.
@@ -1164,6 +1621,10 @@ type MigrationStatus struct {
 	// progress reports base-copy progress.
 	// +optional
 	Progress *CloneProgress `json:"progress,omitempty"`
+
+	// proxy reports a run with clone.mode proxy.
+	// +optional
+	Proxy *ProxyStatus `json:"proxy,omitempty"`
 
 	// replication reports streaming state while following.
 	// +optional

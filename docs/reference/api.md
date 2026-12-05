@@ -29,6 +29,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
+| `mode` _string_ | mode selects how the base copy runs. Unset or pgcopydb is the logical copy<br />with pgcopydb. proxy copies the data directory of a stopped cluster through<br />a relay and takes its settings from spec.proxy. Immutable. |  | Enum: [pgcopydb proxy] <br />Optional: \{\} <br /> |
 | `allDatabases` _boolean_ | allDatabases clones the whole instance, including postgres, and creates missing target databases; roles are implied.<br />Both connections must name a maintenance database and use superuser roles.<br />Filters and skips apply to every database; job counts are global across databases.<br />Immutable: retries and compares reuse the work directory this mode lays out. |  | Optional: \{\} <br /> |
 | `tableJobs` _integer_ | tableJobs is the number of concurrent table COPY workers (pgcopydb<br />--table-jobs). Unset follows the worker's CPU request, minimum four. Each<br />job also gets a concurrent VACUUM ANALYZE backend on the target, so N<br />here means up to 2N target connections while the copy runs, unless<br />deferIndexes moves the vacuum pool after it. |  | Minimum: 1 <br />Optional: \{\} <br /> |
 | `indexJobs` _integer_ | indexJobs is the number of concurrent CREATE INDEX workers (--index-jobs).<br />Unset leaves pgcopydb's default of four. Size it against the TARGET, not<br />the worker: pgcopydb sets maintenance_work_mem to 1GB per index worker,<br />overriding the server's own setting, so four jobs authorise 4GB there. |  | Minimum: 1 <br />Optional: \{\} <br /> |
@@ -340,7 +341,7 @@ _Appears in:_
 
 MigrationSpec is the desired state of a Migration. source and target are
 immutable after creation (a migration is a one-shot job, like batch/v1 Job),
-except target.synchronousCommit.
+except target.synchronousCommit. With clone.mode proxy, spec.proxy replaces both.
 
 
 
@@ -350,9 +351,10 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `engine` _[MigrationEngine](#migrationengine)_ | engine defaults to pgcopydb; rpgmigrate requires explicit selection.<br />The effective engine is immutable, including for existing Migrations that omit it. | pgcopydb | Enum: [pgcopydb rpgmigrate] <br />Optional: \{\} <br /> |
-| `source` _[PostgresConnection](#postgresconnection)_ | source is the PostgreSQL endpoint to migrate from. Immutable. |  | Required: \{\} <br /> |
-| `target` _[PostgresConnection](#postgresconnection)_ | target is the PostgreSQL endpoint to migrate to. Immutable except<br />synchronousCommit, which applies from the next attempt. |  | Required: \{\} <br /> |
+| `source` _[PostgresConnection](#postgresconnection)_ | source is the PostgreSQL endpoint to migrate from. Immutable.<br />Required unless clone.mode is proxy, which forbids it. |  | Optional: \{\} <br /> |
+| `target` _[PostgresConnection](#postgresconnection)_ | target is the PostgreSQL endpoint to migrate to. Immutable except<br />synchronousCommit, which applies from the next attempt.<br />Required unless clone.mode is proxy, which forbids it. |  | Optional: \{\} <br /> |
 | `clone` _[CloneOptions](#cloneoptions)_ | clone configures the base copy. |  | Optional: \{\} <br /> |
+| `proxy` _[ProxySpec](#proxyspec)_ | proxy configures a Migration with clone.mode proxy, and is forbidden without it. |  | Optional: \{\} <br /> |
 | `follow` _[FollowOptions](#followoptions)_ | follow enables live migration (CDC after the base copy). Immutable:<br />a one-shot clone cannot become a live migration after the fact. |  | Optional: \{\} <br /> |
 | `cutover` _[CutoverSpec](#cutoverspec)_ | cutover controls how a live migration ends; ignored without follow. |  | Optional: \{\} <br /> |
 | `verification` _[VerificationOptions](#verificationoptions)_ | verification runs pgcopydb compare checks. schema and data run once the<br />migration reaches its success path (clone: after the copy; follow: after<br />cutover drained and replication state is cleaned up); rehearsal runs a<br />data compare while a live migration streams. |  | Optional: \{\} <br /> |
@@ -388,6 +390,7 @@ _Appears in:_
 | `foreignKeysViolated` _[ForeignKeysViolatedStatus](#foreignkeysviolatedstatus)_ | foreignKeysViolated records the foreign keys an attempt could not create<br />normally. The operator never clears it, because a later attempt reports<br />nothing while the constraints stay as that attempt left them. |  | Optional: \{\} <br /> |
 | `foreignKeysUnvalidated` _[ForeignKeysUnvalidatedStatus](#foreignkeysunvalidatedstatus)_ | foreignKeysUnvalidated records the foreign keys an attempt left NOT VALID<br />because spec.clone.skip asked for it. The operator never clears it: the<br />constraints stay as the attempts left them, and only the target says so. |  | Optional: \{\} <br /> |
 | `progress` _[CloneProgress](#cloneprogress)_ | progress reports base-copy progress. |  | Optional: \{\} <br /> |
+| `proxy` _[ProxyStatus](#proxystatus)_ | proxy reports a run with clone.mode proxy. |  | Optional: \{\} <br /> |
 | `replication` _[ReplicationStatus](#replicationstatus)_ | replication reports streaming state while following. |  | Optional: \{\} <br /> |
 | `verification` _[VerificationResult](#verificationresult) array_ | verification reports each requested compare check separately, because<br />the Verified condition collapses them and its reason names only the<br />first mismatch. Re-derived from the compare Jobs every reconcile. |  | Optional: \{\} <br /> |
 | `verificationRehearsal` _[VerificationRehearsalStatus](#verificationrehearsalstatus)_ | verificationRehearsal reports the latest spec.verification.rehearsal run. |  | Optional: \{\} <br /> |
@@ -442,6 +445,372 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `requireSameMajorVersion` _boolean_ | requireSameMajorVersion fails preflight when the source and target<br />PostgreSQL major versions differ. Minor versions are ignored. Off by<br />default because a cross-major upgrade is a main use of pgcopydb.<br />Each server is asked for server_version_num, not the spec or image tag. |  | Optional: \{\} <br /> |
+
+
+#### ProxyApprovals
+
+
+
+ProxyApprovals carries the tokens a human copies from status.proxy.gates.
+A token is valid for one object only, so a token in a stored manifest never matches.
+
+
+
+_Appears in:_
+- [ProxySpec](#proxyspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `downtime` _string_ | downtime allows a sender to stop the source. |  | MaxLength: 128 <br />Optional: \{\} <br /> |
+| `stopTarget` _string_ | stopTarget allows a receiver to stop the target and to take over its address. |  | MaxLength: 128 <br />Optional: \{\} <br /> |
+| `dataLoss` _string_ | dataLoss allows a receiver to prune the target volumes and to delete its backups. |  | MaxLength: 128 <br />Optional: \{\} <br /> |
+
+
+#### ProxyGate
+
+
+
+ProxyGate is one approval a run waits for. A human copies token into the
+field of spec.proxy.approvals that has the name of the gate.
+
+
+
+_Appears in:_
+- [ProxyStatus](#proxystatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | name is downtime, stopTarget or dataLoss. |  |  |
+| `token` _string_ | token is random, and valid for this object only. |  | Optional: \{\} <br /> |
+| `allows` _string_ | allows says what the approval permits. |  | Optional: \{\} <br /> |
+
+
+#### ProxyInstance
+
+
+
+ProxyInstance is one target instance. Each instance gets its own writer.
+
+
+
+_Appears in:_
+- [ProxyManual](#proxymanual)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | name becomes part of the names of the writer Job and of its Service. |  | MaxLength: 63 <br />Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$` <br />Required: \{\} <br /> |
+| `volumes` _[ProxyVolume](#proxyvolume) array_ | volumes are the volumes of this instance, with the root names of the sender. |  | MaxItems: 16 <br />MinItems: 1 <br />Required: \{\} <br /> |
+
+
+#### ProxyLink
+
+
+
+ProxyLink configures the connection between a sender or receiver and the relay.
+
+
+
+_Appears in:_
+- [ProxySpec](#proxyspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `mode` _string_ | mode is listen when the relay dials this side, and dial when this side<br />dials the relay at address. |  | Enum: [listen dial] <br />Required: \{\} <br /> |
+| `takeover` _[ProxyTakeover](#proxytakeover)_ | takeover, with mode listen, listens behind the Service of the stopped cluster. |  | Optional: \{\} <br /> |
+| `service` _[ProxyLinkService](#proxylinkservice)_ | service, with mode listen, configures the Service the operator creates. |  | Optional: \{\} <br /> |
+| `address` _string_ | address, with mode dial, is the host:port of the relay. |  | MaxLength: 259 <br />Optional: \{\} <br /> |
+
+
+#### ProxyLinkService
+
+
+
+ProxyLinkService configures the Service the operator creates for a listening
+helper. It takes no external or fixed address.
+
+
+
+_Appears in:_
+- [ProxyLink](#proxylink)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `type` _[ServiceType](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.36/#servicetype-v1-core)_ | type is the Service type. Unset means ClusterIP. |  | Enum: [ClusterIP NodePort LoadBalancer] <br />Optional: \{\} <br /> |
+| `annotations` _object (keys:string, values:string)_ | annotations are copied to the Service. |  | MaxProperties: 32 <br />Optional: \{\} <br /> |
+| `loadBalancerSourceRanges` _string array_ | loadBalancerSourceRanges limits the clients of a LoadBalancer Service to these CIDRs. |  | MaxItems: 32 <br />items:MaxLength: 43 <br />Optional: \{\} <br /> |
+
+
+#### ProxyLocalRef
+
+
+
+ProxyLocalRef names an object in the namespace of the Migration.
+
+
+
+_Appears in:_
+- [ProxySession](#proxysession)
+- [ProxySpec](#proxyspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ |  |  | MaxLength: 253 <br />MinLength: 1 <br />Required: \{\} <br /> |
+
+
+#### ProxyManual
+
+
+
+ProxyManual names the volumes for platform manual. The operator stops and
+starts no database there, so the volumes MUST be unmounted.
+
+
+
+_Appears in:_
+- [ProxySpec](#proxyspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `volumes` _[ProxyVolume](#proxyvolume) array_ | volumes are the volumes a sender reads. |  | MaxItems: 16 <br />MinItems: 1 <br />Optional: \{\} <br /> |
+| `instances` _[ProxyInstance](#proxyinstance) array_ | instances are the target instances a receiver writes to. |  | MaxItems: 16 <br />MinItems: 1 <br />Optional: \{\} <br /> |
+| `exclude` _string array_ | exclude drops the entries a "root:glob" pattern matches, and all below them. |  | MaxItems: 64 <br />items:MaxLength: 512 <br />items:MinLength: 1 <br />Optional: \{\} <br /> |
+| `only` _string array_ | only keeps, in a root that has a "root:glob" pattern here, the files a pattern matches. |  | MaxItems: 64 <br />items:MaxLength: 512 <br />items:MinLength: 1 <br />Optional: \{\} <br /> |
+| `hold` _string array_ | hold names files as "root:path" that the target moves into place last,<br />when the copy is verified. |  | MaxItems: 64 <br />items:MaxLength: 512 <br />items:MinLength: 1 <br />Optional: \{\} <br /> |
+
+
+#### ProxyPeer
+
+
+
+ProxyPeer is one leg of a relay.
+
+
+
+_Appears in:_
+- [ProxyPeers](#proxypeers)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `mode` _string_ | mode is listen when the peer dials the relay, and dial when the relay<br />dials the peer at address. |  | Enum: [listen dial] <br />Required: \{\} <br /> |
+| `address` _string_ | address, with mode dial, is the host:port of the peer. |  | MaxLength: 259 <br />Optional: \{\} <br /> |
+
+
+#### ProxyPeerStatus
+
+
+
+ProxyPeerStatus is the state of one leg of a relay.
+
+
+
+_Appears in:_
+- [ProxyStatus](#proxystatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `role` _string_ | role is sender or receiver. |  |  |
+| `connected` _boolean_ | connected is true while this peer is connected to the relay.<br />Always written, so a wait for false can match. |  | Optional: \{\} <br /> |
+
+
+#### ProxyPeers
+
+
+
+ProxyPeers configures both legs of a relay.
+
+
+
+_Appears in:_
+- [ProxySpec](#proxyspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `sender` _[ProxyPeer](#proxypeer)_ |  |  | Required: \{\} <br /> |
+| `receiver` _[ProxyPeer](#proxypeer)_ |  |  | Required: \{\} <br /> |
+
+
+#### ProxyPostCopy
+
+
+
+ProxyPostCopy selects what a receiver does after the target has started.
+
+
+
+_Appears in:_
+- [ProxySpec](#proxyspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `recreateStanza` _boolean_ | recreateStanza creates the backup stanza again for the copied cluster. |  | Optional: \{\} <br /> |
+| `fullBackup` _boolean_ | fullBackup runs one full backup of the copied cluster. |  | Optional: \{\} <br /> |
+
+
+#### ProxySession
+
+
+
+ProxySession identifies one proxy run and its key material.
+
+
+
+_Appears in:_
+- [ProxySpec](#proxyspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `id` _string_ | id names the run. The sender, the relay and the receiver object carry the same id. |  | MaxLength: 32 <br />MinLength: 1 <br />Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$` <br />Required: \{\} <br /> |
+| `secretRef` _[ProxyLocalRef](#proxylocalref)_ | secretRef names the Secret with the key material of this role, as<br />"manager proxy keygen" writes it for that role. |  | Required: \{\} <br /> |
+
+
+#### ProxySpec
+
+
+
+ProxySpec configures one role of a proxy run. Three Migrations with the same
+session.id make one run: a sender at the source, a receiver at the target and
+a relay between them. Every reference resolves in the namespace of the Migration.
+
+
+
+_Appears in:_
+- [MigrationSpec](#migrationspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `role` _string_ | role is what this Migration does in the run. Immutable. |  | Enum: [relay sender receiver] <br />Required: \{\} <br /> |
+| `session` _[ProxySession](#proxysession)_ | session identifies the run and its key material. Immutable. |  | Required: \{\} <br /> |
+| `platform` _string_ | platform names the operator that manages the database, or manual when<br />the Migration names the volumes itself. Sender and receiver only. Immutable. |  | Enum: [crunchy-pgo percona-pg manual] <br />Optional: \{\} <br /> |
+| `clusterRef` _[ProxyLocalRef](#proxylocalref)_ | clusterRef names the cluster object of the platform. Immutable. |  | Optional: \{\} <br /> |
+| `runAsUser` _integer_ | runAsUser is the uid, and on the writers the fsGroup, of the helper pods.<br />It MUST own the files of the database. | 26 | Minimum: 1 <br />Optional: \{\} <br /> |
+| `link` _[ProxyLink](#proxylink)_ | link configures the connection to the relay. Sender and receiver only. |  | Optional: \{\} <br /> |
+| `transfer` _[ProxyTransfer](#proxytransfer)_ | transfer tunes the copy. |  | Optional: \{\} <br /> |
+| `approvals` _[ProxyApprovals](#proxyapprovals)_ | approvals carries the tokens of the gates in status.proxy.gates. Mutable. |  | Optional: \{\} <br /> |
+| `postCopy` _[ProxyPostCopy](#proxypostcopy)_ | postCopy selects the steps of a receiver after the target has started. |  | Optional: \{\} <br /> |
+| `peerFacts` _object (keys:string, values:string)_ | peerFacts are the facts the sender published in its status.proxy.facts,<br />for a receiver to compare before the relay connects both. Mutable. |  | MaxProperties: 64 <br />Optional: \{\} <br /> |
+| `peers` _[ProxyPeers](#proxypeers)_ | peers configures both legs of a relay. Relay only. |  | Optional: \{\} <br /> |
+| `manual` _[ProxyManual](#proxymanual)_ | manual names the volumes for platform manual. Immutable. |  | Optional: \{\} <br /> |
+
+
+#### ProxyStatus
+
+
+
+ProxyStatus is the observed state of a run with clone.mode proxy.
+
+
+
+_Appears in:_
+- [MigrationStatus](#migrationstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `step` _string_ | step is the step of the procedure the run is in. |  | Optional: \{\} <br /> |
+| `sessionID` _string_ | sessionID is the spec.proxy.session.id this status belongs to. |  | Optional: \{\} <br /> |
+| `peers` _[ProxyPeerStatus](#proxypeerstatus) array_ | peers reports both legs of a relay. |  | Optional: \{\} <br /> |
+| `facts` _object (keys:string, values:string)_ | facts are what this side found about its database, for the peer to compare. |  | Optional: \{\} <br /> |
+| `gates` _[ProxyGate](#proxygate) array_ | gates lists the approvals the run waits for. |  | Optional: \{\} <br /> |
+| `bytesTotal` _integer_ |  |  | Optional: \{\} <br /> |
+| `bytesDone` _integer_ | bytesDone counts the bytes that every writer has acknowledged. |  | Optional: \{\} <br /> |
+| `chunksTotal` _integer_ |  |  | Optional: \{\} <br /> |
+| `chunksDone` _integer_ |  |  | Optional: \{\} <br /> |
+| `filesTotal` _integer_ |  |  | Optional: \{\} <br /> |
+| `filesDone` _integer_ |  |  | Optional: \{\} <br /> |
+| `writers` _[ProxyWriterStatus](#proxywriterstatus) array_ | writers holds one entry per target instance of a receiver. |  | Optional: \{\} <br /> |
+| `takeover` _[ProxyTakeoverStatus](#proxytakeoverstatus)_ | takeover records the address takeover of a listening helper. |  | Optional: \{\} <br /> |
+| `claim` _string_ | claim is the claim this run wrote on the cluster object, empty before<br />the claim and after the release. |  | Optional: \{\} <br /> |
+| `resumes` _integer_ | resumes counts how often the copy went on after an interruption. |  | Optional: \{\} <br /> |
+| `held` _boolean_ | held is true while a failure after a gate keeps the run waiting. The run<br />continues by itself when the cause is gone. |  | Optional: \{\} <br /> |
+| `heldReason` _string_ | heldReason is the cause of the hold. |  | Optional: \{\} <br /> |
+| `lastError` _string_ | lastError is the last error a helper reported. |  | Optional: \{\} <br /> |
+
+
+#### ProxyTakeover
+
+
+
+ProxyTakeover makes the helper listen behind a Service that exists already.
+
+
+
+_Appears in:_
+- [ProxyLink](#proxylink)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `service` _string_ | service names a Service without selector that belongs to the cluster in clusterRef. |  | MaxLength: 63 <br />MinLength: 1 <br />Required: \{\} <br /> |
+
+
+#### ProxyTakeoverStatus
+
+
+
+ProxyTakeoverStatus records an address takeover, written before the takeover starts.
+
+
+
+_Appears in:_
+- [ProxyStatus](#proxystatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `service` _string_ | service is the Service the helper listens behind. |  | Optional: \{\} <br /> |
+| `endpointSlice` _string_ | endpointSlice is the EndpointSlice the operator created for that Service. |  | Optional: \{\} <br /> |
+
+
+#### ProxyTransfer
+
+
+
+ProxyTransfer tunes the copy.
+
+
+
+_Appears in:_
+- [ProxySpec](#proxyspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `channels` _integer_ | channels is the number of parallel data connections of a sender, and how<br />many a relay serves: the relay MUST NOT carry less than the sender.<br />An absent transfer block means 4 too. | 4 | Maximum: 64 <br />Minimum: 1 <br />Optional: \{\} <br /> |
+| `chunkSize` _[Quantity](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.36/#quantity-resource-api)_ | chunkSize is the size of one piece of a file that a sender transfers. Unset means 64Mi. |  | Optional: \{\} <br /> |
+
+
+#### ProxyVolume
+
+
+
+ProxyVolume is one volume of a database instance.
+
+
+
+_Appears in:_
+- [ProxyInstance](#proxyinstance)
+- [ProxyManual](#proxymanual)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | name is the root name both sides use for this volume, for example pgdata.<br />The helper mounts the volume at /roots/<name>. |  | MaxLength: 63 <br />Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$` <br />Required: \{\} <br /> |
+| `claimName` _string_ | claimName is the PersistentVolumeClaim in the namespace of the Migration. |  | MaxLength: 253 <br />MinLength: 1 <br />Required: \{\} <br /> |
+
+
+#### ProxyWriterStatus
+
+
+
+ProxyWriterStatus is the state of the writer of one target instance.
+
+
+
+_Appears in:_
+- [ProxyStatus](#proxystatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `instance` _string_ | instance is the name of the target instance. |  |  |
+| `pod` _string_ |  |  | Optional: \{\} <br /> |
+| `node` _string_ |  |  | Optional: \{\} <br /> |
+| `bytesDurable` _integer_ | bytesDurable counts the bytes this writer has synced to its volumes. |  | Optional: \{\} <br /> |
+| `verified` _boolean_ | verified is true once the writer has read every file again and each checksum matched. |  | Optional: \{\} <br /> |
 
 
 #### ReplicationStatus

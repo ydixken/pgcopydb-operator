@@ -1,0 +1,106 @@
+{{- if (.Values.relay | default dict).enabled }}
+{{- $adminPort := int .Values.relay.admin.port }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "pgcopydb-operator.fullname" . }}-relay
+  labels:
+    {{- include "pgcopydb-operator.relayLabels" . | nindent 4 }}
+spec:
+  # One relay owns the journal and every pairing; a second would split them.
+  replicas: 1
+  serviceName: {{ include "pgcopydb-operator.fullname" . }}-relay-admin
+  selector:
+    matchLabels:
+      {{- include "pgcopydb-operator.relaySelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "pgcopydb-operator.relaySelectorLabels" . | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "pgcopydb-operator.fullname" . }}-relay
+      securityContext:
+        runAsNonRoot: true
+        # The image runs as 65532; without the group it cannot write a new
+        # journal volume.
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: relay
+          command:
+            - /manager
+          args:
+            - proxy
+            - relay
+            - --listen
+            - ":5432"
+            - --journal-dir
+            - /meta
+            - --admin-listen
+            - ":{{ $adminPort }}"
+            - --admin-token-file
+            - /etc/relay-admin/token
+            - --secret-namespace
+            - $(POD_NAMESPACE)
+          image: {{ include "pgcopydb-operator.proxyImage" (list . .Values.relay.image) | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          ports:
+            - containerPort: 5432
+              name: relay
+              protocol: TCP
+            - containerPort: {{ $adminPort }}
+              name: admin
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.relay.resources | nindent 12 }}
+          volumeMounts:
+            - name: meta
+              mountPath: /meta
+            - name: relay-admin
+              mountPath: /etc/relay-admin
+              readOnly: true
+      volumes:
+        - name: relay-admin
+          secret:
+            secretName: {{ include "pgcopydb-operator.fullname" . }}-relay-admin
+  volumeClaimTemplates:
+    - metadata:
+        name: meta
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        {{- with .Values.relay.journal.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.relay.journal.size }}
+{{- end }}
