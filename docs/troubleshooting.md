@@ -1331,12 +1331,20 @@ Do these steps:
 2. Upgrade the operator in the source cluster and in the target cluster to a version after v0.31.0-rc.2.
 3. Create the Migrations of the copy again.
 
-If the idle timeout of the load balancer is 15 seconds or less, also increase that idle timeout.
+The heartbeat interval must be one third of the smallest idle timeout on the path, or less.
+The path contains each load balancer and each proxy between a Job and the relay, and between the receive Job and a writer Job.
+In the step `copy`, a Job sends a heartbeat only between two chunks.
+A slow writer can hold a chunk, so the time between two bytes can be longer than the heartbeat interval.
+With the default interval of 15 seconds, each idle timeout must be 45 seconds or more.
+
+If an idle timeout is less than 45 seconds, increase that idle timeout to 45 seconds or more.
 The chart value `relay.service.annotations` sets the annotations of the relay Service.
 The name of the annotation for the idle timeout depends on your cloud provider.
 For a side with `link.mode: listen`, `spec.proxy.link.service.annotations` sets the annotations of the Service `<name>-proxy`.
 
 `manager proxy send` and `manager proxy receive` have the flag `--heartbeat-interval`, with the default `15s`.
+If you start these commands yourself and you cannot increase an idle timeout, set this flag to one third of that idle timeout, or less.
+The writer Jobs use the interval of the receive Job.
 The operator does not set this flag, and the API has no field for it.
 
 A Job that gets no byte from its peer for 45 seconds ends its attempt and connects again.

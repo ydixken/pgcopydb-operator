@@ -89,7 +89,10 @@ Then it forwards bytes in the two directions and does not read them.
 
 The sender and the receiver send a heartbeat on each channel every 15 seconds, in the two directions.
 A heartbeat is a small message that contains no data of the copy.
-So a load balancer in front of the relay sees no idle connection, also during the verification.
+So each connection carries bytes during the verification too.
+A load balancer closes a connection when no byte goes through it for its idle timeout.
+The idle timeout of each load balancer on the path must be three times this interval or more, thus 45 seconds or more.
+The [operator runbook](proxy-operator-runbook.md#install) shows how to increase the idle timeout of the relay Service.
 
 ## Encryption and key material
 

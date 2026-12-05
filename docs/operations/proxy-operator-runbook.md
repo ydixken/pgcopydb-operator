@@ -71,7 +71,8 @@ One install can have more than one of these functions:
     - `relay.service.loadBalancerSourceRanges`
 
     The helper Jobs send a heartbeat on each connection through the relay every 15 seconds.
-    If the load balancer of this Service has an idle timeout of 15 seconds or less, increase that idle timeout with `relay.service.annotations`.
+    The idle timeout of the load balancer of this Service must be three times this interval or more.
+    If that idle timeout is less than 45 seconds, increase it to 45 seconds or more with `relay.service.annotations`.
 
 4. Install the operator in the source cluster and in the target cluster.
 
