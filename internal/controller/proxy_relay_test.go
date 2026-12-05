@@ -27,6 +27,7 @@ import (
 	"sync"
 	"testing"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
@@ -225,5 +226,29 @@ func TestBuildProxySendJobOptions(t *testing.T) {
 	}
 	if got := *job.Spec.Template.Spec.SecurityContext.RunAsUser; got != 70 {
 		t.Errorf("runAsUser = %d, want 70", got)
+	}
+}
+
+func TestProxyHelperJobsFollowRunnerPlacement(t *testing.T) {
+	m := validProxyMigration("m", v1beta1.ProxyRoleReceiver)
+	m.Spec.Runner.Resources.Requests = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("64Mi")}
+	m.Spec.Runner.NodeSelector = map[string]string{"tier": "db"}
+	m.Spec.Runner.Tolerations = []corev1.Toleration{{Key: "db", Operator: corev1.TolerationOpExists}}
+	jobs := make([]*batchv1.Job, 0, 1+len(m.Spec.Proxy.Manual.Instances))
+	jobs = append(jobs, buildProxyMainJob(m, testProxyImage))
+	for _, inst := range m.Spec.Proxy.Manual.Instances {
+		jobs = append(jobs, buildProxyWriterJob(m, testProxyImage, inst))
+	}
+	if len(jobs) < 2 {
+		t.Fatal("fixture has no writer instance")
+	}
+	for _, job := range jobs {
+		pod := job.Spec.Template.Spec
+		if got := pod.Containers[0].Resources.Requests.Memory().String(); got != "64Mi" {
+			t.Errorf("%s: memory request = %q, want 64Mi", job.Name, got)
+		}
+		if pod.NodeSelector["tier"] != "db" || len(pod.Tolerations) != 1 {
+			t.Errorf("%s: nodeSelector %v, tolerations %v", job.Name, pod.NodeSelector, pod.Tolerations)
+		}
 	}
 }

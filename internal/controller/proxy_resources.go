@@ -183,6 +183,8 @@ func proxyJobSkeleton(
 					RestartPolicy:                corev1.RestartPolicyNever,
 					AutomountServiceAccountToken: ptr.To(false),
 					SecurityContext:              podSecurity,
+					NodeSelector:                 m.Spec.Runner.NodeSelector,
+					Tolerations:                  m.Spec.Runner.Tolerations,
 					Volumes:                      volumes,
 					Containers: []corev1.Container{{
 						Name:         proxyName,
@@ -190,6 +192,8 @@ func proxyJobSkeleton(
 						Command:      []string{"/manager"},
 						Args:         args,
 						VolumeMounts: mounts,
+						// A namespace with a memory quota rejects a pod that requests none.
+						Resources: m.Spec.Runner.Resources,
 						SecurityContext: &corev1.SecurityContext{
 							AllowPrivilegeEscalation: ptr.To(false),
 							ReadOnlyRootFilesystem:   ptr.To(true),
