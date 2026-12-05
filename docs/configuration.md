@@ -926,6 +926,8 @@ The operator does not delete the claim while a different Migration has the same 
 - `pgdata` is the volume that contains the data directory.
 - `pgwal` is the volume that contains the WAL directory.
   Do not set `pgwal` when the WAL is in `pg_wal` in the data directory.
+  The WAL directory can also be a different directory on the data volume, for example `pg17_wal` adjacent to `pg17`.
+  Then set `pgwal` with the claim of `pgdata` and with that directory.
 
 Each volume has `claimName` and `directory`.
 `directory` is the PostgreSQL directory in the volume, relative to the root of the volume, for example `pg17` or `pg17_wal`.
@@ -941,6 +943,7 @@ So the directory names can be different on the two sides.
 One side can have a WAL volume while the other side has its WAL in `pg_wal` in the data directory.
 
 The helper pod mounts the data volume at `/volumes/pgdata` and the WAL volume at `/volumes/pgwal`.
+If `pgdata` and `pgwal` name the same claim, the helper pod mounts that one volume at the two paths.
 The sender mounts its volumes read-only.
 
 A `manual.exclude` pattern has the form `volume:glob`.

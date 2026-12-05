@@ -199,14 +199,22 @@ func proxyJobSkeleton(
 		VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: p.Session.SecretRef.Name}},
 	}}
 	mounts := []corev1.VolumeMount{{Name: "keys", MountPath: proxyKeysMount + "/" + keysDir, ReadOnly: true}}
+	// mount puts a claim at /volumes/<name>. A claim that the pod has already gets
+	// a second mount of its pod volume: a kubelet up to 1.34 never starts a pod
+	// that names one claim in two pod volumes.
 	mount := func(name string, v *v1beta1.ProxyVolume) {
 		if v == nil {
 			return
 		}
-		podVolumes = append(podVolumes, corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{
-			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: v.ClaimName, ReadOnly: !write},
-		}})
-		mounts = append(mounts, corev1.VolumeMount{Name: name, MountPath: proxyVolumesMount + name, ReadOnly: !write})
+		podVolume := name
+		if name != proxyVolumePGData && v.ClaimName == volumes.PGData.ClaimName {
+			podVolume = proxyVolumePGData
+		} else {
+			podVolumes = append(podVolumes, corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: v.ClaimName, ReadOnly: !write},
+			}})
+		}
+		mounts = append(mounts, corev1.VolumeMount{Name: podVolume, MountPath: proxyVolumesMount + name, ReadOnly: !write})
 	}
 	if volumes != nil {
 		mount(proxyVolumePGData, &volumes.PGData)

@@ -93,6 +93,7 @@ Do these checks some days before the date.
     ```
 
     If `pg_wal` is a symbolic link, the output shows the path of the WAL directory, and the instance has a WAL volume.
+    If the WAL directory is on the data volume, set `pgwal` with the claim of `pgdata`.
     If `pg_wal` is a directory, do not set `pgwal` for this instance.
     `directory` of a volume is the path without the mount path of that volume in the pod, for example `pg17`.
     Do these checks for the source and for every target instance.
@@ -177,6 +178,7 @@ Therefore, the data directory and the WAL directory of each target instance must
 
 1. Empty the data directory and the WAL directory of each target instance with the procedure of your platform.
    Keep the two directories.
+   If you make a directory again, give the data directory the mode `0700`, because PostgreSQL starts only with `0700` or `0750`.
    If the instance has a WAL volume, keep the symbolic link `pg_wal` in its data directory.
 
 2. If the root of a data volume contains a directory `.pgcopydb-proxy` from an earlier copy, delete that directory.

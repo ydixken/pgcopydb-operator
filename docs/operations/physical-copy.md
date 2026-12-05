@@ -376,6 +376,8 @@ These limits apply to each platform:
   If a target instance has a WAL volume, its data directory must keep its symbolic link `pg_wal`.
 - A writer creates a directory of the target that does not exist with the mode `0700`.
   The mode of the data directory and the mode of the WAL directory of the source do not go to the target.
+  A directory of the target that exists keeps its mode.
+  PostgreSQL starts only if the mode of the data directory is `0700` or `0750`.
 - A writer sets only the permission bits of a file or of a directory.
   It does not copy the owner, the setuid bit, the setgid bit or the sticky bit.
   The files on the target belong to the uid of `spec.proxy.runAsUser`.

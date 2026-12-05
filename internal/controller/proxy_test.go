@@ -265,6 +265,21 @@ var _ = Describe("Proxy mode reconcile", func() {
 		Expect(pod.SecurityContext.FSGroup).To(BeNil())
 	})
 
+	// A kubelet up to 1.34 never starts a pod that names one claim in two pod volumes.
+	It("mounts one claim that holds both directories as one pod volume, at both paths", func() {
+		m := validProxyMigration("proxy-send-one", v1beta1.ProxyRoleSender)
+		m.Spec.Proxy.Manual.Volumes.PGWAL = testProxyWAL(testProxySourceClaim)
+		create(m)
+		reconcileAndGet(ctx, proxyReconciler(proxyEnabled()), m.Name)
+
+		pod := fetchJob(ctx, "proxy-send-one-proxy-send").Spec.Template.Spec
+		Expect(strings.Join(pod.Containers[0].Args, " ")).To(ContainSubstring(
+			" --pgdata-volume /volumes/pgdata --pgdata-directory pg17 --pgwal-volume /volumes/pgwal --pgwal-directory pg17_wal "))
+		mounts, claims := proxyPodLayout(pod)
+		Expect(mounts).To(Equal("keys=/keys/sender:ro pgdata=/volumes/pgdata:ro pgdata=/volumes/pgwal:ro"))
+		Expect(claims).To(Equal("pgdata=src-data:ro"))
+	})
+
 	It("creates no Service for a dialing sender", func() {
 		m := validProxyMigration("proxy-dial", v1beta1.ProxyRoleSender)
 		m.Spec.Proxy.Link = &v1beta1.ProxyLink{Mode: v1beta1.ProxyLinkDial, Address: testRelayAddress}
