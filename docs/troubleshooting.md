@@ -1575,6 +1575,7 @@ The copy is complete and verified on the volumes of each instance.
   The message names the pods.
   The operator deletes the writer Jobs and the empty Jobs of this Migration.
   A pod of a different Migration goes when you delete that Migration.
+  The operator examines the pods in the step `remove-helpers`, and again in the steps `patroni-state` and `start-target`.
 - `TargetNotStopped`: the target is not stopped and frozen, or `Endpoints/<cluster>-ha` has the annotation `leader`.
   The operator does not change the Patroni state of a cluster that can run.
   Make sure that no database pod exists, and then delete the annotation `leader`.

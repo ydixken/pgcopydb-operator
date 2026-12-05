@@ -233,17 +233,27 @@ var proxyReceiverSteps = []platformStep{
 	},
 	{
 		name: proxyStepRemoveHelpers, phase: v1beta1.PhaseFinalizing, condition: conditionTargetStarted,
-		run: (*proxyRun).removeHelpers,
+		run: func(run *proxyRun, ctx context.Context) (*platform.Wait, error) { return run.freeVolumes(ctx, false) },
 	},
 	{
 		name: proxyStepPatroniState, phase: v1beta1.PhaseFinalizing, condition: conditionTargetStarted,
 		run: func(run *proxyRun, ctx context.Context) (*platform.Wait, error) {
+			// A pod can take a volume after the step remove-helpers, so each pass on the way to the start looks again.
+			if wait, err := run.freeVolumes(ctx, false); wait != nil || err != nil {
+				return wait, err
+			}
 			return run.target.PrepareStart(ctx, run.m.Status.Proxy.SystemIdentifier)
 		},
 	},
 	{
 		name: proxyStepStartTarget, phase: v1beta1.PhaseFinalizing, condition: conditionTargetStarted,
-		run: func(run *proxyRun, ctx context.Context) (*platform.Wait, error) { return run.target.Start(ctx) },
+		run: func(run *proxyRun, ctx context.Context) (*platform.Wait, error) {
+			// The pods of the instances do not count here: Start makes them, and a pass that lost its status write runs again.
+			if wait, err := run.freeVolumes(ctx, true); wait != nil || err != nil {
+				return wait, err
+			}
+			return run.target.Start(ctx)
+		},
 	},
 	{
 		name: proxyStepWaitHealthy, phase: v1beta1.PhaseFinalizing, condition: conditionTargetStarted,
@@ -855,9 +865,13 @@ func (r *MigrationReconciler) proxyHelperPods(ctx context.Context, m *v1beta1.Mi
 
 // proxyClaimPods lists every pod of the namespace that mounts a claim of an
 // instance, whoever made it: a writer of another Migration, or a database pod.
-func (r *MigrationReconciler) proxyClaimPods(ctx context.Context, namespace string, instances []v1beta1.ProxyInstance) ([]string, error) {
-	claims := map[string]bool{}
+// starting leaves out the pods of the instance StatefulSets.
+func (r *MigrationReconciler) proxyClaimPods(
+	ctx context.Context, namespace string, instances []v1beta1.ProxyInstance, starting bool,
+) ([]string, error) {
+	claims, own := map[string]bool{}, map[string]bool{}
 	for _, inst := range instances {
+		own[inst.Name] = starting
 		claims[inst.Volumes.PGData.ClaimName] = true
 		if inst.Volumes.PGWAL != nil {
 			claims[inst.Volumes.PGWAL.ClaimName] = true
@@ -870,6 +884,9 @@ func (r *MigrationReconciler) proxyClaimPods(ctx context.Context, namespace stri
 	}
 	var names []string
 	for _, pod := range pods.Items {
+		if ref := metav1.GetControllerOf(&pod); ref != nil && ref.Kind == "StatefulSet" && own[ref.Name] {
+			continue
+		}
 		if slices.ContainsFunc(pod.Spec.Volumes, func(v corev1.Volume) bool {
 			return v.PersistentVolumeClaim != nil && claims[v.PersistentVolumeClaim.ClaimName]
 		}) {
@@ -879,9 +896,10 @@ func (r *MigrationReconciler) proxyClaimPods(ctx context.Context, namespace stri
 	return names, nil
 }
 
-// removeHelpers frees the target volumes: the writers and the empty Jobs go,
-// and the step waits until no pod mounts a volume of an instance. The receive Job stays, for its log.
-func (run *proxyRun) removeHelpers(ctx context.Context) (*platform.Wait, error) {
+// freeVolumes frees the target volumes: the writers and the empty Jobs go, and
+// the step waits until no pod mounts a volume of an instance. The receive Job stays, for its log.
+// starting is for the step that starts the target, see proxyClaimPods.
+func (run *proxyRun) freeVolumes(ctx context.Context, starting bool) (*platform.Wait, error) {
 	r, m := run.r, run.m
 	instances, err := run.target.Instances(ctx)
 	if err != nil {
@@ -902,7 +920,7 @@ func (run *proxyRun) removeHelpers(ctx context.Context) (*platform.Wait, error) 
 		return nil, err
 	}
 	// The helpers of this Migration are not all: a writer of an earlier Migration of the session serves until that Migration goes.
-	mounting, err := r.proxyClaimPods(ctx, m.Namespace, instances)
+	mounting, err := r.proxyClaimPods(ctx, m.Namespace, instances, starting)
 	if err != nil {
 		return nil, err
 	}

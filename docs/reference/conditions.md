@@ -315,7 +315,7 @@ A wait has no time limit.
 | `Emptying` | `TargetEmptied` | The empty Jobs run. |
 | `CloneRunning` | `CloneCompleted` | The send Job or the receive Job runs. The message gives the step of the helper. |
 | `IdentifierUnknown` | `CloneCompleted` | The receive Job succeeded, and its log does not give the system identifier of the copy. |
-| `RemovingHelpers` | `TargetStarted` | A pod has a volume of a target instance. The operator deletes only the helpers of this Migration. A pod of a different Migration goes when you delete that Migration. |
+| `RemovingHelpers` | `TargetStarted` | A pod has a volume of a target instance. The operator deletes only the helpers of this Migration. A pod of a different Migration goes when you delete that Migration. The operator examines the pods in the step `remove-helpers`, and again in the steps `patroni-state` and `start-target`. |
 | `TargetNotStopped`, `PatroniStateMissing`, `PatroniStateForeign`, `SameSystemIdentifier` | `TargetStarted` | The operator cannot write the Patroni state for the copied data. |
 | `Unfreezing`, `WaitingForLeader`, `WaitingForReplicas`, `IdentifierMismatch` | `TargetStarted` | The target is not healthy with the copied data. |
 | `RepoHostNotReady`, `UpgradingStanza` | `PostCopyDone` | The backup stanza does not accept the copied cluster. |

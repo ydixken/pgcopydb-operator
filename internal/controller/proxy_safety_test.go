@@ -128,6 +128,27 @@ var _ = Describe("Proxy mode on a managed platform, what a session must never do
 		return got
 	}
 
+	// holder is a pod that mounts a claim. With a StatefulSet as its controller it is the pod of an instance.
+	holder := func(name, claim string, labels map[string]string, statefulSet string) *corev1.Pod {
+		GinkgoHelper()
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: name, Labels: labels},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: workerContainer, Image: testProxyImage}},
+				Volumes: []corev1.Volume{{Name: "claim", VolumeSource: corev1.VolumeSource{
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claim}}}},
+			},
+		}
+		if statefulSet != "" {
+			pod.OwnerReferences = []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "StatefulSet", Name: statefulSet, UID: "5b0c6a2e-7f0d-4c8e-9a3b-0000000000aa", Controller: new(true),
+			}}
+		}
+		Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, pod, client.GracePeriodSeconds(0)) })
+		return pod
+	}
+
 	Describe("a target that runs the copied data", func() {
 		// starting takes a receiver with the real Percona connector into its start: the freeze is lifted,
 		// the stop is not. It returns the manifest of that receiver under another name.
@@ -390,43 +411,95 @@ var _ = Describe("Proxy mode on a managed platform, what a session must never do
 		Expect(once(r, own.Name).Status.Phase).To(Equal(v1beta1.PhaseCompleted))
 	})
 
-	It("does not start the target while a pod of another Migration mounts a claim of an instance", func() {
-		// The failed receiver of the session. Its writers serve until someone stops them.
-		old := approved("sf-old", v1beta1.ProxyRoleReceiver)
-		create(old)
-		fOld := newFakePlatform("PerconaPGCluster")
-		rOld := managedReconciler(fOld)
-		emptied(rOld, fOld, old.Name)
-		got := failed(rOld, old.Name, "-proxy-receive")
-		writer := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: "sf-old-proxy-write-db-a-x", Labels: proxyLabels(got, proxyRoleWriter, testProxyInstance)},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: workerContainer, Image: testProxyImage}},
-				Volumes: []corev1.Volume{{Name: "pgwal", VolumeSource: corev1.VolumeSource{
-					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: testProxyInstance + "-pgwal"}}}},
-			},
-		}
-		Expect(k8sClient.Create(ctx, writer)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, writer, client.GracePeriodSeconds(0)) })
+	DescribeTable("does not start the target while a pod of another Migration mounts a claim of an instance",
+		func(suffix, claim string) {
+			// The failed receiver of the session. Its writers serve until someone stops them.
+			old := approved("sf-old-"+suffix, v1beta1.ProxyRoleReceiver)
+			create(old)
+			fOld := newFakePlatform("PerconaPGCluster")
+			rOld := managedReconciler(fOld)
+			emptied(rOld, fOld, old.Name)
+			got := failed(rOld, old.Name, "-proxy-receive")
+			writer := holder(old.Name+"-proxy-write-db-a-x", claim, proxyLabels(got, proxyRoleWriter, testProxyInstance), "")
 
-		// The Migration that resumes, created before the failed one is deleted.
-		next := sibling("sf-new", old)
-		create(next)
+			// The Migration that resumes, created before the failed one is deleted.
+			next := sibling("sf-new-"+suffix, old)
+			create(next)
+			f := newFakePlatform("PerconaPGCluster")
+			r := managedReconciler(f)
+			copied(r, f, next.Name)
+			for range 8 {
+				got = once(r, next.Name)
+			}
+			Expect(strings.Join(f.calls, " ")).NotTo(Or(ContainSubstring("PrepareStart"), ContainSubstring("Start@")),
+				"the target was started while pod %s mounts claim %s read-write", writer.Name, claim)
+			Expect(got.Status.Proxy.Step).To(Equal(proxyStepRemoveHelpers))
+			c := expectCondition(got, conditionTargetStarted, metav1.ConditionFalse, reasonRemovingHelpers)
+			Expect(c.Message).To(ContainSubstring(writer.Name))
+
+			Expect(k8sClient.Delete(ctx, writer, client.GracePeriodSeconds(0))).To(Succeed())
+			until(r, next.Name, proxyStepWaitHealthy)
+			Expect(f.calls).To(ContainElement("Start@start-target"), "the run goes on when the pod is gone")
+		},
+		Entry("the WAL claim", "wal", testProxyInstance+"-pgwal"),
+		Entry("the data claim", "data", testProxyInstance+"-pgdata"),
+	)
+
+	DescribeTable("does not go on to the start when a pod takes a claim of an instance after the step remove-helpers",
+		func(name, step, claim string) {
+			m := approved(name, v1beta1.ProxyRoleReceiver)
+			create(m)
+			f := newFakePlatform("PerconaPGCluster")
+			r := managedReconciler(f)
+			copied(r, f, m.Name)
+			// The step is on the object, and its method did not run.
+			until(r, m.Name, step)
+			before := len(f.calls)
+
+			// The Job of a failed receiver makes its pod again, for example after a node drain.
+			writer := holder(name+"-x", claim, map[string]string{labelMigration: "sf-gone", labelProxyRole: proxyRoleWriter}, "")
+			var got *v1beta1.Migration
+			for range 6 {
+				got = once(r, m.Name)
+			}
+			Expect(f.calls[before:]).To(BeEmpty(), "the run went on to the start while pod %s mounts claim %s", writer.Name, claim)
+			Expect(got.Status.Proxy.Step).To(Equal(step))
+			c := expectCondition(got, conditionTargetStarted, metav1.ConditionFalse, reasonRemovingHelpers)
+			Expect(c.Message).To(ContainSubstring(writer.Name))
+
+			Expect(k8sClient.Delete(ctx, writer, client.GracePeriodSeconds(0))).To(Succeed())
+			until(r, m.Name, proxyStepWaitHealthy)
+			Expect(f.calls).To(ContainElement("Start@start-target"), "the run goes on when the pod is gone")
+		},
+		Entry("before the Patroni state, on the data claim", "sf-late-state", proxyStepPatroniState, testProxyInstance+"-pgdata"),
+		Entry("before the start, on the WAL claim", "sf-late-start", proxyStepStartTarget, "db-b-pgwal"),
+	)
+
+	It("takes the pod of an instance as a holder of its volumes before the start, and not in the step that starts it", func() {
+		m := approved("sf-own-pod", v1beta1.ProxyRoleReceiver)
+		create(m)
 		f := newFakePlatform("PerconaPGCluster")
 		r := managedReconciler(f)
-		copied(r, f, next.Name)
-		for range 8 {
-			got = once(r, next.Name)
+		copied(r, f, m.Name)
+		until(r, m.Name, proxyStepPatroniState)
+		database := func() *corev1.Pod {
+			return holder(testProxyInstance+"-0", testProxyInstance+"-pgdata", nil, testProxyInstance)
 		}
-		Expect(strings.Join(f.calls, " ")).NotTo(Or(ContainSubstring("PrepareStart"), ContainSubstring("Start@")),
-			"the target was started while pod %s mounts claim %s-pgwal read-write", writer.Name, testProxyInstance)
-		Expect(got.Status.Proxy.Step).To(Equal(proxyStepRemoveHelpers))
-		c := expectCondition(got, conditionTargetStarted, metav1.ConditionFalse, reasonRemovingHelpers)
-		Expect(c.Message).To(ContainSubstring(writer.Name))
 
-		Expect(k8sClient.Delete(ctx, writer, client.GracePeriodSeconds(0))).To(Succeed())
-		until(r, next.Name, proxyStepWaitHealthy)
-		Expect(f.calls).To(ContainElement("Start@start-target"), "the run goes on when the pod is gone")
+		pod := database()
+		var got *v1beta1.Migration
+		for range 4 {
+			got = once(r, m.Name)
+		}
+		Expect(strings.Join(f.calls, " ")).NotTo(ContainSubstring("PrepareStart"), "the target is not stopped: a database pod has a volume")
+		Expect(expectCondition(got, conditionTargetStarted, metav1.ConditionFalse, reasonRemovingHelpers).Message).To(ContainSubstring(pod.Name))
+		Expect(k8sClient.Delete(ctx, pod, client.GracePeriodSeconds(0))).To(Succeed())
+		until(r, m.Name, proxyStepStartTarget)
+
+		// The pass that lifted the stop lost its status write. The step runs again, and the database pods are there.
+		database()
+		until(r, m.Name, proxyStepWaitHealthy)
+		Expect(f.calls).To(ContainElement("Start@start-target"))
 	})
 
 	Describe("the release of what a session took", func() {
