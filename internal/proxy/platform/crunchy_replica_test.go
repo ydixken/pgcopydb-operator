@@ -46,7 +46,8 @@ const (
 	crunchyReplicaTestSet     = "StatefulSet"
 	crunchyReplicaTestB       = "db-b"
 	crunchyReplicaTestC       = "db-c"
-	crunchyReplicaTestOther   = "move-02" // the session of somebody else
+	crunchyReplicaTestOther   = "move-02"      // the session of somebody else
+	crunchyReplicaTestApp     = "dbname='app'" // the database app as psql gets it
 )
 
 // crunchyReplicaReplaySQL is the statement that compares the replay of a replica with a flush position.
@@ -145,7 +146,7 @@ func newCrunchyReplicaFixture(t *testing.T) *crunchyReplicaFixture {
 		if len(argv) != 9 || argv[0] != "psql" {
 			return nil, fmt.Errorf("%v is not the psql call of Deps.sql", argv)
 		}
-		database, statement := argv[6], argv[8]
+		database, statement := strings.TrimSuffix(strings.TrimPrefix(argv[6], "dbname='"), "'"), argv[8]
 		if out, ok := f.answers[pod][database+": "+statement]; ok {
 			return []byte(out + "\n"), nil
 		}
@@ -346,7 +347,7 @@ func TestCrunchyReplicaCheck(t *testing.T) {
 			databases = append(databases, call.Pod+" "+call.Argv[6])
 		}
 	}
-	if want := []string{"db-a-0 app", "db-a-0 postgres", "db-a-0 template1"}; !slices.Equal(databases, want) {
+	if want := []string{"db-a-0 dbname='app'", "db-a-0 dbname='postgres'", "db-a-0 dbname='template1'"}; !slices.Equal(databases, want) {
 		t.Errorf("the unlogged relations were read in %q, want %q", databases, want)
 	}
 }
@@ -430,6 +431,56 @@ func TestCrunchyReplicaCheckWaitsAndRefuses(t *testing.T) {
 		f.c.Exec = nil
 		if _, _, err := f.c.Check(ctx); !errors.Is(err, ErrNoExec) {
 			t.Errorf("Check without pod exec = %v, want ErrNoExec", err)
+		}
+	})
+
+	// statementError wants the error that the frame reports as a wait, for this database.
+	statementError := func(t *testing.T, f *crunchyReplicaFixture, database, cause string) {
+		t.Helper()
+		_, wait, err := f.c.Check(ctx)
+		failed, ok := errors.AsType[*StatementError](err)
+		if wait != nil || !ok || failed.Pod != crunchyReplicaTestPrimary || failed.Database != database || !strings.Contains(err.Error(), cause) {
+			t.Fatalf("Check = %+v, %v, want a StatementError for the database %s with %q", wait, err, database, cause)
+		}
+		if len(f.writes.patches) != 0 {
+			t.Errorf("Check wrote: %v", f.writes.patches)
+		}
+	}
+
+	t.Run("a statement that fails in one database", func(t *testing.T) {
+		f := newCrunchyReplicaFixture(t)
+		answer := f.exec.Answer
+		f.exec.Answer = func(pod, container string, argv []string) ([]byte, error) {
+			if argv[6] == crunchyReplicaTestApp {
+				return nil, errors.New(`psql: error: FATAL: permission denied for database "app"`)
+			}
+			return answer(pod, container, argv)
+		}
+		statementError(t, f, "app", "permission denied")
+	})
+
+	t.Run("a relation name with a line break", func(t *testing.T) {
+		f := newCrunchyReplicaFixture(t)
+		f.answers[crunchyReplicaTestPrimary]["postgres: "+crunchyReplicaSQLUnlogged] = "public|two\nlines|r"
+		statementError(t, f, "postgres", `"public|two"`)
+	})
+
+	// The name of a database comes from pg_database, where a role with CREATEDB writes it.
+	t.Run("a database name that is a connection string", func(t *testing.T) {
+		f := newCrunchyReplicaFixture(t)
+		const hostile = "host=198.51.100.7 port=5432 dbname=postgres"
+		f.answers[crunchyReplicaTestPrimary][crunchyReplicaSQLDatabases] = "app\n" + hostile + "\npostgres"
+		if _, wait, err := f.c.Check(ctx); wait != nil || err != nil {
+			t.Fatalf("Check = %+v, %v", wait, err)
+		}
+		var read []string
+		for _, call := range f.exec.Calls {
+			if call.Argv[8] == crunchyReplicaSQLUnlogged {
+				read = append(read, call.Argv[6])
+			}
+		}
+		if want := []string{crunchyReplicaTestApp, "dbname='" + hostile + "'", "dbname='postgres'"}; !slices.Equal(read, want) {
+			t.Errorf("psql got -d %q, want %q: a value that is not one quoted parameter is a connection string of somebody else", read, want)
 		}
 	})
 }
@@ -631,8 +682,9 @@ func TestCrunchyReplicaStopWaits(t *testing.T) {
 	t.Run("a position that is no position never reaches SQL", func(t *testing.T) {
 		f := frozen(t)
 		f.answers[crunchyReplicaTestPrimary][crunchyReplicaSQLCapture] = "0/12'; drop table x; --|750|750|1000"
-		if _, err := f.c.Stop(ctx); err == nil {
-			t.Fatal("Stop took a flush position that is no position")
+		_, err := f.c.Stop(ctx)
+		if failed, ok := errors.AsType[*StatementError](err); !ok || failed.Pod != crunchyReplicaTestPrimary || failed.Database != "postgres" {
+			t.Fatalf("Stop with a flush position that is no position = %v, want a StatementError of the primary", err)
 		}
 		untouched(t, f, 1)
 		if len(f.c.Facts) != 0 {

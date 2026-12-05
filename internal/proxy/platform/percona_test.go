@@ -690,7 +690,7 @@ func TestPerconaHealthy(t *testing.T) {
 	wait, err = healthy()
 	perconaWantDone(t, wait, err)
 	for _, call := range exec.Calls {
-		if call.Container != containerDatabase || !slices.Contains(call.Argv, "postgres") {
+		if call.Container != containerDatabase || !slices.Contains(call.Argv, "dbname='postgres'") {
 			t.Errorf("SQL call %+v, want the container database and the database postgres", call)
 		}
 	}

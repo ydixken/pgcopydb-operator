@@ -508,7 +508,7 @@ func TestSQL(t *testing.T) {
 		t.Fatalf("sql = %q, %v", rows, err)
 	}
 	want := platformtest.Call{Pod: testPod, Container: "database", Argv: []string{
-		"psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-d", "postgres", "-c", statement,
+		"psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-d", "dbname='postgres'", "-c", statement,
 	}}
 	if got := exec.Calls[0]; got.Pod != want.Pod || got.Container != want.Container || !slices.Equal(got.Argv, want.Argv) {
 		t.Errorf("call = %+v, want %+v", got, want)
@@ -519,9 +519,30 @@ func TestSQL(t *testing.T) {
 	if _, err := d.sql(ctx, testPod, "postgres", "select 2"); err == nil {
 		t.Error("a statement without an answer must fail")
 	}
-	if _, err := d.sql(ctx, "db-b-0", "app", statement); err == nil || exec.Calls[len(exec.Calls)-1].Pod != "db-b-0" ||
-		exec.Calls[len(exec.Calls)-1].Argv[6] != "app" {
+	// A failed statement is a StatementError, so the frame can report the pod, the database and the cause.
+	_, err = d.sql(ctx, "db-b-0", "app", statement)
+	failed, ok := errors.AsType[*StatementError](err)
+	if !ok || failed.Pod != "db-b-0" || failed.Database != "app" || failed.Statement != statement || failed.Err == nil ||
+		exec.Calls[len(exec.Calls)-1].Pod != "db-b-0" || exec.Calls[len(exec.Calls)-1].Argv[6] != crunchyReplicaTestApp {
 		t.Errorf("a pod without an answer must fail, and the call names that pod and database: %+v, %v", exec.Calls[len(exec.Calls)-1], err)
+	}
+	for _, part := range []string{"pod db-b-0", "database app", statement, failed.Err.Error()} {
+		if !strings.Contains(err.Error(), part) {
+			t.Errorf("the error %q lacks %q", err, part)
+		}
+	}
+	// psql reads a value of -d with "=" in it as a connection string, and a role with CREATEDB chooses the name of a database.
+	for name, want := range map[string]string{
+		"host=198.51.100.7 port=5432 dbname=postgres": `dbname='host=198.51.100.7 port=5432 dbname=postgres'`,
+		"postgresql://198.51.100.7/postgres":          `dbname='postgresql://198.51.100.7/postgres'`,
+		`it's a \ name`:                               `dbname='it\'s a \\ name'`,
+		`' host=198.51.100.7 x='`:                     `dbname='\' host=198.51.100.7 x=\''`,
+		"":                                            `dbname=''`,
+	} {
+		_, _ = d.sql(ctx, testPod, name, statement)
+		if got := exec.Calls[len(exec.Calls)-1].Argv[6]; got != want {
+			t.Errorf("the database %q went to psql as -d %s, want %s", name, got, want)
+		}
 	}
 	d.Exec = nil
 	if _, err := d.sql(ctx, testPod, "postgres", statement); !errors.Is(err, ErrNoExec) {

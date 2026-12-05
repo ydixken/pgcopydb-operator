@@ -82,10 +82,15 @@ func (c *crunchyReplica) Describe(ctx context.Context) (Info, error) {
 // crunchyReplicaPod names the one pod of an instance StatefulSet.
 func crunchyReplicaPod(sts *appsv1.StatefulSet) string { return sts.Name + "-0" }
 
-// crunchyReplicaAnswer returns the one row of an answer, or an error that names the statement.
+// crunchyReplicaUnknown is the error for an answer in a form that the connector does not know.
+func crunchyReplicaUnknown(pod, database, statement, answer string) error {
+	return &StatementError{Pod: pod, Database: database, Statement: statement, Err: fmt.Errorf("the answer %q has an unknown form", answer)}
+}
+
+// crunchyReplicaAnswer returns the one row of an answer of the database postgres, or an error that names the statement.
 func crunchyReplicaAnswer(pod, statement string, rows []string) (string, error) {
 	if len(rows) != 1 {
-		return "", fmt.Errorf("pod %s answered %d rows to %q, want one", pod, len(rows), statement)
+		return "", crunchyReplicaUnknown(pod, "postgres", statement, strings.Join(rows, "\n"))
 	}
 	return rows[0], nil
 }
@@ -132,7 +137,7 @@ func (c *crunchyReplica) roles(ctx context.Context, sets []appsv1.StatefulSet) (
 		case answer == "t":
 			replicas = append(replicas, &sets[i])
 		default:
-			return nil, nil, fmt.Errorf("pod %s answered %q to %q", pod, answer, crunchyReplicaSQLRecovery)
+			return nil, nil, crunchyReplicaUnknown(pod, "postgres", crunchyReplicaSQLRecovery, answer)
 		}
 	}
 	return primaries, replicas, nil
@@ -189,7 +194,7 @@ func (c *crunchyReplica) Check(ctx context.Context) ([]string, *Wait, error) {
 		for _, row := range rows {
 			fields := strings.SplitN(row, "|", 3)
 			if len(fields) != 3 {
-				return nil, nil, fmt.Errorf("pod %s answered %q to %q in database %s", primary, row, crunchyReplicaSQLUnlogged, database)
+				return nil, nil, crunchyReplicaUnknown(primary, database, crunchyReplicaSQLUnlogged, row)
 			}
 			unlogged = append(unlogged, database+"."+fields[0]+"."+fields[1])
 		}
@@ -375,12 +380,12 @@ func (c *crunchyReplica) capture(ctx context.Context, primary string) (string, *
 	}
 	fields := strings.Split(answer, "|")
 	if len(fields) != 4 || !crunchyReplicaLSN.MatchString(fields[0]) {
-		return "", nil, fmt.Errorf("pod %s answered %q to %q", primary, answer, crunchyReplicaSQLCapture)
+		return "", nil, crunchyReplicaUnknown(primary, "postgres", crunchyReplicaSQLCapture, answer)
 	}
 	flush, xmin, xmax := fields[0], fields[1], fields[2]
 	epoch, err := strconv.ParseInt(fields[3], 10, 64)
 	if err != nil {
-		return "", nil, fmt.Errorf("pod %s answered %q to %q: %w", primary, answer, crunchyReplicaSQLCapture, err)
+		return "", nil, crunchyReplicaUnknown(primary, "postgres", crunchyReplicaSQLCapture, answer)
 	}
 	if xmin != xmax {
 		delete(c.Facts, FactPrimaryFlushLSN)

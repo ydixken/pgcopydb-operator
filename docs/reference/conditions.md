@@ -304,6 +304,7 @@ A wait has no time limit.
 | `SessionBusy` | `Validated` | A different Migration with the same role and the same session id uses the cluster object. Only one Migration of a session uses a cluster object at a time. The run continues when that Migration fails, completes or is deleted. Of two Migrations that are in the step `validate`, the older one goes first. |
 | `ClusterNotInitialized` | `Validated` | The target has no system identifier in its status. |
 | `ExecUnavailable` | of the step | The step runs a command in a database pod, and the manager has no pod exec. |
+| `StatementFailed` | of the step | An SQL statement failed in a database pod, or its answer has a form that the operator does not know. The message gives the pod, the database, the statement and the error. |
 | `SourcePaused`, `StoppingSource` | `SourceStopped` | The source does not stop, or it is not fully stopped. |
 | `SourceNotRunning`, `NoReplica` | `Approved`, `SourceStopped` | A copy from a replica needs a primary that runs and a replica that streams. |
 | `SourceAlreadyPaused`, `FreezingSource` | `SourceStopped` | The operator of the source does not reconcile the cluster, or the freeze is not in effect. |

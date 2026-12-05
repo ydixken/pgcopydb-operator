@@ -160,6 +160,9 @@ The condition `SourceStopped` gives the reason and the cause.
   For a replica that is behind, the message gives the two positions.
 - `StoppingReplica`: the pod of the replica is not gone.
   The operator does not set a StatefulSet to zero replicas a second time.
+- `StatementFailed`: an SQL statement failed in a database pod.
+  The message gives the pod, the database, the statement and the error.
+  This reason can also be in the condition `Approved`.
 
 In the step `approve-downtime`, the condition `Approved` gives `SourceNotRunning` for a source with `spec.shutdown: true`, and `NoReplica` for a source without a replica.
 

@@ -89,7 +89,7 @@ func (s *proxyReplicaSource) replica() string { return s.name + "-b" }
 
 // answer is PostgreSQL in the two pods. It knows the statements by a part of their text.
 func (s *proxyReplicaSource) answer(pod, _ string, argv []string) ([]byte, error) {
-	statement, database := argv[len(argv)-1], argv[6]
+	statement, database := argv[len(argv)-1], strings.TrimSuffix(strings.TrimPrefix(argv[6], "dbname='"), "'")
 	if s.fail != "" && strings.Contains(statement, s.fail) {
 		return nil, errors.New("psql: the connection to the server was lost")
 	}
@@ -391,16 +391,20 @@ var _ = Describe("Proxy sender on crunchy-pgo with a replica as the source", fun
 		expectCondition(got, conditionApproved, metav1.ConditionFalse, platform.ReasonExecUnavailable)
 
 		r.PodExec = src.exec
+		// A statement that fails is a wait that names the pod, the database and the cause: it can fail in every pass.
 		src.fail = "relpersistence"
-		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(m)})
-		Expect(err).To(MatchError(ContainSubstring("the connection to the server was lost")))
-		Expect(proxyStep(ctx, m.Name)).To(Equal(proxyStepApproveDowntime), "the approvals are there, but the check did not pass")
+		res, got := pass(r, m.Name)
+		Expect(res.RequeueAfter).To(Equal(pollInterval))
+		c := expectCondition(got, conditionApproved, metav1.ConditionFalse, platform.ReasonStatementFailed)
+		Expect(c.Message).To(And(ContainSubstring("pod "+src.primary()+"-0"), ContainSubstring("database "+testDB),
+			ContainSubstring("the connection to the server was lost")))
+		Expect(got.Status.Proxy.Step).To(Equal(proxyStepApproveDowntime), "the approvals are there, but the check did not pass")
 		src.fail = ""
 
 		src.removePod(ctx, src.replica())
-		res, got := pass(r, m.Name)
+		res, got = pass(r, m.Name)
 		Expect(res.RequeueAfter).To(Equal(pollInterval))
-		c := expectCondition(got, conditionApproved, metav1.ConditionFalse, "NoReplica")
+		c = expectCondition(got, conditionApproved, metav1.ConditionFalse, "NoReplica")
 		Expect(c.Message).To(ContainSubstring("0 that answer as a replica"))
 		Expect(got.Status.Proxy.Step).To(Equal(proxyStepApproveDowntime))
 		src.untouched(ctx)
@@ -473,10 +477,12 @@ var _ = Describe("Proxy sender on crunchy-pgo with a replica as the source", fun
 		Expect(c.Message).To(And(ContainSubstring("0/11FFFF00"), ContainSubstring(proxyReplicaFlush)))
 		unscaled()
 
-		// A read that fails is an error of the pass. It scales nothing.
+		// A read that fails is a wait. It scales nothing.
 		src.fail = "pg_last_wal_replay_lsn"
-		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(m)})
-		Expect(err).To(MatchError(ContainSubstring("the connection to the server was lost")))
+		_, got = pass(r, m.Name)
+		c = expectCondition(got, conditionSourceStopped, metav1.ConditionFalse, platform.ReasonStatementFailed)
+		Expect(c.Message).To(And(ContainSubstring("pod "+src.replica()+"-0"), ContainSubstring("database postgres"),
+			ContainSubstring("the connection to the server was lost")))
 		unscaled()
 
 		src.fail, src.replay = "", "t|"+proxyReplicaFlush

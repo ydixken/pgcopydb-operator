@@ -250,17 +250,36 @@ func (d Deps) databasePods(ctx context.Context) ([]corev1.Pod, error) {
 	return list.Items, err
 }
 
-// sql runs one statement with psql in the database container of pod and
-// returns the rows, fields separated by "|". ErrNoExec without an Execer.
+// StatementError is a statement that a database pod did not run, or answered in a form that the connector
+// does not know. It can fail the same way in every pass, so the frame reports it as a wait.
+type StatementError struct {
+	Pod, Database, Statement string
+	Err                      error
+}
+
+func (e *StatementError) Error() string {
+	return fmt.Sprintf("pod %s, database %s: the statement %q failed: %v", e.Pod, e.Database, e.Statement, e.Err)
+}
+
+func (e *StatementError) Unwrap() error { return e.Err }
+
+// sqlDatabase writes a database name as the value of -d. psql takes a value with "=" as a connection
+// string, and a role with CREATEDB chooses the name. As a quoted parameter the name is a name and nothing else.
+func sqlDatabase(name string) string {
+	return "dbname='" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(name) + "'"
+}
+
+// sql runs one statement with psql in the database container of pod and returns the rows, fields
+// separated by "|". ErrNoExec without an Execer, and a StatementError when the command fails.
 func (d Deps) sql(ctx context.Context, pod, database, statement string) ([]string, error) {
 	if d.Exec == nil {
 		return nil, ErrNoExec
 	}
 	// An argument vector, never a shell: the statement reaches psql as one argument.
 	out, err := d.Exec.InContainer(ctx, d.Cluster.Namespace, pod, containerDatabase,
-		[]string{"psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-d", database, "-c", statement})
+		[]string{"psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-d", sqlDatabase(database), "-c", statement})
 	if err != nil {
-		return nil, err
+		return nil, &StatementError{Pod: pod, Database: database, Statement: statement, Err: err}
 	}
 	text := strings.TrimSpace(string(out))
 	if text == "" {

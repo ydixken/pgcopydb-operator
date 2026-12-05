@@ -64,6 +64,7 @@ const (
 const (
 	ReasonClaimedByOtherSession = "ClaimedByOtherSession"
 	ReasonExecUnavailable       = "ExecUnavailable"
+	ReasonStatementFailed       = "StatementFailed"
 	ReasonBackupRunning         = "BackupRunning"
 
 	ReasonPostgresVersionUnsupported = "PostgresVersionUnsupported"

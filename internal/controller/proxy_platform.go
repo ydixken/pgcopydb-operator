@@ -436,6 +436,10 @@ func proxyWaitFor(err error, step platformStep) *platform.Wait {
 		return &platform.Wait{Reason: platform.ReasonExecUnavailable, Message: fmt.Sprintf(
 			"step %s runs a command in a pod of the database cluster, and this manager has no pod exec", step.name)}
 	}
+	// A statement can fail in every pass. As a transient error it would never reach a condition.
+	if failed, ok := errors.AsType[*platform.StatementError](err); ok {
+		return &platform.Wait{Reason: platform.ReasonStatementFailed, Message: failed.Error()}
+	}
 	return nil
 }
 

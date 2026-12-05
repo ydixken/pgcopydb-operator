@@ -1512,6 +1512,9 @@ With `sourceInstance: replica`, `Approved` or `SourceStopped` gives these reason
 - `StoppingReplica`: the pod of the replica is not gone.
 
 `ExecUnavailable` in one of these conditions shows that the manager cannot run a command in a pod.
+`StatementFailed` shows that an SQL statement failed in a database pod, or that the operator does not know the form of its answer.
+The message gives the pod, the database, the statement and the error.
+A cause can be a database that does not accept connections, or a name with a line break.
 `InstanceNotFound` in the condition `CloneCompleted` shows that the operator did not find the stopped instance.
 For a copy of the primary, `status.startupInstance` then names no StatefulSet of the cluster.
 For a copy of a replica, no StatefulSet has the annotation `pgcopydb-operator.io/proxy-held` of the session.
