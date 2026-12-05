@@ -420,7 +420,7 @@ type fakeWriter struct {
 	noBeat     bool                           // the ready answer names no heartbeat interval, as an older version
 	mute       bool                           // no heartbeat between the answers
 	stop       chan struct{}                  // closed when the test ends
-	// checked is the progress that the writer reports in heartbeats before it answers a verify: chunks and bytes.
+	// checked is the progress that the writer reports in heartbeats before it answers its first verify: chunks and bytes.
 	checked [][2]uint64
 
 	// beats counts the heartbeats of the head: index 0 is the control connection, then the data connections.
@@ -597,7 +597,8 @@ func (w *fakeWriter) control(conn net.Conn, beat int64) {
 		// A heartbeat ahead of every answer. For a verify it tells how far the writer is.
 		progress := [][2]uint64{{}}
 		if req.Type == msgVerify && len(w.checked) > 0 {
-			progress = w.checked
+			// A later verification reports nothing, so it shows what the head kept of this one.
+			progress, w.checked = w.checked, nil
 		}
 		for _, p := range progress {
 			if err := wire.WriteMessage(conn, &wire.Envelope{Type: wire.TypeHeartbeat, Count: p[0], Bytes: p[1]}); err != nil {
@@ -1340,5 +1341,69 @@ func TestVerifyReportsTheSlowestWriter(t *testing.T) {
 	// After the verification the reports count the acknowledged chunks again.
 	if done, _ := e.lastProgress(); done.Step != msgDone || done.ChunksDone != 5 || done.BytesDone != 18 {
 		t.Errorf("last report %+v", done)
+	}
+}
+
+// A second verification in one attempt counts from zero, in the head and for
+// every writer: nothing that the first verification counted may show in it.
+func TestEveryVerificationCountsFromZero(t *testing.T) {
+	// Chunks of 4 bytes: 3 chunks in 12 bytes.
+	e := newEnv(t, 4, 12)
+	checked := func(w *fakeWriter) { w.checked = [][2]uint64{{3, 12}} }
+	w1 := e.newWriter(loopback, checked, func(w *fakeWriter) { w.verifyBad = [][]uint64{{1}} })
+	w2 := e.newWriter(loopback, checked)
+	run := e.start(e.config(w1, w2))
+
+	s, _ := e.begin(1)
+	for id := range uint64(3) {
+		s.frame(1, id)
+	}
+	s.send(&wire.Envelope{Type: msgSent, Count: 3})
+	s.until(msgReceived)
+	if _, verified := s.until(msgVerified); !slices.Equal(verified.Chunks, []uint64{1}) {
+		t.Fatalf("verified %+v, want the bad chunk 1", verified)
+	}
+	s.frame(1, 1)
+	s.send(&wire.Envelope{Type: msgSent, Count: 1})
+	s.until(msgReceived)
+	s.finish()
+	if err := e.result(run); err != nil {
+		t.Fatal(err)
+	}
+
+	// The verify reports of each verification, as chunks and bytes. The copy report of chunk 1 is between them.
+	var first, second [][2]uint64
+	which := &first
+	for last := ""; len(e.progress) > 0; {
+		p := <-e.progress
+		switch {
+		case p.Step == msgVerify:
+			*which = append(*which, [2]uint64{p.ChunksDone, p.BytesDone})
+		case last == msgVerify:
+			which = &second
+		}
+		last = p.Step
+	}
+	if !slices.Equal(first, [][2]uint64{{0, 0}, {3, 12}}) {
+		t.Errorf("the first verification reported %v, want zero and then the 3 chunks of both writers", first)
+	}
+	// The writers report nothing in the second verification, so only its first report comes.
+	if !slices.Equal(second, [][2]uint64{{0, 0}}) {
+		t.Errorf("the second verification reported %v, want one report of zero", second)
+	}
+}
+
+// The report of a writer heartbeat can come when its verification has ended.
+// It would show a count of zero in a later step, so the head drops it.
+func TestVerifyReportAfterTheVerificationIsDropped(t *testing.T) {
+	var got []string
+	h := &head{cfg: Config{Progress: func(p wire.Progress) { got = append(got, p.Step) }}}
+	h.setVerifying(true)
+	h.report(msgVerify)
+	h.setVerifying(false)
+	h.report(msgVerify)
+	h.report(msgAttest)
+	if want := []string{msgVerify, msgAttest}; !slices.Equal(got, want) {
+		t.Errorf("got the reports %v, want %v", got, want)
 	}
 }
