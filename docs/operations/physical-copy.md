@@ -221,6 +221,8 @@ The sender Migration and the receiver Migration get the phase `Completed` only a
   If that symbolic link is not there, create it before you start the target database.
 - A writer creates a directory of the target that does not exist with the mode `0700`.
   The mode of the data directory and the mode of the WAL directory of the source do not go to the target.
+  A directory of the target that exists keeps its mode.
+  PostgreSQL starts only if the mode of the data directory is `0700` or `0750`.
 - The operator does not compare the PostgreSQL versions of the two sides.
 - A writer sets only the permission bits of a file or of a directory.
   It does not copy the owner, the setuid bit, the setgid bit or the sticky bit.
