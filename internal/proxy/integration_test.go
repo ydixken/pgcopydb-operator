@@ -434,9 +434,11 @@ func (r *rig) dialLinks(topo topology) {
 
 func (r *rig) startHead() *task {
 	r.t.Helper()
+	// A copy, because a writer that starts again writes its address while the head reads the list.
+	writers := slices.Clone(r.writerAddrs)
 	return start(r.t, func(ctx context.Context) error {
 		return receive.Run(ctx, receive.Config{
-			Link: r.headLink, Keys: r.keys.receiver, Session: r.keys.id, Writers: r.writerAddrs,
+			Link: r.headLink, Keys: r.keys.receiver, Session: r.keys.id, Writers: writers,
 			Facts:    map[string]string{"side": "target"},
 			RetryFor: retryFor,
 			Progress: func(p wire.Progress) {
