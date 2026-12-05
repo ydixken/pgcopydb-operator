@@ -1536,11 +1536,14 @@ type ProxyStatus struct {
 
 	// +optional
 	BytesTotal int64 `json:"bytesTotal,omitempty"`
-	// bytesDone counts the bytes that every writer has acknowledged.
+	// bytesDone counts the bytes that every writer has acknowledged. In the step
+	// verify of a receiver, it counts the bytes that every writer verified, so it
+	// starts again from zero. The gauge pgcopydb_migration_clone_copied_bytes shows it.
 	// +optional
 	BytesDone int64 `json:"bytesDone,omitempty"`
 	// +optional
 	ChunksTotal int64 `json:"chunksTotal,omitempty"`
+	// chunksDone counts the chunks as bytesDone counts the bytes, also in the step verify.
 	// +optional
 	ChunksDone int64 `json:"chunksDone,omitempty"`
 	// +optional
