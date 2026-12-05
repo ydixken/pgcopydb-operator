@@ -169,7 +169,10 @@ otel:
 # two clusters, driven by Migration objects with spec.proxy. Off by default.
 proxy:
   # Sets PGCOPYDB_PROXY_MODE=enabled on the manager. While it is off, the
-  # manager refuses a Migration that has spec.proxy.
+  # manager refuses a Migration that has spec.proxy. With rbac.create it also
+  # adds a second ClusterRole (<fullname>-proxy) for the platforms crunchy-pgo
+  # and percona-pg: get and patch on their cluster objects, on StatefulSets
+  # and on Endpoints, and create on PerconaPGBackup.
   enabled: false
   # Image of the helper Jobs; it must contain /manager. An empty repository
   # or tag falls back to the manager's.
