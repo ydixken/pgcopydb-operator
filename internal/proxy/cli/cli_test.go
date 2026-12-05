@@ -70,6 +70,15 @@ func relayKeys(t *testing.T, id string) string {
 
 func TestMainUsage(t *testing.T) {
 	keys, dir := keygen(t, "usage"), t.TempDir()
+	// A usage error comes before anything is read: these command lines name keys that are not there.
+	const (
+		send     = "send --session usage --keys /nowhere --link-mode dial --link-address 127.0.0.1:1 "
+		write    = "write --session usage --keys /nowhere --listen 127.0.0.1:0 "
+		data     = "--pgdata-volume /nowhere --pgdata-directory pg17 "
+		noFlag   = "flag provided but not defined: -"
+		together = "--pgwal-volume and --pgwal-directory go together"
+		outside  = "is not a path inside the volume"
+	)
 	for name, tc := range map[string]struct {
 		args []string
 		want string
@@ -79,16 +88,56 @@ func TestMainUsage(t *testing.T) {
 		"unknown flag":       {argv("keygen --force"), "flag provided but not defined"},
 		"missing flag":       {argv("keygen --session a"), "--out is required"},
 		"stray argument":     {argv("keygen --session a --out %s again", dir), `unexpected argument "again"`},
-		"root without a dir": {argv("write --session usage --keys %s --listen 127.0.0.1:0 --root data", keys), "want NAME=DIR"},
 		"fact without value": {argv("receive --fact side"), "want K=V"},
-		"send without root": {
-			argv("send --session usage --keys %s --link-mode dial --link-address 127.0.0.1:1", keys), "--root is required",
+		// The flags of the list of named roots are gone.
+		"send with a root":  {argv(send + data + "--root pgdata=/nowhere"), noFlag + "root"},
+		"send with only":    {argv(send + data + "--only pgwal:*.history"), noFlag + "only"},
+		"send with hold":    {argv(send + data + "--hold pgdata:PG_VERSION"), noFlag + "hold"},
+		"write with a root": {argv(write + data + "--root pgdata=/nowhere"), noFlag + "root"},
+		"write with only":   {argv(write + data + "--only pgwal:*.history"), noFlag + "only"},
+		"write with hold":   {argv(write + data + "--hold pgdata:PG_VERSION"), noFlag + "hold"},
+
+		"send without the data volume":       {argv(send + "--pgdata-directory pg17"), "--pgdata-volume is required"},
+		"send without the data directory":    {argv(send + "--pgdata-volume /nowhere"), "--pgdata-directory is required"},
+		"write without the data volume":      {argv(write + "--pgdata-directory pg17"), "--pgdata-volume is required"},
+		"write without the data directory":   {argv(write + "--pgdata-volume /nowhere"), "--pgdata-directory is required"},
+		"send with the WAL volume alone":     {argv(send + data + "--pgwal-volume /nowhere"), together},
+		"send with the WAL directory alone":  {argv(send + data + "--pgwal-directory pg17_wal"), together},
+		"write with the WAL volume alone":    {argv(write + data + "--pgwal-volume /nowhere"), together},
+		"write with the WAL directory alone": {argv(write + data + "--pgwal-directory pg17_wal"), together},
+		"send with a data directory above the volume": {
+			argv(send + "--pgdata-volume /nowhere --pgdata-directory ../x"), `--pgdata-directory "../x" ` + outside,
 		},
+		"send with an absolute data directory": {
+			argv(send + "--pgdata-volume /nowhere --pgdata-directory /pg17"), `--pgdata-directory "/pg17" ` + outside,
+		},
+		"send with an empty data directory": {
+			argv(send+"--pgdata-volume /nowhere --pgdata-directory %s", ""), `--pgdata-directory "" ` + outside,
+		},
+		"send with a WAL directory above the volume": {
+			argv(send + data + "--pgwal-volume /nowhere --pgwal-directory a/../../x"), `--pgwal-directory "a/../../x" ` + outside,
+		},
+		"write with a data directory above the volume": {
+			argv(write + "--pgdata-volume /nowhere --pgdata-directory ../x"), `--pgdata-directory "../x" ` + outside,
+		},
+		"write with an absolute WAL directory": {
+			argv(write + data + "--pgwal-volume /nowhere --pgwal-directory /wal"), `--pgwal-directory "/wal" ` + outside,
+		},
+		"send with unknown WAL files": {argv(send + data + "--wal-files some"), `--wal-files "some" is neither required nor all`},
+		"send with an unknown state": {
+			argv(send + data + "--accept-state in-production"), `--accept-state "in-production" is neither shut-down nor shut-down-in-recovery`,
+		},
+		"send with the text of a state": {
+			argv(send+data+"--accept-state %s", "shut down"), `--accept-state "shut down" is neither`,
+		},
+		"write with WAL files":       {argv(write + data + "--wal-files all"), noFlag + "wal-files"},
+		"write with a state":         {argv(write + data + "--accept-state shut-down"), noFlag + "accept-state"},
+		"receive with a data volume": {argv("receive --pgdata-volume /nowhere"), noFlag + "pgdata-volume"},
 		"receive without writer": {
 			argv("receive --session usage --keys %s --link-mode dial --link-address 127.0.0.1:1", keys), "--writer is required",
 		},
 		"unknown link mode": {
-			argv("send --session usage --keys %s --link-mode sideways --link-address 127.0.0.1:1 --root data=%s", keys, dir),
+			argv("send --session usage --keys %s --link-mode sideways --link-address 127.0.0.1:1 --pgdata-volume %s --pgdata-directory pg17", keys, dir),
 			`--link-mode "sideways" is neither dial nor listen`,
 		},
 		"relay without a source of sessions": {argv("relay"), "--config or --admin-listen is required"},
@@ -113,9 +162,17 @@ func TestMainHelp(t *testing.T) {
 	if code := Main(argv("send --help"), io.Discard, &stderr); code != 0 {
 		t.Errorf("exit code %d, want 0", code)
 	}
-	for _, flagName := range []string{"-link-mode", "-chunk-size", "-hold"} {
+	for _, flagName := range []string{
+		"-link-mode", "-chunk-size", "-pgdata-volume", "-pgdata-directory", "-pgwal-volume", "-pgwal-directory",
+		"-wal-files", "-accept-state", "-exclude",
+	} {
 		if !strings.Contains(stderr.String(), flagName) {
 			t.Errorf("the help does not name %s: %s", flagName, &stderr)
+		}
+	}
+	for _, gone := range []string{"-root", "-only", "-hold"} {
+		if strings.Contains(stderr.String(), gone+" ") {
+			t.Errorf("the help still names %s: %s", gone, &stderr)
 		}
 	}
 }
@@ -137,16 +194,44 @@ func TestMainFailures(t *testing.T) {
 	}{
 		"keygen into a used directory": {argv("keygen --session %s --out %s", id, keys), "exists"},
 		"send without key material": {
-			argv("send --session a --keys %s --link-mode dial --link-address 127.0.0.1:1 --root data=%s", missing, missing), missing,
+			argv("send --session a --keys %s --link-mode dial --link-address 127.0.0.1:1 --pgdata-volume %s --pgdata-directory pg17", missing, missing),
+			missing,
 		},
-		"send without the root": {
-			argv("send --session %s --keys %s --link-mode dial --link-address 127.0.0.1:1 --root data=%s", id, keys, missing), missing,
+		"send without the data directory": {
+			argv("send --session %s --keys %s --link-mode dial --link-address 127.0.0.1:1 --pgdata-volume %s --pgdata-directory pg17", id, keys, missing),
+			"send: the data directory: lstat " + filepath.Join(missing, "pg17"),
+		},
+		// The message is the last line on stderr, and the operator copies it into the status.
+		"send from a database that runs or crashed": {
+			argv("send --session %s --keys %s --link-mode dial --link-address 127.0.0.1:1 --pgdata-volume %s --pgdata-directory pg14",
+				id, keys, dataVolume(t, "pg14-production.control")),
+			"manager proxy send: send: cluster state \"in production\" is not accepted: want \"shut down\" or \"shut down in recovery\"\n",
+		},
+		"send from a primary when only a standby is accepted": {
+			argv("send --session %s --keys %s --link-mode dial --link-address 127.0.0.1:1 --pgdata-volume %s --pgdata-directory pg14"+
+				" --accept-state shut-down-in-recovery", id, keys, dataVolume(t, "pg14-shutdown.control")),
+			"manager proxy send: send: cluster state \"shut down\" is not accepted: want \"shut down in recovery\"\n",
+		},
+		"send from a standby when only a primary is accepted": {
+			argv("send --session %s --keys %s --link-mode dial --link-address 127.0.0.1:1 --pgdata-volume %s --pgdata-directory pg14"+
+				" --accept-state shut-down", id, keys, dataVolume(t, "pg14-recovery.control")),
+			"manager proxy send: send: cluster state \"shut down in recovery\" is not accepted: want \"shut down\"\n",
+		},
+		"send without the REDO segment": {
+			argv("send --session %s --keys %s --link-mode dial --link-address 127.0.0.1:1 --pgdata-volume %s --pgdata-directory pg14"+
+				" --wal-files all", id, keys, dataVolume(t, "pg14-shutdown.control")),
+			"manager proxy send: send: the WAL directory holds no segment 000000010000000300000002: the REDO segment of the latest checkpoint is missing\n",
+		},
+		"send with an exclude of another root": {
+			argv("send --session %s --keys %s --link-mode dial --link-address 127.0.0.1:1 --pgdata-volume %s --pgdata-directory pg14"+
+				" --exclude data:lost+found", id, keys, dataVolume(t, "pg14-shutdown.control")),
+			`exclude "data:lost+found": want ROOT:PATTERN`,
 		},
 		"receive without key material": {
 			argv("receive --session a --keys %s --link-mode dial --link-address 127.0.0.1:1 --writer 127.0.0.1:1", missing), missing,
 		},
-		"write without the root": {
-			argv("write --session %s --keys %s --listen 127.0.0.1:0 --root data=%s", id, keys, missing), missing,
+		"write without the data volume": {
+			argv("write --session %s --keys %s --listen 127.0.0.1:0 --pgdata-volume %s --pgdata-directory pg17", id, keys, missing), missing,
 		},
 		"relay without its file":        {argv("relay --config %s", missing), missing},
 		"relay with a misspelled field": {argv("relay --config %s", typo), "journaldirectory"},
@@ -158,11 +243,33 @@ func TestMainFailures(t *testing.T) {
 			if code := Main(tc.args, io.Discard, &stderr); code != 1 {
 				t.Errorf("exit code %d, want 1", code)
 			}
-			if !strings.Contains(stderr.String(), tc.want) {
+			if !strings.Contains(stderr.String(), tc.want) || (strings.HasSuffix(tc.want, "\n") && stderr.String() != tc.want) {
 				t.Errorf("stderr %q, want %q in it", &stderr, tc.want)
 			}
 		})
 	}
+}
+
+// dataVolume makes a data volume with the data directory pg14, which holds a
+// control file of the reader package and an empty pg_wal.
+func dataVolume(t *testing.T, control string) string {
+	t.Helper()
+	volume := t.TempDir()
+	raw, err := os.ReadFile(filepath.Join("..", "pgcontrol", "testdata", control))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"global", "pg_wal"} {
+		if err := os.MkdirAll(filepath.Join(volume, "pg14", dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, content := range map[string][]byte{"PG_VERSION": []byte("14\n"), "global/pg_control": raw} {
+		if err := os.WriteFile(filepath.Join(volume, "pg14", filepath.FromSlash(name)), content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return volume
 }
 
 func TestInstall(t *testing.T) {
@@ -197,12 +304,19 @@ func TestInstall(t *testing.T) {
 }
 
 func TestProgressPrintsJSONLines(t *testing.T) {
+	const role = "sender"
 	var out bytes.Buffer
 	report := progress(&out)
-	report(wire.Progress{Role: "sender", Step: "send", Attempt: 1, ChunksTotal: 4, ChunksDone: 1, BytesTotal: 40, BytesDone: 10})
-	report(wire.Progress{Role: "sender", Step: "done", Attempt: 1, ChunksTotal: 4, ChunksDone: 4, BytesTotal: 40, BytesDone: 40})
+	report(wire.Progress{Role: role, Step: "send", Attempt: 1, ChunksTotal: 4, ChunksDone: 1, BytesTotal: 40, BytesDone: 10})
+	report(wire.Progress{Role: role, Step: "done", Attempt: 1, ChunksTotal: 4, ChunksDone: 4, BytesTotal: 40, BytesDone: 40})
+	// A line names the database only when its role knows it, and then the two fields come last.
+	report(wire.Progress{
+		Role: role, Step: "walk", ChunksTotal: 812, BytesTotal: 54198272000,
+		SystemIdentifier: "7715852956029782674", ClusterState: "shut down",
+	})
 	want := `{"role":"sender","step":"send","attempt":1,"chunksTotal":4,"chunksDone":1,"bytesTotal":40,"bytesDone":10}
 {"role":"sender","step":"done","attempt":1,"chunksTotal":4,"chunksDone":4,"bytesTotal":40,"bytesDone":40}
+{"role":"sender","step":"walk","attempt":0,"chunksTotal":812,"chunksDone":0,"bytesTotal":54198272000,"bytesDone":0,"systemIdentifier":"7715852956029782674","clusterState":"shut down"}
 `
 	if out.String() != want {
 		t.Errorf("got %q, want %q", &out, want)
