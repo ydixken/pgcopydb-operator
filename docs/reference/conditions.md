@@ -188,7 +188,7 @@ This table lists every reason that the controller sets, spelled exactly as it ap
 | `Failed` | `True` | `OwnershipFailed` | The ownership handover failed. The data is on the target. |
 | `Failed` | `True` | `PlatformUnsupported` | A proxy Migration names a platform that the operator cannot run. See the `Validated` reason. |
 | `Failed` | `True` | `TakeoverUnsupported` | A proxy Migration sets `spec.proxy.link.takeover`. See the `Validated` reason. |
-| `Failed` | `True` | `ProxyJobFailed` | The send Job, the receive Job or a writer Job of a proxy Migration failed. The message names the Job and contains its last log line. The operator does not start the Job again. |
+| `Failed` | `True` | `ProxyJobFailed` | The send Job, the receive Job or a writer Job of a proxy Migration failed. The message names the Job and contains its last log line or the failure message of the Job. The operator does not start the Job again. |
 
 Two of those terminal reasons need a recovery step rather than a new Migration.
 On `DrainIncomplete`, do not switch applications to the target.

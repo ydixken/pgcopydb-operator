@@ -21,7 +21,7 @@ The names of the three Migrations are those of the [examples](../examples.md).
 
 ## Install
 
-A copy needs three installs of the operator.
+A copy needs these three functions of the operator.
 One install can have more than one of these functions:
 
 - The install in the source cluster runs the sender.
@@ -112,7 +112,7 @@ Each of the three installs gets one part of it.
     ```
 
     The session id is a DNS label of 32 characters or less.
-    If a file of the directory `keys` exists already, the command fails.
+    If one of the files that the command writes exists already, the command fails.
     In the manager image, the same command is `/manager proxy keygen`.
 
 2. Check the result.
@@ -336,7 +336,8 @@ The send Job waits for a new receiver.
     kubectl apply -f docs/examples/13-proxy-receiver.yaml
     ```
 
-A Job that waited for more than 24 hours also fails.
+A Job also fails when an attempt fails later than 24 hours after the start of the Job.
+A Job that waits at the relay for its peer has no time limit.
 In that case, create the Migration of that side again in the same way.
 
 ## Abort a copy

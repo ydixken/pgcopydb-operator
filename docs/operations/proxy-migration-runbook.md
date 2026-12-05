@@ -50,6 +50,7 @@ Do these checks some days before the date.
     ```
 
     The command prints `enabled`.
+    Do this check in each of the three clusters, with the namespace and the Deployment name of that install.
 
 2. Check that the source database and the target database have the same PostgreSQL major version.
    Check that they have the same CPU architecture.
@@ -79,6 +80,15 @@ Do these checks some days before the date.
 
 7. Decide the time of the downtime together with the persons who must accept that time.
    The two databases stay stopped during the full copy.
+
+8. Find out if the namespace of the source or of the target has a memory quota.
+
+    ```sh
+    kubectl -n billing get resourcequotas
+    ```
+
+    If it has one, set `spec.runner.resources.requests.memory` in the Migration of that side.
+    Such a quota refuses a helper pod that requests no memory.
 
 > [!warning]
 > Request the session Secrets shortly before the date.

@@ -166,6 +166,9 @@ The sender Migration and the receiver Migration get the phase `Completed` only a
 - The operator does not empty the target volumes.
   A writer refuses a volume that contains a file of the copy.
 - The operator does not compare the PostgreSQL versions of the two sides.
+- A writer sets only the permission bits of a file or of a directory.
+  It does not copy the owner, the setuid bit, the setgid bit or the sticky bit.
+  The files on the target belong to the uid of `spec.proxy.runAsUser`.
 - A symbolic link in a source volume stops the sender, unless a `manual.exclude` pattern excludes it.
   This applies to a symbolic link to a tablespace and to a symbolic link to a WAL directory.
 - A failed Job does not start again.

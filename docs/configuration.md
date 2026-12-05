@@ -808,6 +808,10 @@ The helper pods run as `runAsUser`, with these settings:
 - no capabilities
 - no ServiceAccount token
 
+The helper pods also get `spec.runner.resources`, `spec.runner.nodeSelector` and `spec.runner.tolerations`.
+If the namespace has a memory quota, set `spec.runner.resources.requests.memory`.
+Such a quota refuses a pod that requests no memory.
+
 Only the pods of the writer Jobs set an `fsGroup`, so the kubelet does not change the owner of a file on a source volume.
 The names of the Jobs and of the Services must be 63 characters or less.
 Thus, keep the Migration name and the instance names short.
@@ -815,7 +819,10 @@ Thus, keep the Migration name and the instance names short.
 A sender or a receiver is `Validating` until its objects exist, and it is `Cloning` while its Job runs.
 It is `Completed` when the send Job or the receive Job succeeds.
 The operator then deletes the writer Jobs and their Services, and this frees the target volumes.
-A sender or a receiver is `Failed` when one of its Jobs fails, with the reason `ProxyJobFailed` and the last log line of that Job.
+A sender or a receiver is `Failed` when one of its Jobs fails, with the reason `ProxyJobFailed`.
+The message names the Job.
+For the send Job and the receive Job, it contains the last log line, if the manager can read the log.
+In all other cases, it contains the failure message of the Job.
 The operator does not start a failed Job again.
 The operator does not read `spec.suspend` on a proxy Migration.
 
