@@ -18,15 +18,52 @@ package cli
 
 import (
 	"context"
-	"errors"
+	"encoding/json"
 	"flag"
 	"io"
+
+	"github.com/ydixken/pgcopydb-operator/internal/proxy/empty"
 )
 
 // cli.go lists the other subcommands in its map. This one adds itself.
 func init() { commands["empty"] = runEmpty }
 
 // runEmpty is `manager proxy empty`: it empties the volumes of one target instance before the copy.
-func runEmpty(context.Context, *flag.FlagSet, []string, io.Writer) error {
-	return errors.New("not implemented")
+func runEmpty(_ context.Context, fs *flag.FlagSet, args []string, stdout io.Writer) error {
+	id := fs.String("session", "", "session id: a second run of the same session deletes nothing")
+	vf := registerVolumes(fs)
+	link := fs.String("expect-wal-link", "", "what pg_wal in the data directory must point to")
+	identifier := fs.String("expect-identifier", "", "the system identifier that global/pg_control must hold when it exists")
+	keep := list(fs, "keep", "GLOB, a direct child of the data directory that stays")
+	clearList := list(fs, "clear", "VOLUME:PATH, a file that goes. VOLUME is pgdata or pgwal, and PATH is relative to its mount")
+	if err := parse(fs, args, "session", "pgdata-volume", "pgdata-directory", "pgwal-volume", "pgwal-directory",
+		"expect-wal-link", "expect-identifier"); err != nil {
+		return err
+	}
+	if err := vf.check(); err != nil {
+		return err
+	}
+	cfg := empty.Config{
+		Session:      *id,
+		PGDataVolume: *vf.dataVolume, PGDataDirectory: *vf.dataDirectory,
+		PGWALVolume: *vf.walVolume, PGWALDirectory: *vf.walDirectory,
+		WALLink: *link, SystemIdentifier: *identifier,
+		Keep: *keep, Clear: *clearList,
+	}
+	// Before anything is read: a list that is wrong must not empty a volume by half.
+	if err := cfg.Validate(); err != nil {
+		return usageError{err}
+	}
+	emptied, err := empty.Run(cfg)
+	if err != nil {
+		return err
+	}
+	step := "skipped"
+	if emptied {
+		step = "emptied"
+	}
+	return json.NewEncoder(stdout).Encode(struct {
+		Role string `json:"role"`
+		Step string `json:"step"`
+	}{"empty", step})
 }
