@@ -73,6 +73,10 @@ One install can have more than one of these functions:
     - `relay.service.annotations`
     - `relay.service.loadBalancerSourceRanges`
 
+    The helper Jobs send a heartbeat on each connection through the relay every 15 seconds.
+    The idle timeout of the load balancer of this Service must be three times this interval or more.
+    If that idle timeout is less than 45 seconds, increase it to 45 seconds or more with `relay.service.annotations`.
+
 4. Install the operator in the source cluster and in the target cluster.
 
     ```sh
@@ -271,6 +275,9 @@ On the platform `manual`, a receiver has these steps:
 - `attest`
 - `commit`
 - `done`
+
+In the step `verify`, `bytesDone` and `chunksDone` of a receiver show the bytes and the chunks that every writer verified.
+So these two fields start again from zero in this step, and they increase during the verification.
 
 On the platforms `crunchy-pgo` and `percona-pg`, the step is a step of the run, and the helper steps are in the message of `CloneCompleted`.
 [The steps of the proxy platforms](../reference/conditions.md#the-steps-of-the-proxy-platforms) lists the steps of a run.
@@ -496,6 +503,8 @@ The items below apply to an upgrade that does not change the form of `spec.proxy
   Each copy resumes when the relay is ready again.
 - The chart keeps the admin token across an upgrade.
 - A running helper Job keeps the image that it used at its start.
+  The helper Jobs of one copy must have the same version.
+  If they do not, a Job fails with a message that contains `so it has another version`.
 - The PodDisruptionBudget of the relay permits no eviction.
   So a node drain waits until you delete the relay pod yourself.
 

@@ -3060,14 +3060,18 @@ spec:
                 description: proxy reports a run with clone.mode proxy.
                 properties:
                   bytesDone:
-                    description: bytesDone counts the bytes that every writer has
-                      acknowledged.
+                    description: |-
+                      bytesDone counts the bytes that every writer has acknowledged. In the step
+                      verify of a receiver, it counts the bytes that every writer verified, so it
+                      starts again from zero. The gauge pgcopydb_migration_clone_copied_bytes shows it.
                     format: int64
                     type: integer
                   bytesTotal:
                     format: int64
                     type: integer
                   chunksDone:
+                    description: chunksDone counts the chunks as bytesDone counts
+                      the bytes, also in the step verify.
                     format: int64
                     type: integer
                   chunksTotal:
@@ -6599,14 +6603,18 @@ spec:
                 description: proxy reports a run with clone.mode proxy.
                 properties:
                   bytesDone:
-                    description: bytesDone counts the bytes that every writer has
-                      acknowledged.
+                    description: |-
+                      bytesDone counts the bytes that every writer has acknowledged. In the step
+                      verify of a receiver, it counts the bytes that every writer verified, so it
+                      starts again from zero. The gauge pgcopydb_migration_clone_copied_bytes shows it.
                     format: int64
                     type: integer
                   bytesTotal:
                     format: int64
                     type: integer
                   chunksDone:
+                    description: chunksDone counts the chunks as bytesDone counts
+                      the bytes, also in the step verify.
                     format: int64
                     type: integer
                   chunksTotal:

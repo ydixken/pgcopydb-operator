@@ -715,9 +715,9 @@ _Appears in:_
 | `facts` _object (keys:string, values:string)_ | facts are what this side found about its database and its cluster object. |  | Optional: \{\} <br /> |
 | `gates` _[ProxyGate](#proxygate) array_ | gates lists the approvals the run waits for. |  | Optional: \{\} <br /> |
 | `bytesTotal` _integer_ |  |  | Optional: \{\} <br /> |
-| `bytesDone` _integer_ | bytesDone counts the bytes that every writer has acknowledged. |  | Optional: \{\} <br /> |
+| `bytesDone` _integer_ | bytesDone counts the bytes that every writer has acknowledged. In the step<br />verify of a receiver, it counts the bytes that every writer verified, so it<br />starts again from zero. The gauge pgcopydb_migration_clone_copied_bytes shows it. |  | Optional: \{\} <br /> |
 | `chunksTotal` _integer_ |  |  | Optional: \{\} <br /> |
-| `chunksDone` _integer_ |  |  | Optional: \{\} <br /> |
+| `chunksDone` _integer_ | chunksDone counts the chunks as bytesDone counts the bytes, also in the step verify. |  | Optional: \{\} <br /> |
 | `filesTotal` _integer_ |  |  | Optional: \{\} <br /> |
 | `filesDone` _integer_ |  |  | Optional: \{\} <br /> |
 | `writers` _[ProxyWriterStatus](#proxywriterstatus) array_ | writers holds one entry per target instance of a receiver. |  | Optional: \{\} <br /> |

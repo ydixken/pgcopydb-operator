@@ -69,6 +69,8 @@ When the pod is already gone, the condition carries only the Job message.
 | [Phase `Failed` with reason `PlatformUnsupported`](#phase-failed-with-reason-platformunsupported) | Proxy mode |
 | [Phase `Failed` with reason `TakeoverUnsupported`](#phase-failed-with-reason-takeoverunsupported) | Proxy mode |
 | [A proxy Migration stays in `Cloning` and `bytesDone` does not increase](#a-proxy-copy-waits-for-its-peer) | Proxy mode |
+| [The attempt number of a proxy Job increases during the step `verify`](#the-attempt-number-increases-during-the-step-verify) | Proxy mode |
+| [A proxy Job fails with `names no heartbeat interval`](#the-attempt-number-increases-during-the-step-verify) | Proxy mode |
 | [A sender is `Failed` and the message starts with `send:`](#the-sender-refuses-the-source) | Proxy mode |
 | [A receiver is `Failed` and the message contains `write:`](#a-writer-refuses-the-target) | Proxy mode |
 | [`Approved` is `False` with a reason that ends with `ApprovalRequired`](#a-proxy-migration-waits-for-an-approval) | Proxy mode |
@@ -1271,6 +1273,14 @@ The relay Migration shows `PeersConnected` with the status `False` and the reaso
 The relay pairs a channel only when the two sides are present with the same session and the same relay key.
 The Jobs connect again for 24 hours, and then they fail.
 
+A side that waits for its peer sends no heartbeat, because the relay did not pair its connections.
+A load balancer between that side and the relay closes these connections after its idle timeout.
+A Job with `link.mode: dial` then connects again, and `attempt` in its progress lines increases.
+The send Job writes a line with the step `connect` for each attempt.
+The receive Job writes no line while it waits, and its first line can show an `attempt` larger than 1.
+This increase is not a fault of the copy.
+For a verification that starts again and again, see [The attempt number increases during the step `verify`](#the-attempt-number-increases-during-the-step-verify).
+
 Compare the state of the copy with these points:
 
 - The three Migrations exist, and `spec.proxy.session.id` is the same on each.
@@ -1298,6 +1308,62 @@ The log of the Job shows each attempt:
 kubectl logs job/<name>-proxy-send --tail=5
 kubectl logs job/<name>-proxy-receive --tail=5
 ```
+
+### The attempt number increases during the step `verify`
+
+A sender and a receiver stay in `Cloning`, `status.proxy.step` is `verify`, and the copy does not complete.
+In the progress lines of the send Job and of the receive Job, `attempt` increases again and again.
+The time between two attempts is approximately the idle timeout of a load balancer between a Job and the relay.
+
+```sh
+kubectl logs job/<name>-proxy-receive --tail=5
+```
+
+`attempt` also increases while a side with `link.mode: dial` waits for its peer behind a load balancer.
+In that case, the progress lines of the send Job have the step `connect`, and the receive Job writes no progress line.
+The copy has no fault.
+See [A proxy copy waits for its peer](#a-proxy-copy-waits-for-its-peer).
+
+A load balancer closes a connection when no byte goes through it for its idle timeout.
+While the writers verify the copy, the sender and the receiver have no data to send.
+Operators up to v0.31.0-rc.2 sent nothing in that time, so the load balancer closed the connections.
+The Jobs then connected again, and the writers started the verification again from the first chunk.
+A verification that took longer than the idle timeout did not complete.
+
+Later versions send heartbeats.
+A heartbeat is a small message that contains no data of the copy.
+The send Job and the receive Job send one heartbeat on each connection every 15 seconds, in the two directions.
+The writer Jobs and the receive Job do the same on the connections between them.
+
+Do these steps:
+
+1. Read [Upgrade and restart during a copy](operations/proxy-operator-runbook.md#upgrade-and-restart-during-a-copy).
+2. Upgrade the operator in the source cluster and in the target cluster to a version after v0.31.0-rc.2.
+3. Create the Migrations of the copy again.
+
+The heartbeat interval must be one third of the smallest idle timeout on the path, or less.
+The path contains each load balancer and each proxy between a Job and the relay, and between the receive Job and a writer Job.
+In the step `copy`, a Job sends a heartbeat only between two chunks.
+A slow writer can hold a chunk, so the time between two bytes can be longer than the heartbeat interval.
+With the default interval of 15 seconds, each idle timeout must be 45 seconds or more.
+
+If an idle timeout is less than 45 seconds, increase that idle timeout to 45 seconds or more.
+The chart value `relay.service.annotations` sets the annotations of the relay Service.
+The name of the annotation for the idle timeout depends on your cloud provider.
+For a side with `link.mode: listen`, `spec.proxy.link.service.annotations` sets the annotations of the Service `<name>-proxy`.
+
+`manager proxy send` and `manager proxy receive` have the flag `--heartbeat-interval`, with the default `15s`.
+If you start these commands yourself and you cannot increase an idle timeout, set this flag to one third of that idle timeout, or less.
+The writer Jobs use the interval of the receive Job.
+The operator does not set this flag, and the API has no field for it.
+
+A Job that gets no byte from its peer for 45 seconds ends its attempt and connects again.
+So `attempt` also increases when a peer stops without a closed connection.
+
+The Jobs of one copy must have the same version.
+If the peer of a Job sends no heartbeats, that Job fails.
+Its message contains `names no heartbeat interval, so it has another version`.
+Upgrade the operator on the side with the older version, and create the Migrations of the copy again.
 
 ### The sender refuses the source
 

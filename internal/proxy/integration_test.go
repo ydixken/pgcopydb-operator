@@ -69,6 +69,7 @@ const (
 	modeDial   = "dial"
 	stepSend   = "send"
 	stepVerify = "verify"
+	stepDone   = "done"
 
 	recordDir = ".pgcopydb-proxy"
 	bigFile   = "base/16384/big"
@@ -452,6 +453,10 @@ type rig struct {
 	senderLink, headLink link.Link
 	headEvents           *events
 	headHook             func(wire.Progress) // runs inside the head, before it goes on
+	// pace is how long every writer waits before it verifies a chunk, in nanoseconds.
+	pace atomic.Int64
+	// heartbeat is the interval of the sender and of the head. 0 is the default, which no test lives to see.
+	heartbeat time.Duration
 }
 
 // newRig makes a source with a WAL volume and starts the writers. Every second
@@ -492,6 +497,7 @@ func (r *rig) startWriter(i int) {
 		Listen: r.writerAddrs[i], Keys: r.keys.writer, Session: r.keys.id,
 		PGDataVolume: r.targets[i].dataVolume, PGDataDirectory: r.targets[i].dataDirectory,
 		PGWALVolume: r.targets[i].walVolume, PGWALDirectory: r.targets[i].walDirectory,
+		VerifyPace: func() { time.Sleep(time.Duration(r.pace.Load())) },
 	})
 	if err != nil {
 		r.t.Fatal(err)
@@ -560,7 +566,7 @@ func (r *rig) startHead() *task {
 		return receive.Run(ctx, receive.Config{
 			Link: r.headLink, Keys: r.keys.receiver, Session: r.keys.id, Writers: writers,
 			Facts:    map[string]string{"side": "target"},
-			RetryFor: retryFor,
+			RetryFor: retryFor, Heartbeat: r.heartbeat,
 			Progress: func(p wire.Progress) {
 				if r.headHook != nil {
 					r.headHook(p)
@@ -578,7 +584,8 @@ func (r *rig) senderConfig(l link.Link) send.Config {
 		PGDataVolume: r.src.dataVolume, PGDataDirectory: r.src.dataDirectory,
 		PGWALVolume: r.src.walVolume, PGWALDirectory: r.src.walDirectory,
 		AllWAL: r.allWAL, ChunkSize: chunkSize,
-		Facts: map[string]string{"side": "source"},
+		Facts:     map[string]string{"side": "source"},
+		Heartbeat: r.heartbeat,
 	}
 }
 
@@ -899,9 +906,10 @@ func TestChangedFileIsSentAgain(t *testing.T) {
 	sender := r.startSender(r.senderLink, senderEvents.add)
 	r.finish(sender, r.startHead())
 
+	// A verification starts with a report of no verified chunk. More reports can follow it.
 	verifies := 0
 	for _, p := range r.headEvents.list() {
-		if p.Step == stepVerify {
+		if p.Step == stepVerify && p.ChunksDone == 0 {
 			verifies++
 		}
 	}
@@ -927,7 +935,7 @@ func TestHeldFilesArriveAtCommit(t *testing.T) {
 	checks := 0
 	// Every report but the last comes before the head asks for the commit.
 	r.headHook = func(p wire.Progress) {
-		if p.Step == "done" {
+		if p.Step == stepDone {
 			return
 		}
 		checks++
@@ -1145,7 +1153,8 @@ func TestCLI(t *testing.T) {
 		options string // of send, between the volumes and the chunk size
 	}{
 		"the WAL that a start needs, from a WAL volume": {true, []bool{true, false}, " --accept-state shut-down" + excludes},
-		"the whole WAL directory, from pg_wal":          {false, []bool{true}, " --wal-files all" + excludes},
+		// The operator does not set the heartbeat interval. An owner who runs a helper by hand can.
+		"the whole WAL directory, from pg_wal": {false, []bool{true}, " --wal-files all" + excludes + " --heartbeat-interval 200ms"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			src := newSource(t, tc.source)
@@ -1182,7 +1191,7 @@ func TestCLI(t *testing.T) {
 					append([]string{keysDir, addr}, values...)...)
 				receive, addrs = receive+" --writer %s", append(addrs, addr)
 			}
-			head := run(receive+" --fact side=target --retry-for 2m", addrs...)
+			head := run(receive+" --fact side=target --retry-for 2m --heartbeat-interval 200ms", addrs...)
 			flags, values := volumes(src)
 			sender := run("send --session cli --keys %s --link-mode dial --link-address %s --channels 2"+flags+tc.options+
 				" --chunk-size 32768 --retry-for 2m", append([]string{keysDir, relayAddr}, values...)...)
@@ -1195,7 +1204,7 @@ func TestCLI(t *testing.T) {
 				if err := errors.Join(json.Unmarshal(lines[0], &first), json.Unmarshal(lines[len(lines)-1], &last)); err != nil {
 					t.Fatalf("%s: progress lines %q and %q: %v", name, lines[0], lines[len(lines)-1], err)
 				}
-				if last.Step != "done" || last.ChunksTotal == 0 || last.ChunksDone != last.ChunksTotal || last.BytesDone != last.BytesTotal {
+				if last.Step != stepDone || last.ChunksTotal == 0 || last.ChunksDone != last.ChunksTotal || last.BytesDone != last.BytesTotal {
 					t.Errorf("%s: last progress line is %+v, want a finished copy", name, last)
 				}
 				// The operator copies these two fields of a line into the status of the Migration.

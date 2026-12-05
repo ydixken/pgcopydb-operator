@@ -130,9 +130,18 @@ func TestMainUsage(t *testing.T) {
 		"send with the text of a state": {
 			argv(send+data+"--accept-state %s", "shut down"), `--accept-state "shut down" is neither`,
 		},
-		"write with WAL files":       {argv(write + data + "--wal-files all"), noFlag + "wal-files"},
-		"write with a state":         {argv(write + data + "--accept-state shut-down"), noFlag + "accept-state"},
-		"receive with a data volume": {argv("receive --pgdata-volume /nowhere"), noFlag + "pgdata-volume"},
+		"send with a heartbeat interval of zero": {
+			argv(send + data + "--heartbeat-interval 0"), "--heartbeat-interval 0s is below 1ms",
+		},
+		"receive with a negative heartbeat interval": {
+			argv("receive --session usage --keys /nowhere --link-mode dial --link-address 127.0.0.1:1 --writer 127.0.0.1:1 --heartbeat-interval -1s"),
+			"--heartbeat-interval -1s is below 1ms",
+		},
+		// A writer takes the interval of the head.
+		"write with a heartbeat interval": {argv(write + data + "--heartbeat-interval 5s"), noFlag + "heartbeat-interval"},
+		"write with WAL files":            {argv(write + data + "--wal-files all"), noFlag + "wal-files"},
+		"write with a state":              {argv(write + data + "--accept-state shut-down"), noFlag + "accept-state"},
+		"receive with a data volume":      {argv("receive --pgdata-volume /nowhere"), noFlag + "pgdata-volume"},
 		"receive without writer": {
 			argv("receive --session usage --keys %s --link-mode dial --link-address 127.0.0.1:1", keys), "--writer is required",
 		},
@@ -188,6 +197,8 @@ func TestMainFailures(t *testing.T) {
 	}
 	// A relay that holds the material of a peer could read the copy.
 	peerKeys := relayConfig(t, "127.0.0.1:0", id, filepath.Join(keys, "sender"))
+	// Nothing listens here, so the one attempt of a receive ends at its first connection.
+	closed := freeAddr(t)
 	for name, tc := range map[string]struct {
 		args []string
 		want string
@@ -229,6 +240,10 @@ func TestMainFailures(t *testing.T) {
 		},
 		"receive without key material": {
 			argv("receive --session a --keys %s --link-mode dial --link-address 127.0.0.1:1 --writer 127.0.0.1:1", missing), missing,
+		},
+		"receive without a peer on the link": {
+			argv("receive --session %s --keys %s --link-mode dial --link-address %s --writer 127.0.0.1:1 --heartbeat-interval 2s", id, keys, closed),
+			"manager proxy receive: dial tcp " + closed,
 		},
 		"write without the data volume": {
 			argv("write --session %s --keys %s --listen 127.0.0.1:0 --pgdata-volume %s --pgdata-directory pg17", id, keys, missing), missing,

@@ -17,6 +17,7 @@ limitations under the License.
 package send
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -32,6 +33,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -47,6 +49,8 @@ const (
 	// The identifier of the control file samples, which the fixture uses too.
 	testSystem = "7715852956029782674"
 	roleSender = "sender"
+	// headBeat is the heartbeat interval that the fake head names, in milliseconds.
+	headBeat = 15000
 )
 
 // fakeLink reaches the fake head over loopback. The channel number travels as
@@ -94,9 +98,12 @@ type fixture struct {
 
 	ln     net.Listener
 	tls    *tls.Config
-	ctrl   chan *tls.Conn // one per attempt of the sender
-	frames chan frame     // every frame of every data channel
-	wg     sync.WaitGroup
+	ctrl   chan *tls.Conn  // one per attempt of the sender
+	frames chan frame      // every frame of every data channel
+	beats  [4]atomic.Int64 // heartbeats of the sender, by channel
+	// muteData stops the answers of the head to the heartbeats on the data channels.
+	muteData atomic.Bool
+	wg       sync.WaitGroup
 
 	mu       sync.Mutex
 	conns    []net.Conn
@@ -192,10 +199,22 @@ func (f *fixture) serve(raw net.Conn) {
 		f.ctrl <- conn
 		return
 	}
+	// A heartbeat of the head comes back on every data channel, and the sender must take it.
+	if err := wire.WriteAck(conn, wire.HeartbeatID, wire.AckOK); err != nil {
+		return
+	}
 	for {
 		id, data, sum, err := wire.ReadChunk(conn, nil)
 		if err != nil {
 			return
+		}
+		if id == wire.HeartbeatID {
+			// The answer goes out before the count, so a test that saw the count knows the answer is on its way.
+			if !f.muteData.Load() && wire.WriteAck(conn, wire.HeartbeatID, wire.AckOK) != nil {
+				return
+			}
+			f.beats[channel].Add(1)
+			continue
 		}
 		f.frames <- frame{channel, id, data, sum}
 	}
@@ -278,28 +297,59 @@ func (f *fixture) read(conn *tls.Conn, typ string) *wire.Envelope {
 	if err := conn.SetReadDeadline(time.Now().Add(wait)); err != nil {
 		f.t.Fatal(err)
 	}
-	e, err := wire.ReadMessage(conn)
-	if err != nil {
-		f.t.Fatalf("read %q: %v", typ, err)
+	for {
+		e, err := wire.ReadMessage(conn)
+		if err != nil {
+			f.t.Fatalf("read %q: %v", typ, err)
+		}
+		if e.Type == wire.TypeHeartbeat {
+			f.beats[0].Add(1)
+			if typ == wire.TypeHeartbeat {
+				return e
+			}
+			continue
+		}
+		if e.Type != typ {
+			f.t.Fatalf("got %q (%+v), want %q", e.Type, e, typ)
+		}
+		return e
 	}
-	if e.Type != typ {
-		f.t.Fatalf("got %q (%+v), want %q", e.Type, e, typ)
-	}
-	return e
 }
 
+// write sends a heartbeat ahead of every message, so the sender meets one at every step.
 func (f *fixture) write(conn *tls.Conn, e *wire.Envelope) {
 	f.t.Helper()
-	if err := wire.WriteMessage(conn, e); err != nil {
-		f.t.Fatalf("write %q: %v", e.Type, err)
+	for _, msg := range []*wire.Envelope{{Type: wire.TypeHeartbeat}, e} {
+		if err := wire.WriteMessage(conn, msg); err != nil {
+			f.t.Fatalf("write %q: %v", e.Type, err)
+		}
 	}
+}
+
+// keepAlive sends the heartbeats of the head on the control channel until the
+// sender is gone. The test must not write to the channel after this call.
+func (f *fixture) keepAlive(conn *tls.Conn) {
+	stop := make(chan struct{})
+	f.t.Cleanup(func() { close(stop) })
+	f.wg.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+			if wire.WriteMessage(conn, &wire.Envelope{Type: wire.TypeHeartbeat}) != nil {
+				return
+			}
+		}
+	})
 }
 
 // open plays the head up to the manifest.
 func (f *fixture) open(conn *tls.Conn) *manifest.Manifest {
 	f.t.Helper()
 	f.read(conn, msgHello)
-	f.write(conn, &wire.Envelope{Type: msgHello, Session: testSession})
+	f.write(conn, &wire.Envelope{Type: msgHello, Session: testSession, Heartbeat: headBeat})
 	m := f.read(conn, msgManifest).Manifest
 	if m == nil {
 		f.t.Fatal("manifest message without a manifest")
@@ -412,10 +462,11 @@ func TestRunCopiesEverything(t *testing.T) {
 	conn := f.attempt()
 
 	hello := f.read(conn, msgHello)
-	if hello.Session != testSession || hello.Channels != 3 || hello.Facts["side"] != "source" {
+	if hello.Session != testSession || hello.Channels != 3 || hello.Facts["side"] != "source" ||
+		hello.Heartbeat != wire.DefaultHeartbeat.Milliseconds() {
 		t.Errorf("hello is %+v", hello)
 	}
-	f.write(conn, &wire.Envelope{Type: msgHello, Facts: map[string]string{"side": "target"}})
+	f.write(conn, &wire.Envelope{Type: msgHello, Facts: map[string]string{"side": "target"}, Heartbeat: headBeat})
 	m := f.read(conn, msgManifest).Manifest
 	if err := m.Validate(); err != nil {
 		t.Fatal(err)
@@ -797,6 +848,22 @@ func TestRunChecksConfig(t *testing.T) {
 	}
 }
 
+// The interval travels in milliseconds, so a shorter one would reach the head as no interval.
+func TestRunRefusesAHeartbeatBelowAMillisecond(t *testing.T) {
+	f := newFixture(t)
+	src := newSource(t, sampleShutDown, false)
+	f.cfg.PGDataVolume, f.cfg.PGDataDirectory = src.cfg.PGDataVolume, src.cfg.PGDataDirectory
+	f.cfg.Heartbeat = 999 * time.Microsecond
+	ctx, cancel := context.WithTimeout(t.Context(), wait)
+	defer cancel()
+	if err := Run(ctx, f.cfg); err == nil || !strings.Contains(err.Error(), "send: heartbeat interval 999µs") {
+		t.Errorf("got %v, want a refusal that names the interval", err)
+	}
+	if len(f.ctrl) != 0 {
+		t.Error("a bad config reached the head")
+	}
+}
+
 // Run reads the control file itself: the first report and the manifest name the database.
 func TestRunReadsTheControlFile(t *testing.T) {
 	f := newFixture(t)
@@ -846,5 +913,209 @@ func TestRunEndsWithContext(t *testing.T) {
 		}
 	case <-time.After(wait):
 		t.Fatal("the sender did not return")
+	}
+}
+
+// While the head works on its answer, nothing of the copy moves. Every channel
+// of the sender must still carry a byte within every interval.
+func TestHeartbeatsOnEveryChannel(t *testing.T) {
+	f := newFixture(t)
+	result := f.run(func(cfg *Config) { cfg.Heartbeat = 20 * time.Millisecond })
+	conn := f.attempt()
+	m := f.open(conn)
+	for range 3 {
+		f.read(conn, wire.TypeHeartbeat)
+	}
+	for deadline := time.Now().Add(wait); ; time.Sleep(5 * time.Millisecond) {
+		counts := []int64{f.beats[1].Load(), f.beats[2].Load(), f.beats[3].Load()}
+		if slices.Min(counts) >= 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("heartbeats on the data channels: %v, want 3 on each", counts)
+		}
+	}
+	// The heartbeats went between the frames of no chunk: the copy still passes.
+	f.write(conn, &wire.Envelope{Type: msgReady})
+	f.round(conn, m, all(m)...)
+	f.write(conn, &wire.Envelope{Type: msgReceived, OK: true})
+	f.finish(conn)
+	if err := result(); err != nil {
+		t.Fatal(err)
+	}
+	f.settle()
+}
+
+// A head that sends nothing is gone, also when no connection broke. The
+// attempt must end after the silence that the interval of the head allows.
+func TestSilentHeadEndsTheAttempt(t *testing.T) {
+	f := newFixture(t)
+	result := f.run(nil)
+	conn := f.attempt()
+	f.read(conn, msgHello)
+	start := time.Now()
+	f.write(conn, &wire.Envelope{Type: msgHello, Session: testSession, Heartbeat: 100})
+	err := result()
+	if !errors.Is(err, wire.ErrSilent) || isFatal(err) {
+		t.Fatalf("got %v, want the silence of the head as an error that a new attempt may follow", err)
+	}
+	if took, limit := time.Since(start), wire.Silence(100*time.Millisecond); took < limit || took > 5*limit {
+		t.Errorf("the attempt ended after %s, want it after the %s that the head may be silent", took, limit)
+	}
+}
+
+// A head of a version without heartbeats would let the connections go idle.
+// The sender must name the cause and must not try again.
+func TestHeadWithoutHeartbeats(t *testing.T) {
+	f := newFixture(t)
+	result := f.run(func(cfg *Config) { cfg.RetryFor = time.Minute })
+	conn := f.attempt()
+	f.read(conn, msgHello)
+	f.write(conn, &wire.Envelope{Type: msgHello, Session: testSession})
+	if told := f.read(conn, msgError); !strings.Contains(told.Error, "same version") {
+		t.Errorf("the head was told %q, want the version mismatch", told.Error)
+	}
+	wantFatal(t, result(), "same version")
+}
+
+// The head can go silent on a data channel alone, for example when one path
+// through a load balancer fails. Its heartbeats on the control channel hide
+// that, so the reader of the data channel must end the attempt.
+func TestSilentDataChannelEndsTheAttempt(t *testing.T) {
+	f := newFixture(t)
+	result := f.run(func(cfg *Config) { cfg.Heartbeat = 20 * time.Millisecond })
+	conn := f.attempt()
+	f.read(conn, msgHello)
+	f.write(conn, &wire.Envelope{Type: msgHello, Session: testSession, Heartbeat: 100})
+	f.read(conn, msgManifest)
+	// The sender has the limit of the head now. An answer that comes after this
+	// point makes every data channel start its next read with that limit.
+	seen := []int64{f.beats[1].Load(), f.beats[2].Load(), f.beats[3].Load()}
+	for deadline := time.Now().Add(wait); ; time.Sleep(5 * time.Millisecond) {
+		if f.beats[1].Load() > seen[0] && f.beats[2].Load() > seen[1] && f.beats[3].Load() > seen[2] {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no heartbeat of the sender on every data channel after the hello")
+		}
+	}
+	f.muteData.Store(true)
+	start := time.Now()
+	f.keepAlive(conn)
+	err := result()
+	if !errors.Is(err, wire.ErrSilent) || isFatal(err) || !strings.Contains(err.Error(), "send: data channel ") {
+		t.Fatalf("got %v, want the silence on a data channel as an error that a new attempt may follow", err)
+	}
+	if took, limit := time.Since(start), wire.Silence(100*time.Millisecond); took < limit/2 || took > 5*limit {
+		t.Errorf("the attempt ended after %s, want it after the %s that the head may be silent", took, limit)
+	}
+}
+
+// noDataLink opens the control channel only.
+type noDataLink struct{ fakeLink }
+
+var errNoData = errors.New("no route for a data channel")
+
+func (l noDataLink) Open(ctx context.Context, channel uint16) (net.Conn, error) {
+	if channel > 0 {
+		return nil, errNoData
+	}
+	return l.fakeLink.Open(ctx, channel)
+}
+
+// After a failure the sender waits for the reason of the head. A head that
+// has none stays connected and sends heartbeats, and they must not make the
+// sender wait longer than the grace.
+func TestRunWaitsOnlyTheGraceForTheReasonOfTheHead(t *testing.T) {
+	f := newFixture(t)
+	result := f.run(func(cfg *Config) { cfg.Link = noDataLink{cfg.Link.(fakeLink)} })
+	conn := f.attempt()
+	f.open(conn)
+	f.write(conn, &wire.Envelope{Type: msgReady})
+	start := time.Now()
+	f.keepAlive(conn)
+	err := result()
+	if !errors.Is(err, errNoData) || isFatal(err) {
+		t.Fatalf("got %v, want the failure of the data channels as an error that a new attempt may follow", err)
+	}
+	if took := time.Since(start); took < grace/2 || took > 5*grace {
+		t.Errorf("the sender returned after %s, want it after the grace of %s", took, grace)
+	}
+}
+
+// slowConn is a data channel that takes its time for every write, so a second
+// writer has the time to come between the three writes of one frame.
+type slowConn struct {
+	net.Conn // nil: the sender only writes, reads and closes a data channel
+	mu       sync.Mutex
+	stream   bytes.Buffer
+	closed   chan struct{}
+}
+
+func (c *slowConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	c.stream.Write(p)
+	c.mu.Unlock()
+	time.Sleep(10 * time.Millisecond)
+	return len(p), nil
+}
+
+func (c *slowConn) Read([]byte) (int, error) {
+	<-c.closed
+	return 0, io.EOF
+}
+
+func (c *slowConn) Close() error {
+	close(c.closed)
+	return nil
+}
+
+// A chunk frame is three writes. A heartbeat that is due in that time must
+// wait for the end of the frame, and a chunk must wait for the end of a
+// heartbeat, or the head reads a broken frame.
+func TestHeartbeatWaitsForTheFrame(t *testing.T) {
+	f := newFixture(t)
+	cfg := f.cfg
+	cfg.Heartbeat = time.Millisecond
+	m, err := f.walk(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirs := map[string]string{manifest.RootPGData: f.root, manifest.RootPGWAL: f.wal}
+	s, err := newSender(cfg, m, dirs, pgcontrol.Data{State: pgcontrol.StateShutDown})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := &slowConn{closed: make(chan struct{})}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	c := &conv{sender: s, cancel: cancel, data: []net.Conn{conn}, dataMu: make([]sync.Mutex, 1)}
+	c.keep(ctx, 0)
+	buf := make([]byte, m.ChunkSize)
+	for _, id := range all(m) {
+		if err := c.sendChunk(0, id, buf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cancel(nil)
+	_ = conn.Close()
+	c.wg.Wait()
+
+	var chunks []uint64
+	beats := 0
+	for r := bytes.NewReader(conn.stream.Bytes()); r.Len() > 0; {
+		id, payload, sum, err := wire.ReadChunk(r, nil)
+		switch {
+		case err != nil:
+			t.Fatalf("after the chunks %v and %d heartbeats, the stream does not hold a whole frame: %v", chunks, beats, err)
+		case sum == [sha256.Size]byte{} && id == wire.HeartbeatID && len(payload) == 0:
+			beats++
+		case sum == sha256.Sum256(payload):
+			chunks = append(chunks, id)
+		default:
+			t.Fatalf("after the chunks %v and %d heartbeats, the frame with the id %d is broken", chunks, beats, id)
+		}
+	}
+	if !slices.Equal(chunks, all(m)) || beats == 0 {
+		t.Errorf("the stream holds the chunks %v and %d heartbeats, want the chunks %v in order and a heartbeat", chunks, beats, all(m))
 	}
 }

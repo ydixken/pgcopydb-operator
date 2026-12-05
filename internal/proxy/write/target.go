@@ -77,12 +77,15 @@ type target struct {
 	vol       volumes
 	rec       *os.Root // the data volume, it holds the record
 	progress  func(wire.Progress)
+	pace      func() // see Config.VerifyPace
 	attempt   int
 	chunks    uint64
 	total     uint64
 	committed bool
 	// verified holds from a verify without findings until the next chunk write.
 	verified atomic.Bool
+	// What the running verification has compared so far. A heartbeat of the writer reads both.
+	checked, checkedBytes atomic.Uint64
 
 	mu       sync.Mutex // guards the fields below and the mode change in open
 	log      *os.File
@@ -454,6 +457,8 @@ func (t *target) store(id uint64, payload []byte, sum digest) byte {
 // shortcut: one goroutine hashes everything, read the files in parallel when verify is the slow step.
 func (t *target) verify(ctx context.Context) ([]uint64, error) {
 	t.verified.Store(false)
+	t.checked.Store(0)
+	t.checkedBytes.Store(0)
 	var bad []uint64
 	var buf []byte
 	for i := range t.m.Entries {
@@ -469,6 +474,9 @@ func (t *target) verify(ctx context.Context) ([]uint64, error) {
 				}
 				return nil, err
 			}
+			if t.pace != nil {
+				t.pace()
+			}
 			offset := int64(k) * t.m.ChunkSize
 			n := int(min(t.m.ChunkSize, e.Size-offset))
 			if cap(buf) < n {
@@ -482,6 +490,8 @@ func (t *target) verify(ctx context.Context) ([]uint64, error) {
 			if !ok || openErr != nil {
 				bad = append(bad, e.FirstChunk+k)
 			}
+			t.checked.Add(1)
+			t.checkedBytes.Add(uint64(n))
 		}
 		if openErr == nil {
 			if err := f.Close(); err != nil {
