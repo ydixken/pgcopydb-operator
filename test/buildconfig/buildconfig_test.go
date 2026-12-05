@@ -531,6 +531,64 @@ oras() { printf '%s\n' "$@"; return "$ORAS_STATUS"; }
 	}
 }
 
+func TestBranchImagePublishesOnlyTheDispatchedCommit(t *testing.T) {
+	const path = workflowDir + "/branch-image.yml"
+	const sha = "${{ github.sha }}"
+	const guard = "github.repository == 'ydixken/pgcopydb-operator' && " +
+		"!github.event.repository.fork && github.ref_type == 'branch'"
+	var wf struct {
+		On          map[string]json.RawMessage `json:"on"`
+		Permissions json.RawMessage            `json:"permissions"`
+		Jobs        map[string]struct {
+			If          string            `json:"if"`
+			RunsOn      string            `json:"runs-on"`
+			Permissions map[string]string `json:"permissions"`
+			Steps       []struct {
+				Uses string         `json:"uses"`
+				With map[string]any `json:"with"`
+			} `json:"steps"`
+		} `json:"jobs"`
+	}
+	if err := yaml.Unmarshal([]byte(read(t, path)), &wf); err != nil {
+		t.Fatal(err)
+	}
+	if len(wf.On) != 1 || string(wf.On["workflow_dispatch"]) != "null" {
+		t.Fatalf("want workflow_dispatch without inputs, got %v", wf.On)
+	}
+	job, ok := wf.Jobs[managerImageJob]
+	if !ok || len(wf.Jobs) != 1 || job.RunsOn != "ubuntu-latest" || strings.TrimSpace(job.If) != guard {
+		t.Fatalf("expected one branch-only hosted manager job, got runner %q, guard %q", job.RunsOn, job.If)
+	}
+	wantPermissions := map[string]string{"contents": "read", "packages": "write"}
+	if len(wf.Permissions) != 0 || !maps.Equal(job.Permissions, wantPermissions) {
+		t.Fatal("only the manager job may request contents: read and packages: write")
+	}
+	// The package write token must reach only the four publishing steps.
+	want := []struct {
+		action string
+		inputs map[string]any
+	}{
+		{"actions/checkout", map[string]any{"ref": sha, "persist-credentials": false}},
+		{"docker/setup-buildx-action", nil},
+		{"docker/login-action", map[string]any{
+			"registry": "ghcr.io", "username": "${{ github.actor }}", "password": "${{ secrets.GITHUB_TOKEN }}",
+		}},
+		{"docker/build-push-action", map[string]any{
+			"context": ".", "platforms": "linux/amd64,linux/arm64", "push": true,
+			"tags": "ghcr.io/ydixken/pgcopydb-operator:dev-" + sha, "build-args": "VERSION=dev-" + sha,
+		}},
+	}
+	if len(job.Steps) != len(want) {
+		t.Fatalf("got %d publishing steps, want %d", len(job.Steps), len(want))
+	}
+	for i, step := range job.Steps {
+		action, _, _ := strings.Cut(step.Uses, "@")
+		if action != want[i].action || !maps.Equal(step.With, want[i].inputs) {
+			t.Errorf("step %d: got %q with %v, want %q with %v", i+1, action, step.With, want[i].action, want[i].inputs)
+		}
+	}
+}
+
 func TestReleaseImageLatestOnlyMovesForStableTags(t *testing.T) {
 	wf := mustParse(t, releaseWorkflow)
 	for _, name := range []string{managerImageJob, runnerImageJob} {
