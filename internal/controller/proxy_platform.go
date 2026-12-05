@@ -780,8 +780,34 @@ func (r *MigrationReconciler) proxyHelperPods(ctx context.Context, m *v1beta1.Mi
 	return names, nil
 }
 
+// proxyClaimPods lists every pod of the namespace that mounts a claim of an
+// instance, whoever made it: a writer of another Migration, or a database pod.
+func (r *MigrationReconciler) proxyClaimPods(ctx context.Context, namespace string, instances []v1beta1.ProxyInstance) ([]string, error) {
+	claims := map[string]bool{}
+	for _, inst := range instances {
+		claims[inst.Volumes.PGData.ClaimName] = true
+		if inst.Volumes.PGWAL != nil {
+			claims[inst.Volumes.PGWAL.ClaimName] = true
+		}
+	}
+	pods := &corev1.PodList{}
+	// Not cached, for the reason proxyHelperPods gives.
+	if err := r.uncached().List(ctx, pods, client.InNamespace(namespace)); err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, pod := range pods.Items {
+		if slices.ContainsFunc(pod.Spec.Volumes, func(v corev1.Volume) bool {
+			return v.PersistentVolumeClaim != nil && claims[v.PersistentVolumeClaim.ClaimName]
+		}) {
+			names = append(names, pod.Name)
+		}
+	}
+	return names, nil
+}
+
 // removeHelpers frees the target volumes: the writers and the empty Jobs go,
-// and the step waits until their pods are gone. The receive Job stays, for its log.
+// and the step waits until no pod mounts a volume of an instance. The receive Job stays, for its log.
 func (run *proxyRun) removeHelpers(ctx context.Context) (*platform.Wait, error) {
 	r, m := run.r, run.m
 	instances, err := run.target.Instances(ctx)
@@ -802,8 +828,20 @@ func (run *proxyRun) removeHelpers(ctx context.Context) (*platform.Wait, error) 
 	if err != nil {
 		return nil, err
 	}
+	// The helpers of this Migration are not all: a writer of an earlier Migration of the session serves until that Migration goes.
+	mounting, err := r.proxyClaimPods(ctx, m.Namespace, instances)
+	if err != nil {
+		return nil, err
+	}
+	hint := ""
+	for _, name := range mounting {
+		if !slices.Contains(pods, name) {
+			pods = append(pods, name)
+			hint = ". The operator removes only the helpers of this Migration: a pod of another Migration goes when that Migration is deleted"
+		}
+	}
 	if len(pods) > 0 {
-		return &platform.Wait{Reason: reasonRemovingHelpers, Message: "pods still hold the target volumes: " + strings.Join(pods, ", ")}, nil
+		return &platform.Wait{Reason: reasonRemovingHelpers, Message: "pods still hold the target volumes: " + strings.Join(pods, ", ") + hint}, nil
 	}
 	return nil, nil
 }

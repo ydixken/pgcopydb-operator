@@ -1564,8 +1564,10 @@ The copy is complete and verified on the volumes of each instance.
 
 - `IdentifierUnknown`, in the condition `CloneCompleted`: the receive Job succeeded, and the manager did not find the system identifier of the copy in its log.
   Make sure that the manager can read the log of the Job `<name>-proxy-receive`.
-- `RemovingHelpers`: pods of the writer Jobs or of the empty Jobs exist.
+- `RemovingHelpers`: a pod has a volume of a target instance.
   The message names the pods.
+  The operator deletes the writer Jobs and the empty Jobs of this Migration.
+  A pod of a different Migration goes when you delete that Migration.
 - `TargetNotStopped`: the target is not stopped and frozen, or `Endpoints/<cluster>-ha` has the annotation `leader`.
   The operator does not change the Patroni state of a cluster that can run.
   Make sure that no database pod exists, and then delete the annotation `leader`.
