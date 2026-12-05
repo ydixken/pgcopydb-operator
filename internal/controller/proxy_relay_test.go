@@ -244,6 +244,10 @@ func TestProxyHelperJobsFollowRunnerPlacement(t *testing.T) {
 	}
 	for _, job := range jobs {
 		pod := job.Spec.Template.Spec
+		// podexec reads the log of this container, so another name hides the progress.
+		if pod.Containers[0].Name != workerContainer {
+			t.Errorf("%s: container name = %q, want %q", job.Name, pod.Containers[0].Name, workerContainer)
+		}
 		if got := pod.Containers[0].Resources.Requests.Memory().String(); got != "64Mi" {
 			t.Errorf("%s: memory request = %q, want 64Mi", job.Name, got)
 		}

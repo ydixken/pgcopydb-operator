@@ -36,7 +36,7 @@ const (
 	// proxyRoleWriter is the label value of a writer pod. Sender and receiver use their role.
 	proxyRoleWriter = "writer"
 
-	// proxyName is the subcommand of /manager, and the name of the container and of the port.
+	// proxyName is the subcommand of /manager, and the name of the port.
 	proxyName = "proxy"
 
 	proxyLinkPort   = 5432
@@ -187,7 +187,8 @@ func proxyJobSkeleton(
 					Tolerations:                  m.Spec.Runner.Tolerations,
 					Volumes:                      volumes,
 					Containers: []corev1.Container{{
-						Name:         proxyName,
+						// The log reader of the manager asks for this container by name.
+						Name:         workerContainer,
 						Image:        image,
 						Command:      []string{"/manager"},
 						Args:         args,
