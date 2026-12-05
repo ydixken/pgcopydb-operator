@@ -1222,12 +1222,13 @@ See [Physical copy](operations/physical-copy.md) for the mode and its limits.
 
 ### Proxy mode is not enabled
 
-`Validated` is `False` with reason `UnsupportedMode`.
-The Migration has no phase, no Job and no `Failed` condition, and one event says `proxy mode is not enabled in this operator`.
-Proxy mode is off in this install.
+`Validated` is `False` with the reason `UnsupportedMode`.
+The Migration has no phase, no Job and no `Failed` condition.
+One event has the message `proxy mode is not enabled in this operator`.
+Proxy mode is disabled in this install.
 
 Set the chart value `proxy.enabled` to `true`.
-The manager starts again and then runs the Migration.
+The manager restarts and then runs the Migration.
 See the [operator runbook](operations/proxy-operator-runbook.md#install).
 
 ### Phase `Failed` with reason `PlatformUnsupported`
@@ -1237,8 +1238,8 @@ This release runs only `manual`.
 The result is terminal, and `platform` is immutable.
 
 Delete the Migration.
-Create it again with `platform: manual` and a `manual` block that names the volumes.
-Stop the database yourself first, because the operator does not do it.
+Create the Migration again with `platform: manual` and a `manual` block that names the volumes.
+Before you create it, stop the database yourself, because the operator does not stop the database.
 
 ### Phase `Failed` with reason `TakeoverUnsupported`
 
@@ -1247,36 +1248,37 @@ This release cannot listen behind a Service of the stopped database.
 The result is terminal.
 
 Delete the Migration.
-Create it again without `takeover`.
-With `link.mode: listen`, the operator creates the Service `<name>-proxy`, and `link.service` configures it.
+Create the Migration again without `takeover`.
+With `link.mode: listen`, the operator creates the Service `<name>-proxy`, and `link.service` configures that Service.
 Then give the address of that Service to the relay leg.
 
 ### A proxy copy waits for its peer
 
 A sender or a receiver stays in `Cloning`, and `status.proxy.bytesDone` does not increase.
-The relay Migration shows `PeersConnected` with status `False` and reason `NotPaired`.
-The relay connects a channel only when the two sides are there with the same session and the same relay key.
-The Jobs try again for 24 hours, and then they fail.
+The relay Migration shows `PeersConnected` with the status `False` and the reason `NotPaired`.
+The relay pairs a channel only when the two sides are present with the same session and the same relay key.
+The Jobs connect again for 24 hours, and then they fail.
 
-Look at these points:
+Compare the state of the copy with these points:
 
 - The three Migrations exist, and `spec.proxy.session.id` is the same on each.
-- The three Secrets come from one `manager proxy keygen` run.
-  A second run for the same session id makes keys that do not agree with the first.
+- The three session Secrets come from one call of `manager proxy keygen`.
+  A second call for the same session id creates key material that does not agree with the key material of the first call.
 - The directions agree.
   A side with `link.mode: dial` needs `mode: listen` on its leg of the relay.
   A side with `link.mode: listen` needs `mode: dial` and its address on that leg.
-- `link.address` is the address and the data port of the relay Service, and the network lets the connection through.
-- `transfer.channels` of the relay is not less than that of the sender.
+- `link.address` is the address and the data port of the relay Service, and the network permits the connection.
+- `transfer.channels` of the relay is not less than `transfer.channels` of the sender.
 - The pod of the Job runs.
   `status.proxy.lastError` gives the cause of a pod that cannot start, for example a claim that a different pod uses.
 - The certificates are not older than 7 days.
 
-A relay Migration with `PeersConnected` at `Unknown` and reason `RelayUnreachable` has a different cause.
+A relay Migration with `PeersConnected` at `Unknown` and the reason `RelayUnreachable` has a different cause.
 The manager cannot connect to the admin endpoint of the relay, or the relay cannot read the session Secret.
-`status.proxy.lastError` has the answer of the relay.
-Reason `RelayNotConfigured` means that the install has no relay: set `relay.enabled`.
-Reason `RelayNamespaceMismatch` means that the relay Migration is not in the namespace of the operator.
+`status.proxy.lastError` contains the answer of the relay.
+The reason `RelayNotConfigured` means that the install has no relay.
+In that case, set `relay.enabled`.
+The reason `RelayNamespaceMismatch` means that the relay Migration is not in the namespace of the operator.
 
 The log of the Job shows each attempt:
 
