@@ -139,6 +139,14 @@ func newTarget(t *testing.T, walVolume bool) side {
 	return newSide(t, "db/pg17", "")
 }
 
+// oneVolume makes a side whose WAL directory is beside its data directory in
+// one volume. A helper pod mounts such a volume at both of its paths.
+func oneVolume(t *testing.T, dataDirectory, walDirectory string) side {
+	t.Helper()
+	volume := t.TempDir()
+	return side{dataVolume: volume, dataDirectory: dataDirectory, walVolume: volume, walDirectory: walDirectory}
+}
+
 func (s side) dataDir() string {
 	return filepath.Join(s.dataVolume, filepath.FromSlash(s.dataDirectory))
 }
@@ -157,15 +165,20 @@ func (s side) volumes() []string {
 	return []string{s.dataVolume, s.walVolume}
 }
 
-// newSource writes a stopped database of about 5 MiB: nested directories, an
-// empty directory, empty files, a read-only file and sizes around the chunk
-// borders. With walVolume its pg_wal is a link, as initdb --waldir leaves it.
+// newSource makes the volumes of a source and fills them.
 func newSource(t *testing.T, walVolume bool) side {
 	t.Helper()
-	src := newSide(t, "pg17", "")
 	if walVolume {
-		src = newSide(t, "pg17", "pg17_wal")
+		return fillSource(t, newSide(t, "pg17", "pg17_wal"))
 	}
+	return fillSource(t, newSide(t, "pg17", ""))
+}
+
+// fillSource writes a stopped database of about 5 MiB: nested directories, an
+// empty directory, empty files, a read-only file and sizes around the chunk
+// borders. With a WAL volume its pg_wal is a link, as initdb --waldir leaves it.
+func fillSource(t *testing.T, src side) side {
+	t.Helper()
 	random := rand.NewChaCha8([32]byte{1})
 	dir := func(name string, mode fs.FileMode) {
 		if err := errors.Join(os.MkdirAll(name, 0o700), os.Chmod(name, mode)); err != nil {
@@ -203,7 +216,7 @@ func newSource(t *testing.T, walVolume bool) side {
 	file(data("base/16384/readonly"), chunkSize+1, 0o400)
 
 	dir(wal(archiveStatus), 0o700)
-	if walVolume {
+	if src.walVolume != "" {
 		if err := os.Symlink(src.walDir(), data("pg_wal")); err != nil {
 			t.Fatal(err)
 		}
@@ -736,6 +749,17 @@ func TestCopyBetweenLayouts(t *testing.T) {
 	}
 }
 
+// One claim can hold both directories. Its helper pod then has that one volume
+// at both mounts, so both volume flags of a helper lead to the same volume.
+func TestCopyWithinOneVolume(t *testing.T) {
+	t.Parallel()
+	src := fillSource(t, oneVolume(t, "pg17", "pg17_wal"))
+	r := newRigFor(t, "one-volume", src, oneVolume(t, "db/pg17", "db/pg17_wal"))
+	r.want = selected(snapshot(t, src))
+	r.connect(topology{})
+	r.finish(r.startSender(r.senderLink, nil), r.startHead())
+}
+
 // interrupted is a copy that the test has stopped in the middle.
 type interrupted struct {
 	*rig
@@ -1076,26 +1100,50 @@ func run(line string, values ...string) *command {
 	return c
 }
 
-func (c *command) wait(t *testing.T, name string) {
+// end waits for the command and returns its exit code.
+func (c *command) end(t *testing.T, name string) int {
 	t.Helper()
 	select {
 	case <-c.done:
 	case <-time.After(waitFor):
 		t.Fatalf("%s is still running after %s", name, waitFor)
 	}
-	if c.code != 0 {
+	return c.code
+}
+
+func (c *command) wait(t *testing.T, name string) {
+	t.Helper()
+	if c.end(t, name) != 0 {
 		t.Fatalf("%s: exit code %d: %s", name, c.code, c.stderr.String())
 	}
 }
 
-func TestCLI(t *testing.T) {
+// cliKeys makes the keys of the session "cli". The servers of a test end with
+// the signal a pod gets, so it also keeps that signal from ending the test binary.
+func cliKeys(t *testing.T) string {
+	t.Helper()
 	keysDir := filepath.Join(t.TempDir(), "keys")
 	run("keygen --session cli --out %s", keysDir).wait(t, "keygen")
-
-	// The servers end with the signal a pod gets. The channel keeps it from ending the test binary.
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGTERM)
-	defer signal.Stop(signals)
+	t.Cleanup(func() { signal.Stop(signals) })
+	return keysDir
+}
+
+// relayFile writes the configuration of a relay that listens for both peers of the session "cli".
+func relayFile(t *testing.T, keysDir string) (addr, config string) {
+	t.Helper()
+	addr, config = freeAddr(t), filepath.Join(t.TempDir(), "relay.json")
+	file := fmt.Sprintf(`{"listen": %q, "journalDir": %q, "sessions": [{"id": "cli", "keyDir": %q, "channels": 2,
+		"sender": {"mode": "listen"}, "receiver": {"mode": "listen"}}]}`, addr, t.TempDir(), filepath.Join(keysDir, "relay"))
+	if err := os.WriteFile(config, []byte(file), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return addr, config
+}
+
+func TestCLI(t *testing.T) {
+	keysDir := cliKeys(t)
 
 	// The arguments of send and of write are those of the Jobs that the operator builds, in their order.
 	const excludes = " --exclude pgdata:postmaster.opts --exclude pgdata:pg_replslot/*"
@@ -1122,13 +1170,7 @@ func TestCLI(t *testing.T) {
 				}
 			}
 
-			relayAddr := freeAddr(t)
-			config := filepath.Join(t.TempDir(), "relay.json")
-			file := fmt.Sprintf(`{"listen": %q, "journalDir": %q, "sessions": [{"id": "cli", "keyDir": %q, "channels": 2,
-				"sender": {"mode": "listen"}, "receiver": {"mode": "listen"}}]}`, relayAddr, t.TempDir(), filepath.Join(keysDir, "relay"))
-			if err := os.WriteFile(config, []byte(file), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			relayAddr, config := relayFile(t, keysDir)
 			volumes := func(s side) (string, []string) {
 				if s.walVolume == "" {
 					return " --pgdata-volume %s --pgdata-directory %s", []string{s.dataVolume, s.dataDirectory}
@@ -1139,7 +1181,8 @@ func TestCLI(t *testing.T) {
 
 			servers := map[string]*command{"relay": run("relay --config %s", config)}
 			targets := make([]side, len(tc.targets))
-			receive, addrs := "receive --session cli --keys %s --link-mode dial --link-address %s", []string{keysDir, relayAddr}
+			receive := "receive --session cli --keys %s --link-mode dial --link-address %s"
+			addrs := append(make([]string, 0, 2+len(tc.targets)), keysDir, relayAddr)
 			for i, walVolume := range tc.targets {
 				targets[i] = newTarget(t, walVolume)
 				addr := freeAddr(t)
@@ -1209,5 +1252,41 @@ func TestCLI(t *testing.T) {
 	if !bytes.Equal(gotBinary, wantBinary) || info.Mode().Perm() != 0o755 {
 		t.Errorf("install wrote %d bytes with mode %v, want the %d bytes of this binary with mode 0755",
 			len(gotBinary), info.Mode().Perm(), len(wantBinary))
+	}
+}
+
+// A writer that refuses its target answers the head and serves on. Its own log
+// stays empty: the message is the last line of the head, which names the writer.
+func TestCLIWriterRefusal(t *testing.T) {
+	keysDir := cliKeys(t)
+	src, target := newSource(t, false), newTarget(t, false)
+	stale := filepath.Join(target.walDir(), historyFile)
+	if err := errors.Join(os.MkdirAll(target.walDir(), 0o700), os.WriteFile(stale, nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	relayAddr, config := relayFile(t, keysDir)
+	writerAddr := freeAddr(t)
+	server := run("relay --config %s", config)
+	writer := run("write --session cli --keys %s --listen %s --pgdata-volume %s --pgdata-directory %s",
+		keysDir, writerAddr, target.dataVolume, target.dataDirectory)
+	head := run("receive --session cli --keys %s --link-mode dial --link-address %s --writer %s --retry-for 2m", keysDir, relayAddr, writerAddr)
+	sender := run("send --session cli --keys %s --link-mode dial --link-address %s --channels 2 --pgdata-volume %s --pgdata-directory %s"+
+		" --retry-for 2m", keysDir, relayAddr, src.dataVolume, src.dataDirectory)
+
+	// The operator copies the last line of the receive Job into the status of the receiver.
+	refusal := "receive: writer " + writerAddr + ": write: the WAL directory of the target is not empty: the target has no record and must be pruned\n"
+	for c, want := range map[*command]string{head: "manager proxy receive: " + refusal, sender: "manager proxy send: send: receiver: " + refusal} {
+		if code := c.end(t, want); code != 1 || c.stderr.String() != want {
+			t.Errorf("exit code %d and stderr %q, want 1 and %q", code, &c.stderr, want)
+		}
+	}
+	if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	server.wait(t, "relay")
+	writer.wait(t, "writer")
+	// docs/troubleshooting.md sends the reader to the log of the receive Job for this reason.
+	if writer.stdout.Len() != 0 || writer.stderr.Len() != 0 {
+		t.Errorf("writer: stdout %q and stderr %q, want an empty log", &writer.stdout, &writer.stderr)
 	}
 }
