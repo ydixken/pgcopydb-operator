@@ -27,6 +27,22 @@ label='proxy'; out=$(render --set proxy.enabled=true)
 has 'name: PGCOPYDB_PROXY_MODE'; has 'value: enabled$'; once 'name: POD_NAMESPACE$'
 has 'value: "ghcr.io/ydixken/pgcopydb-operator:0.1.0"'; lacks 'PGCOPYDB_RELAY'; lacks "$norelay"
 
+# The connectors patch database clusters, StatefulSets and Endpoints. Only an
+# install with proxy mode gets that, in a ClusterRole of its own.
+proxyrbac='name: rel-pgcopydb-operator-proxy$'
+label=defaults; out=$(render)
+lacks 'upstream.pgv2.percona.com'; lacks 'postgres-operator.crunchydata.com'; lacks "$proxyrbac"
+label='proxy rbac'
+out=$(render --set proxy.enabled=true --show-only templates/proxy-clusterrole.yaml --show-only templates/proxy-clusterrolebinding.yaml)
+has '^kind: ClusterRole$'; has '^kind: ClusterRoleBinding$'; has "$proxyrbac"; has 'name: rel-pgcopydb-operator$'
+for resource in postgresclusters perconapgclusters perconapgbackups statefulsets endpoints; do has "  - $resource\$"; done
+[ "$(printf '%s\n' "$out" | grep -c -- "$proxyrbac")" -eq 3 ] || { echo "role, binding and roleRef do not share one name for: $label" >&2; fail=1; }
+lacks 'secrets'; lacks '  - watch$'; lacks '  - delete$'
+label='proxy without rbac'; out=$(render --set proxy.enabled=true --set rbac.create=false)
+lacks "$proxyrbac"; lacks 'upstream.pgv2.percona.com'; lacks 'postgres-operator.crunchydata.com'
+label='manager role'; out=$(cat "$chart/templates/clusterrole.yaml")
+lacks 'postgres-operator.crunchydata.com'; lacks 'pgv2.percona.com'
+
 label='proxy with otel'; out=$(manager --set proxy.enabled=true --set otel.enabled=true --set otel.endpoint=c:4317)
 has 'name: PGCOPYDB_PROXY_MODE'; once 'name: POD_NAMESPACE$'
 

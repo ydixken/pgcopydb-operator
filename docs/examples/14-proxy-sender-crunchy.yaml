@@ -1,0 +1,31 @@
+# Proxy mode, sender role, platform crunchy-pgo.
+# The operator stops the full PostgresCluster of Crunchy PGO and copies the volumes of its primary.
+# It finds the data volume and the WAL volume itself, so this Migration names no volume.
+# The operator does not start the source again: that is your decision.
+# The run waits until approvals.downtime is the metadata.uid of the PostgresCluster.
+# Give the approval when the receiver is in step copy, so that the downtime starts when the target is ready.
+# Proxy mode is experimental.
+# For details, see docs/operations/proxy-crunchy-source.md.
+# For the full procedure with a Percona target, see docs/operations/proxy-migration-runbook.md.
+apiVersion: pgcopydb-operator.io/v1beta1
+kind: Migration
+metadata:
+  name: billing-source
+  namespace: billing
+spec:
+  clone:
+    mode: proxy
+  proxy:
+    role: sender
+    session:
+      id: move-01  # a new copy to the same cluster needs a new id
+      secretRef: {name: move-01-sender}  # the sender directory of keygen
+    platform: crunchy-pgo
+    clusterRef: {name: billing}  # the PostgresCluster in this namespace
+    sourceInstance: primary  # the default
+    link:
+      mode: dial
+      address: "relay.example.com:5432"
+    approvals:
+      # kubectl get postgrescluster billing -o jsonpath='{.metadata.uid}'
+      downtime: ""  # the operator sets spec.shutdown to true on the PostgresCluster

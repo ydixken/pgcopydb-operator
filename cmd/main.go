@@ -244,6 +244,7 @@ func setupRunnables(mgr ctrl.Manager, f *flags) error {
 		RunnerImage: f.runnerImage,
 		Sentinel:    sentinel.New(podExec),
 		Logs:        podExec,
+		PodExec:     podExec,
 		Progress:    poller,
 		Sampler:     sampler,
 	}).SetupWithManager(mgr); err != nil {

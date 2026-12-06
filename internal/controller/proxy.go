@@ -106,8 +106,11 @@ func (r *MigrationReconciler) reconcileProxy(ctx context.Context, m, base *v1bet
 	if m.Spec.Proxy.Role == v1beta1.ProxyRoleRelay {
 		return r.reconcileProxyRelay(ctx, m, base, cfg)
 	}
-	// The children go with the Migration through their owner references.
 	if !m.DeletionTimestamp.IsZero() {
+		if managedProxy(m.Spec.Proxy) {
+			return r.releaseProxyPlatform(ctx, m)
+		}
+		// The children go with the Migration through their owner references.
 		return ctrl.Result{}, nil
 	}
 	if meta.IsStatusConditionTrue(m.Status.Conditions, v1beta1.ConditionComplete) ||
@@ -120,6 +123,9 @@ func (r *MigrationReconciler) reconcileProxy(ctx context.Context, m, base *v1bet
 	}
 	if cfg.image == "" {
 		return r.rejectProxy(ctx, m, base, reasonProxyImageUnset, "PGCOPYDB_PROXY_IMAGE is not set on the manager")
+	}
+	if managedProxy(m.Spec.Proxy) {
+		return r.reconcileProxyPlatform(ctx, m, cfg.image)
 	}
 	return r.reconcileProxyCopy(ctx, m, base, cfg.image)
 }
@@ -150,11 +156,9 @@ func validateProxy(m *v1beta1.Migration) (reason, msg string) {
 	if p.Role != v1beta1.ProxyRoleSender && p.Role != v1beta1.ProxyRoleReceiver {
 		return reasonInvalidSpec, fmt.Sprintf("proxy.role %q is not relay, sender or receiver", p.Role)
 	}
-	if p.Platform != v1beta1.ProxyPlatformManual {
-		return reasonPlatformUnsupported, fmt.Sprintf("proxy.platform %q is not supported: only manual runs", p.Platform)
-	}
-	if p.Link == nil || p.Manual == nil {
-		return reasonInvalidSpec, "proxy.link and proxy.manual are required"
+	managed := managedProxy(p)
+	if reason, msg := validateProxyPlatform(p); reason != "" {
+		return reason, msg
 	}
 	if p.Link.Takeover != nil {
 		return reasonTakeoverUnsupported, "proxy.link.takeover is not supported: use proxy.link.service"
@@ -162,15 +166,16 @@ func validateProxy(m *v1beta1.Migration) (reason, msg string) {
 	if p.Link.Mode == v1beta1.ProxyLinkDial && p.Link.Address == "" {
 		return reasonInvalidSpec, "proxy.link.address is required with link.mode dial"
 	}
+	// A managed platform knows its instances only in step validate, which checks their names.
 	names := []string{proxyJobName(m)}
 	// A helper without a data volume or its directory exits with a usage error.
 	named := func(v *v1beta1.ProxyVolumes) bool {
 		return v != nil && v.PGData.ClaimName != "" && v.PGData.Directory != ""
 	}
-	if p.Role == v1beta1.ProxyRoleSender && !named(p.Manual.Volumes) {
+	if !managed && p.Role == v1beta1.ProxyRoleSender && !named(p.Manual.Volumes) {
 		return reasonInvalidSpec, "proxy.manual.volumes.pgdata is required for a sender"
 	}
-	if p.Role == v1beta1.ProxyRoleReceiver {
+	if !managed && p.Role == v1beta1.ProxyRoleReceiver {
 		if len(p.Manual.Instances) == 0 {
 			return reasonInvalidSpec, "proxy.manual.instances is required for a receiver"
 		}

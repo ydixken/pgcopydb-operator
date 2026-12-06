@@ -1,0 +1,32 @@
+# Proxy mode, sender role, platform crunchy-pgo, with a replica as the source.
+# The operator stops one replica of the PostgresCluster and copies its volumes.
+# The primary continues to run.
+# Make the source read-only before you create this Migration: the operator does not do that, and it does not check it.
+# A copy from a replica does not contain each item of the primary: the condition Approved lists what is absent.
+# The run waits until approvals.downtime and approvals.replicaLoss are the metadata.uid of the PostgresCluster.
+# When the copy ends, the operator lets Crunchy PGO start the replica again.
+# Proxy mode is experimental.
+# For details, see docs/operations/proxy-replica-source.md.
+# For the full procedure with a Percona target, see docs/operations/proxy-migration-runbook.md.
+apiVersion: pgcopydb-operator.io/v1beta1
+kind: Migration
+metadata:
+  name: billing-source
+  namespace: billing
+spec:
+  clone:
+    mode: proxy
+  proxy:
+    role: sender
+    session:
+      id: move-01
+      secretRef: {name: move-01-sender}
+    platform: crunchy-pgo
+    clusterRef: {name: billing}
+    sourceInstance: replica  # immutable
+    link:
+      mode: dial
+      address: "relay.example.com:5432"
+    approvals:
+      downtime: ""  # the operator sets spec.paused to true and scales one replica to zero
+      replicaLoss: ""  # you accept what the copy from a replica does not contain

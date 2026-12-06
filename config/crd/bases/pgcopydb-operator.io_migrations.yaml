@@ -616,27 +616,34 @@ spec:
                   is forbidden without it.
                 properties:
                   approvals:
-                    description: approvals carries the tokens of the gates in status.proxy.gates.
+                    description: approvals carries the approvals of the gates in status.proxy.gates.
                       Mutable.
                     properties:
                       dataLoss:
-                        description: dataLoss allows a receiver to prune the target
-                          volumes and to delete its backups.
+                        description: dataLoss allows a receiver to empty the data
+                          and WAL volumes of the target.
                         maxLength: 128
                         type: string
                       downtime:
                         description: downtime allows a sender to stop the source.
                         maxLength: 128
                         type: string
+                      replicaLoss:
+                        description: |-
+                          replicaLoss accepts what a copy from a replica does not hold. The condition
+                          Approved lists it.
+                        maxLength: 128
+                        type: string
                       stopTarget:
                         description: stopTarget allows a receiver to stop the target
-                          and to take over its address.
+                          and to keep it stopped until the copy is verified.
                         maxLength: 128
                         type: string
                     type: object
                   clusterRef:
-                    description: clusterRef names the cluster object of the platform.
-                      Immutable.
+                    description: |-
+                      clusterRef names the cluster object of the platform: the PostgresCluster of
+                      crunchy-pgo or the PerconaPGCluster of percona-pg. Immutable.
                     properties:
                       name:
                         maxLength: 253
@@ -921,7 +928,8 @@ spec:
                   platform:
                     description: |-
                       platform names the operator that manages the database, or manual when
-                      the Migration names the volumes itself. Sender and receiver only. Immutable.
+                      the Migration names the volumes itself. crunchy-pgo runs for a sender,
+                      percona-pg for a receiver. Sender and receiver only. Immutable.
                     enum:
                     - crunchy-pgo
                     - percona-pg
@@ -933,11 +941,12 @@ spec:
                     properties:
                       fullBackup:
                         description: fullBackup runs one full backup of the copied
-                          cluster.
+                          cluster, and waits for it.
                         type: boolean
                       recreateStanza:
-                        description: recreateStanza creates the backup stanza again
-                          for the copied cluster.
+                        description: |-
+                          recreateStanza upgrades the backup stanza of the target for the copied cluster, right after
+                          the target is healthy. The old backups stay. A percona-pg receiver requires it.
                         type: boolean
                     type: object
                   role:
@@ -982,6 +991,15 @@ spec:
                     - id
                     - secretRef
                     type: object
+                  sourceInstance:
+                    description: |-
+                      sourceInstance selects the instance of a crunchy-pgo source that a sender
+                      copies. primary stops the whole cluster. replica stops one replica and the
+                      primary keeps running. Unset means primary. Sender only. Immutable.
+                    enum:
+                    - primary
+                    - replica
+                    type: string
                   transfer:
                     description: transfer tunes the copy.
                     properties:
@@ -1035,6 +1053,21 @@ spec:
                   rule: '!(has(self.platform) && self.platform == ''manual'') || (has(self.manual)
                     && (self.role != ''sender'' || has(self.manual.volumes)) && (self.role
                     != ''receiver'' || has(self.manual.instances)))'
+                - message: platforms crunchy-pgo and percona-pg require clusterRef
+                    and forbid manual
+                  rule: '!has(self.platform) || self.platform == ''manual'' || (has(self.clusterRef)
+                    && !has(self.manual))'
+                - message: sourceInstance requires role sender and platform crunchy-pgo
+                  rule: '!has(self.sourceInstance) || (self.role == ''sender'' &&
+                    has(self.platform) && self.platform == ''crunchy-pgo'')'
+                - message: 'sourceInstance is immutable: create a separate Migration'
+                  rule: has(self.sourceInstance) == has(oldSelf.sourceInstance) &&
+                    (!has(self.sourceInstance) || self.sourceInstance == oldSelf.sourceInstance)
+                - message: 'platform percona-pg requires postCopy.recreateStanza:
+                    the archive of the target fails without a sign until the stanza
+                    is upgraded'
+                  rule: '!has(self.platform) || self.platform != ''percona-pg'' ||
+                    (has(self.postCopy) && has(self.postCopy.recreateStanza) && self.postCopy.recreateStanza)'
               runner:
                 description: runner configures the worker pod.
                 properties:
@@ -3041,8 +3074,8 @@ spec:
                     type: integer
                   claim:
                     description: |-
-                      claim is the claim this run wrote on the cluster object, empty before
-                      the claim and after the release.
+                      claim is the session id while the cluster object carries the claim of this
+                      session, empty before the claim and after the release.
                     type: string
                   clusterState:
                     description: 'clusterState is the cluster state that the sender
@@ -3051,8 +3084,8 @@ spec:
                   facts:
                     additionalProperties:
                       type: string
-                    description: facts are what this side found about its database,
-                      for the peer to compare.
+                    description: facts are what this side found about its database
+                      and its cluster object.
                     type: object
                   filesDone:
                     format: int64
@@ -3064,18 +3097,18 @@ spec:
                     description: gates lists the approvals the run waits for.
                     items:
                       description: |-
-                        ProxyGate is one approval a run waits for. A human copies token into the
-                        field of spec.proxy.approvals that has the name of the gate.
+                        ProxyGate is one approval a run waits for. A human writes metadata.uid of
+                        the cluster object into the field of spec.proxy.approvals that has the name of the gate.
                       properties:
                         allows:
                           description: allows says what the approval permits.
                           type: string
                         name:
-                          description: name is downtime, stopTarget or dataLoss.
+                          description: name is downtime, replicaLoss, stopTarget or
+                            dataLoss.
                           type: string
                         token:
-                          description: token is random, and valid for this object
-                            only.
+                          description: 'token is not used: it stays empty.'
                           type: string
                       required:
                       - name
@@ -3126,6 +3159,7 @@ spec:
                     type: string
                   step:
                     description: step is the step of the procedure the run is in.
+                      For platform manual it is the step of the helper.
                     type: string
                   systemIdentifier:
                     description: systemIdentifier is the database system identifier
@@ -4125,27 +4159,34 @@ spec:
                   is forbidden without it.
                 properties:
                   approvals:
-                    description: approvals carries the tokens of the gates in status.proxy.gates.
+                    description: approvals carries the approvals of the gates in status.proxy.gates.
                       Mutable.
                     properties:
                       dataLoss:
-                        description: dataLoss allows a receiver to prune the target
-                          volumes and to delete its backups.
+                        description: dataLoss allows a receiver to empty the data
+                          and WAL volumes of the target.
                         maxLength: 128
                         type: string
                       downtime:
                         description: downtime allows a sender to stop the source.
                         maxLength: 128
                         type: string
+                      replicaLoss:
+                        description: |-
+                          replicaLoss accepts what a copy from a replica does not hold. The condition
+                          Approved lists it.
+                        maxLength: 128
+                        type: string
                       stopTarget:
                         description: stopTarget allows a receiver to stop the target
-                          and to take over its address.
+                          and to keep it stopped until the copy is verified.
                         maxLength: 128
                         type: string
                     type: object
                   clusterRef:
-                    description: clusterRef names the cluster object of the platform.
-                      Immutable.
+                    description: |-
+                      clusterRef names the cluster object of the platform: the PostgresCluster of
+                      crunchy-pgo or the PerconaPGCluster of percona-pg. Immutable.
                     properties:
                       name:
                         maxLength: 253
@@ -4430,7 +4471,8 @@ spec:
                   platform:
                     description: |-
                       platform names the operator that manages the database, or manual when
-                      the Migration names the volumes itself. Sender and receiver only. Immutable.
+                      the Migration names the volumes itself. crunchy-pgo runs for a sender,
+                      percona-pg for a receiver. Sender and receiver only. Immutable.
                     enum:
                     - crunchy-pgo
                     - percona-pg
@@ -4442,11 +4484,12 @@ spec:
                     properties:
                       fullBackup:
                         description: fullBackup runs one full backup of the copied
-                          cluster.
+                          cluster, and waits for it.
                         type: boolean
                       recreateStanza:
-                        description: recreateStanza creates the backup stanza again
-                          for the copied cluster.
+                        description: |-
+                          recreateStanza upgrades the backup stanza of the target for the copied cluster, right after
+                          the target is healthy. The old backups stay. A percona-pg receiver requires it.
                         type: boolean
                     type: object
                   role:
@@ -4491,6 +4534,15 @@ spec:
                     - id
                     - secretRef
                     type: object
+                  sourceInstance:
+                    description: |-
+                      sourceInstance selects the instance of a crunchy-pgo source that a sender
+                      copies. primary stops the whole cluster. replica stops one replica and the
+                      primary keeps running. Unset means primary. Sender only. Immutable.
+                    enum:
+                    - primary
+                    - replica
+                    type: string
                   transfer:
                     description: transfer tunes the copy.
                     properties:
@@ -4544,6 +4596,21 @@ spec:
                   rule: '!(has(self.platform) && self.platform == ''manual'') || (has(self.manual)
                     && (self.role != ''sender'' || has(self.manual.volumes)) && (self.role
                     != ''receiver'' || has(self.manual.instances)))'
+                - message: platforms crunchy-pgo and percona-pg require clusterRef
+                    and forbid manual
+                  rule: '!has(self.platform) || self.platform == ''manual'' || (has(self.clusterRef)
+                    && !has(self.manual))'
+                - message: sourceInstance requires role sender and platform crunchy-pgo
+                  rule: '!has(self.sourceInstance) || (self.role == ''sender'' &&
+                    has(self.platform) && self.platform == ''crunchy-pgo'')'
+                - message: 'sourceInstance is immutable: create a separate Migration'
+                  rule: has(self.sourceInstance) == has(oldSelf.sourceInstance) &&
+                    (!has(self.sourceInstance) || self.sourceInstance == oldSelf.sourceInstance)
+                - message: 'platform percona-pg requires postCopy.recreateStanza:
+                    the archive of the target fails without a sign until the stanza
+                    is upgraded'
+                  rule: '!has(self.platform) || self.platform != ''percona-pg'' ||
+                    (has(self.postCopy) && has(self.postCopy.recreateStanza) && self.postCopy.recreateStanza)'
               runner:
                 description: runner configures the worker pod.
                 properties:
@@ -6550,8 +6617,8 @@ spec:
                     type: integer
                   claim:
                     description: |-
-                      claim is the claim this run wrote on the cluster object, empty before
-                      the claim and after the release.
+                      claim is the session id while the cluster object carries the claim of this
+                      session, empty before the claim and after the release.
                     type: string
                   clusterState:
                     description: 'clusterState is the cluster state that the sender
@@ -6560,8 +6627,8 @@ spec:
                   facts:
                     additionalProperties:
                       type: string
-                    description: facts are what this side found about its database,
-                      for the peer to compare.
+                    description: facts are what this side found about its database
+                      and its cluster object.
                     type: object
                   filesDone:
                     format: int64
@@ -6573,18 +6640,18 @@ spec:
                     description: gates lists the approvals the run waits for.
                     items:
                       description: |-
-                        ProxyGate is one approval a run waits for. A human copies token into the
-                        field of spec.proxy.approvals that has the name of the gate.
+                        ProxyGate is one approval a run waits for. A human writes metadata.uid of
+                        the cluster object into the field of spec.proxy.approvals that has the name of the gate.
                       properties:
                         allows:
                           description: allows says what the approval permits.
                           type: string
                         name:
-                          description: name is downtime, stopTarget or dataLoss.
+                          description: name is downtime, replicaLoss, stopTarget or
+                            dataLoss.
                           type: string
                         token:
-                          description: token is random, and valid for this object
-                            only.
+                          description: 'token is not used: it stays empty.'
                           type: string
                       required:
                       - name
@@ -6635,6 +6702,7 @@ spec:
                     type: string
                   step:
                     description: step is the step of the procedure the run is in.
+                      For platform manual it is the step of the helper.
                     type: string
                   systemIdentifier:
                     description: systemIdentifier is the database system identifier

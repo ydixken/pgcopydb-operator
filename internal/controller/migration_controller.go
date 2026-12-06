@@ -46,6 +46,7 @@ import (
 	"github.com/ydixken/pgcopydb-operator/internal/metrics"
 	"github.com/ydixken/pgcopydb-operator/internal/pgcopydb"
 	"github.com/ydixken/pgcopydb-operator/internal/progress"
+	"github.com/ydixken/pgcopydb-operator/internal/proxy/platform"
 	"github.com/ydixken/pgcopydb-operator/internal/sentinel"
 )
 
@@ -168,11 +169,18 @@ type MigrationReconciler struct {
 	// each pass sample for itself.
 	Sampler *Sampler
 
+	// PodExec runs SQL and pgbackrest in pods of the database clusters; nil disables those steps.
+	PodExec platform.Execer
+
 	// now is overridden only by controlled-clock tests.
 	now func() time.Time
 
 	// proxyEnv replaces the environment as the source of the proxy settings, in tests only.
 	proxyEnv func() proxySettings
+
+	// proxySource and proxyTarget replace the connectors, in tests only.
+	proxySource func(m *v1beta1.Migration, d platform.Deps) (platform.Source, error)
+	proxyTarget func(m *v1beta1.Migration, d platform.Deps) (platform.Target, error)
 }
 
 // +kubebuilder:rbac:groups=pgcopydb-operator.io,resources=migrations,verbs=get;list;watch;create;update;patch;delete

@@ -21,7 +21,7 @@ spec:
     session:
       id: move-01
       secretRef: {name: move-01-sender}  # the sender directory of keygen
-    platform: manual  # the only platform that this release runs
+    platform: manual  # the Migration names the volumes, and the operator stops no database
     runAsUser: 26  # this user MUST own the database files
     link:
       mode: dial  # this side dials the relay

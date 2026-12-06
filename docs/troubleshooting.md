@@ -73,6 +73,15 @@ When the pod is already gone, the condition carries only the Job message.
 | [A proxy Job fails with `names no heartbeat interval`](#the-attempt-number-increases-during-the-step-verify) | Proxy mode |
 | [A sender is `Failed` and the message starts with `send:`](#the-sender-refuses-the-source) | Proxy mode |
 | [A receiver is `Failed` and the message contains `write:`](#a-writer-refuses-the-target) | Proxy mode |
+| [`Approved` is `False` with a reason that ends with `ApprovalRequired`](#a-proxy-migration-waits-for-an-approval) | Proxy mode |
+| [`Validated` is `False` with `ClusterNotFound`, `PlatformNotInstalled`, `ClaimedByOtherSession` or `ClusterNotInitialized`](#a-proxy-migration-waits-for-its-cluster-object) | Proxy mode |
+| [Phase `Failed` with `VolumesUnsupported`, `SessionAlreadyCompleted`, `ClusterReplaced` or a different refusal of the cluster object](#a-proxy-platform-refuses-the-cluster-object) | Proxy mode |
+| [`SourceStopped` stays `False` on a `crunchy-pgo` sender](#a-proxy-sender-does-not-stop-the-source) | Proxy mode |
+| [`TargetStopped` stays `False` on a `percona-pg` receiver](#a-proxy-receiver-does-not-stop-the-target) | Proxy mode |
+| [A receiver is `Failed` and the message contains `empty:`](#an-empty-job-fails) | Proxy mode |
+| [`TargetStarted` stays `False` on a `percona-pg` receiver](#the-target-does-not-start-after-the-copy) | Proxy mode |
+| [`PostCopyDone` stays `False` on a `percona-pg` receiver](#the-steps-after-the-copy-wait) | Proxy mode |
+| [A sender or a receiver of a proxy platform stays after `kubectl delete`](#a-migration-of-a-proxy-platform-stays-when-you-delete-it) | Proxy mode |
 
 ## Spec and admission
 
@@ -1237,13 +1246,14 @@ See the [operator runbook](operations/proxy-operator-runbook.md#install).
 
 ### Phase `Failed` with reason `PlatformUnsupported`
 
-`spec.proxy.platform` is `crunchy-pgo` or `percona-pg`.
-This release runs only `manual`.
+`spec.proxy.platform` does not run for the role of the Migration.
+`crunchy-pgo` runs only for a sender, and `percona-pg` runs only for a receiver.
+`manual` runs for a sender and for a receiver.
 The result is terminal, and `platform` is immutable.
 
 Delete the Migration.
-Create the Migration again with `platform: manual` and a `manual` block that names the volumes.
-Before you create it, stop the database yourself, because the operator does not stop the database.
+Create the Migration again with a platform that runs for its role.
+With `platform: manual`, add a `manual` block that names the volumes, and stop the database yourself before you create the Migration.
 
 ### Phase `Failed` with reason `TakeoverUnsupported`
 
@@ -1460,7 +1470,258 @@ Find the message in this list:
     - Cause: the instance has no `volumes.pgwal`, but `pg_wal` in its data directory is a symbolic link.
     - Fix: set `volumes.pgwal` of this instance to the claim and the directory that the symbolic link shows.
 
-A writer deletes no file, so you empty the target with the procedure of your platform.
+On the platform `percona-pg`, the empty Jobs of the receiver empty the target, and these messages show a volume that changed after that step.
+On the platform `manual`, a writer deletes no file, so you empty the target with the procedure of your platform.
 If the instance has a WAL volume, keep the symbolic link `pg_wal` in its data directory.
 Then delete the receiver Migration and the sender Migration, and create them again.
 See [Empty the target volumes](operations/proxy-migration-runbook.md#empty-the-target-volumes).
+
+### A proxy Migration waits for an approval
+
+The Migration has `platform: crunchy-pgo` or `platform: percona-pg`, and its phase stays `Validating`.
+`Approved` is `False` with one of these reasons:
+
+- `DowntimeApprovalRequired`
+- `ReplicaLossApprovalRequired`
+- `StopTargetApprovalRequired`
+- `DataLossApprovalRequired`
+
+This is not a failure.
+The operator stops nothing and deletes nothing until you give the approval.
+The message of the condition gives the field, the value and the effect.
+
+```sh
+kubectl get migration <name> -o jsonpath='{.status.conditions[?(@.type=="Approved")].message}'
+```
+
+Set the field in `spec.proxy.approvals` to the value in the message.
+The value is the `metadata.uid` of the cluster object in `spec.proxy.clusterRef`.
+A value that is wrong has the same effect as no value.
+If the message does not change after your patch, compare the value with the UID in the message.
+
+`Approved` can also be `False` with the reason `SourceNotRunning` or `NoReplica`.
+See [A proxy sender does not stop the source](#a-proxy-sender-does-not-stop-the-source).
+
+### A proxy Migration waits for its cluster object
+
+`status.proxy.step` is `validate`, and `Validated` is `False` with one of these reasons.
+The operator examines the cause again after 10 seconds.
+
+- `ClusterNotFound`: the object in `spec.proxy.clusterRef` does not exist in the namespace of the Migration.
+  `clusterRef.name` is the name of the `PostgresCluster` or of the `PerconaPGCluster`.
+  `clusterRef` is immutable, so delete the Migration and create it again for a different name.
+- `PlatformNotInstalled`: the Kubernetes cluster does not have the CRD of the database operator.
+  Make sure that you created the Migration in the Kubernetes cluster of that database.
+- `ClaimedByOtherSession`: the cluster object has the annotation `pgcopydb-operator.io/proxy-claim` with a different session id.
+  Let that session end.
+  If no Migration of that session exists, delete the annotation.
+- `SessionBusy`: a different Migration with the same role and the same session id uses the cluster object.
+  The message gives its name.
+  Only one Migration of a session uses a cluster object at a time.
+  This Migration continues when that Migration fails, completes or is deleted.
+- `ClusterNotInitialized`: the target has no system identifier in its status.
+  The target must run one time before a copy.
+
+If the manager cannot read the cluster object, the log of the manager shows a `forbidden` error.
+See [The permissions of the platforms](operations/proxy-operator-runbook.md#the-permissions-of-the-platforms).
+
+### A proxy platform refuses the cluster object
+
+The Migration is `Failed`, and `Validated` is `False` with the same reason.
+The operator did not stop or change the cluster.
+
+- `PostgresVersionUnsupported`: `spec.postgresVersion` of the cluster object is not 17.
+- `StandbyClusterUnsupported`: the cluster object has `spec.standby.enabled`.
+- `VolumesUnsupported`: the message names the instance and the claim.
+  An instance has no WAL volume, or it has a tablespace volume.
+  A claim can also be absent, not `Bound`, or without the labels of its instance.
+- `InstanceNotFound`: the cluster object controls no instance StatefulSet.
+- `UpstreamNotOwned`: the `PerconaPGCluster` does not control the `PostgresCluster` of the same name in the group `upstream.pgv2.percona.com`.
+- `InvalidSpec` with `is longer than 63 characters`: use a shorter name for the Migration.
+- `SessionAlreadyCompleted`: the cluster object has the annotation `pgcopydb-operator.io/proxy-completed` with the session id of this Migration.
+  A copy of this session completed on the cluster.
+  For a new copy, create new key material with a new session id.
+- `ClusterReplaced`: the cluster object has a different UID than at the start of the run.
+  The approvals were for the old object.
+  This reason can occur in each step, and the operator then releases nothing.
+
+Fix the cause, delete the Migration, and create it again.
+After the first stop or change, the reasons of the first five items do not end a run.
+`SessionAlreadyCompleted` ends a run only in the step `validate`.
+In a later step up to `copy`, the Migration waits with that reason: a different Migration of the session completed the copy.
+Delete the Migration that waits.
+The step then waits with that reason.
+
+### A proxy sender does not stop the source
+
+The sender has `platform: crunchy-pgo`.
+Its step is `approve-downtime`, `stop-source` or `copy`, and the condition of the step is `False`.
+
+With `sourceInstance: primary`, `SourceStopped` gives these reasons:
+
+- `SourcePaused`: the `PostgresCluster` has `spec.paused: true`, and a paused Crunchy PGO does not stop the cluster.
+  Set `spec.paused` to `false`.
+- `StoppingSource`: the message names each cause.
+  A cause can be an empty `status.startupInstance`, a StatefulSet that is not at zero replicas, or a pod that exists.
+  If the message does not change, read the log of Crunchy PGO.
+
+With `sourceInstance: replica`, `Approved` or `SourceStopped` gives these reasons:
+
+- `SourceNotRunning`: the `PostgresCluster` has `spec.shutdown: true`.
+- `NoReplica`: the operator did not find one primary and one replica that streams.
+  The operator asks only a pod that is ready.
+- `SourceAlreadyPaused`: `spec.paused` is `true`, and the cluster does not have the claim of this session.
+  The person who set the pause must set `spec.paused` to `false`.
+- `FreezingSource`: Crunchy PGO did not report the pause.
+  Make sure that the pod of Crunchy PGO runs.
+- `WaitingForTransactions`: the primary has an open transaction or a prepared transaction that has a transaction id.
+  End that transaction, and make sure that the source is read-only.
+- `WaitingForReplay`: the operator waits for its second read of the primary, or the replica did not replay the flush position.
+  If the transaction counter of the primary changes between the two reads, the operator starts the two reads again.
+  A source that is not read-only can keep the run in this state.
+- `StoppingReplica`: the pod of the replica is not gone.
+
+`ExecUnavailable` in one of these conditions shows that the manager cannot run a command in a pod.
+`StatementFailed` shows that an SQL statement failed in a database pod, or that the operator does not know the form of its answer.
+The message gives the pod, the database, the statement and the error.
+A cause can be a database that does not accept connections, or a name with a line break.
+`InstanceNotFound` in the condition `CloneCompleted` shows that the operator did not find the stopped instance.
+For a copy of the primary, `status.startupInstance` then names no StatefulSet of the cluster.
+For a copy of a replica, no StatefulSet has the annotation `pgcopydb-operator.io/proxy-held` of the session.
+
+A sender that is `Failed` with `cluster state` in its message is in [The sender refuses the source](#the-sender-refuses-the-source).
+On this platform, the send Job of a copy of the primary accepts only `shut down`.
+The send Job of a copy of a replica accepts only `shut down in recovery`.
+[Crunchy PGO as the source](operations/proxy-crunchy-source.md#refusals-and-failures) and [A replica as the source](operations/proxy-replica-source.md#failure-and-deletion) give the recovery.
+
+### A proxy receiver does not stop the target
+
+The receiver has `platform: percona-pg`.
+Its step is `stop-target` or `freeze-target`, and `TargetStopped` is `False` with one of these reasons:
+
+- `SynchronousModeUnsupported`: the object `Endpoints/<cluster>-ha-sync` exists, so Patroni is in synchronous mode.
+  The receiver does not copy into such a target.
+- `TargetUnmanaged`: `spec.unmanaged` is `true`, and the database is not stopped.
+  Set `spec.unmanaged` to `false`.
+- `BackupRunning`: a `PerconaPGBackup` of the cluster has the state `Starting` or `Running`.
+  Wait for that backup.
+- `StoppingTarget`: the message lists what is not stopped.
+  If the annotation `leader` stays on `Endpoints/<cluster>-ha` after the last pod is gone, the leader pod did not stop correctly.
+  Read the log of that pod, and then delete the annotation.
+
+    ```sh
+    kubectl annotate endpoints <cluster>-ha leader-
+    ```
+
+- `FreezingTarget`: the Percona operator did not report the freeze.
+  Make sure that the pod of the Percona operator runs.
+
+[A Percona cluster as the target](operations/proxy-percona-target.md#the-wait-reasons) gives more details.
+
+### An empty Job fails
+
+A receiver with `platform: percona-pg` is `Failed` with the reason `ProxyJobFailed`.
+The message names a Job `<name>-proxy-empty-<instance>` and contains `empty:`.
+The command examines the volumes before it deletes the first file.
+A message that ends with `nothing was deleted` shows that the volumes of this instance did not change.
+
+- `points to "<path>", want "<path>"`, or `must be a symbolic link to`: `pg_wal` in the data directory is not a symbolic link to the WAL directory of the instance.
+- `postmaster.pid exists`: a PostgreSQL process runs on the volume, or it did not stop cleanly.
+- `the volume holds another database`: `global/pg_control` has a system identifier that is not the identifier of the target at the start of the Migration.
+  A possible cause is a volume that got a different database after the start of the Migration.
+- `is not a directory`: the data directory or the WAL directory is not in the volume.
+
+The target stays stopped, and the Percona operator does not reconcile it.
+Fix the cause on the volume.
+Then delete the receiver Migration, and create a receiver Migration with a new name, the same `session.id` and the approvals.
+An instance whose empty Job succeeded keeps the marker file `.pgcopydb-proxy-emptied`, so the new Job deletes nothing there.
+
+### The target does not start after the copy
+
+The receiver has `platform: percona-pg`, and its phase stays `Finalizing`.
+`TargetStarted` is `False`, and the reason gives the cause.
+The copy is complete and verified on the volumes of each instance.
+
+- `IdentifierUnknown`, in the condition `CloneCompleted`: the receive Job succeeded, and the manager did not find the system identifier of the copy in its log.
+  Make sure that the manager can read the log of the Job `<name>-proxy-receive`.
+- `RemovingHelpers`: a pod has a volume of a target instance.
+  The message names the pods.
+  The operator deletes the writer Jobs and the empty Jobs of this Migration.
+  A pod of a different Migration goes when you delete that Migration.
+  The operator examines the pods in the step `remove-helpers`, and again in the steps `patroni-state` and `start-target`.
+- `TargetNotStopped`: the target is not stopped and frozen, or `Endpoints/<cluster>-ha` has the annotation `leader`.
+  The operator does not change the Patroni state of a cluster that can run.
+  Make sure that no database pod exists, and then delete the annotation `leader`.
+- `PatroniStateMissing`: the target has no system identifier in its status, or `Endpoints/<cluster>-ha-config` does not exist.
+- `PatroniStateForeign`: one of the two Endpoints does not have the labels of the cluster.
+  The operator does not change such an object.
+- `SameSystemIdentifier`: the target had the system identifier of the source before the copy.
+  The operator does not start this target.
+  See [The target has the system identifier of the source](operations/proxy-crunchy-to-percona.md#the-target-has-the-system-identifier-of-the-source).
+- `Unfreezing`: the Percona operator did not apply `spec.unmanaged: false`.
+  Make sure that the pod of the Percona operator runs.
+- `WaitingForLeader`: the cluster does not have one leader.
+  The message gives one of these causes:
+    - A pod of an instance is not ready.
+    - The cluster does not have the state `ready`.
+    - A pod does not answer SQL.
+    - The number of instances that are not in recovery is not one.
+
+  Read the log of the container `database` of a pod that the message names.
+
+    ```sh
+    kubectl logs <instance>-0 -c database
+    ```
+
+- `WaitingForReplicas`: the leader has fewer streaming replicas than the other instances.
+- `IdentifierMismatch`: an instance reports a system identifier that is not the identifier of the copy.
+  Do not use the target until you know the cause.
+
+A wait has no time limit.
+If you delete the receiver in these steps, the operator does not start the target, and you finish the start by hand.
+
+### The steps after the copy wait
+
+The target runs with the copied data, and `PostCopyDone` is `False`.
+
+- `RepoHostNotReady`: the target has no repository host pod that runs.
+- `UpgradingStanza`: `pgbackrest stanza-upgrade` or `pgbackrest check` failed, and the message contains the output.
+  The operator runs the two commands again after 10 seconds.
+  Until they succeed, the archive of the target does not operate.
+- `WaitingForStatus`: the Percona operator did not write `status.usersRevision` or `status.databaseInitSQL` again.
+  A possible cause is a database in `spec.users[].databases` of the target manifest that the copied data does not have.
+  Read the events of the `PostgresCluster` object in the group `upstream.pgv2.percona.com`.
+- `BackupRunning`: the full backup is not done.
+- `FullBackupFailed`: the message gives one of these causes:
+    - The `PerconaPGBackup` `<name>-proxy-full` failed.
+      Read the log of the backup Job, and then delete the object.
+      The operator creates it again.
+    - An object with that name is the backup of a different cluster.
+      Delete that object.
+    - An object with that name does not have the label `pgcopydb-operator.io/proxy-session` with the session id of this Migration.
+      It is the backup of an earlier copy, and it does not contain the copied data.
+      Delete that object.
+      The operator creates it again.
+    - The target manifest names no repository in `spec.backups.pgbackrest.repos`.
+- `ExecUnavailable`: the manager cannot run a command in a pod.
+
+### A Migration of a proxy platform stays when you delete it
+
+A sender or a receiver with `platform: crunchy-pgo` or `platform: percona-pg` has the finalizer `pgcopydb-operator.io/proxy-release`.
+The operator deletes this finalizer after these steps:
+
+1. It deletes the Jobs and the Services of the Migration.
+2. It waits until no helper pod of the Migration exists.
+3. It deletes the claim annotation from the cluster object.
+
+Find the step that does not end:
+
+- A helper pod that does not end.
+  The log of the manager has the line `proxy release waits for the helper pods`, with the names of the pods.
+- Proxy mode is disabled in the install.
+  A manager without `proxy.enabled` does not release the cluster object.
+  Enable `proxy.enabled` again.
+- The manager cannot patch the cluster object.
+  The log of the manager shows the error.
+
+If the cluster object or the CRD of the database operator does not exist, the operator deletes the finalizer without a release.

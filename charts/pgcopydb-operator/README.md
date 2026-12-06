@@ -129,6 +129,9 @@ An install that keeps them disabled renders the same objects as before.
 `proxy.enabled=true` sets `PGCOPYDB_PROXY_MODE=enabled` and `PGCOPYDB_PROXY_IMAGE` on the manager.
 While this value is disabled, the manager refuses a Migration that has `spec.proxy`.
 The helper Jobs run `/manager` from that image, so an override must be a build of the manager image.
+With `rbac.create`, it also adds the ClusterRole `<fullname>-proxy` and its binding to the manager.
+The platforms `crunchy-pgo` and `percona-pg` use this role to stop, freeze and start the database clusters: it gives `get` and `patch` on the cluster objects of Crunchy PGO and of the Percona operator, on StatefulSets and on Endpoints, and `create` on `PerconaPGBackup`.
+An install with `rbac.create=false` must give the manager the rules of `config/rbac/proxy_role.yaml`.
 
 `relay.enabled=true` adds the relay, for a sender and a receiver that cannot connect to each other.
 For the relay, the chart creates these objects:

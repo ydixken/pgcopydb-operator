@@ -1,8 +1,14 @@
 # Proxy mode: migration runbook
 
-This runbook gives the procedure for the migration of one stopped PostgreSQL database to new volumes.
-The migration uses [proxy mode](physical-copy.md) and the `manual` platform.
+This runbook gives two procedures for the migration of one stopped PostgreSQL database to new volumes.
+The two procedures use [proxy mode](physical-copy.md).
 This runbook is for the person who does the migration.
+
+- The first procedure is for the platform `manual`.
+  It starts with [Before the date](#before-the-date).
+- The second procedure is for a source in Crunchy PGO and a target in the Percona operator.
+  It is in [From Crunchy PGO to Percona](#from-crunchy-pgo-to-percona).
+
 The [operator runbook](proxy-operator-runbook.md) describes these subjects:
 
 - The installs
@@ -11,11 +17,14 @@ The [operator runbook](proxy-operator-runbook.md) describes these subjects:
 
 > [!important]
 > Proxy mode is experimental.
-> The operator does not stop a database.
-> The operator does not start a database.
-> The operator does not empty a volume.
+> On the platform `manual`, the operator does not stop a database.
+> On that platform, the operator does not start a database.
+> On that platform, the operator does not empty a volume.
 > You do these steps with the tools of your platform.
-> This runbook tells you when to do each step.
+> The first procedure tells you when to do each step.
+> On the platforms `crunchy-pgo` and `percona-pg`, the operator does these steps after your approval.
+
+The sections from [Before the date](#before-the-date) to [Cleanup](#cleanup) are the procedure for the platform `manual`.
 
 The steps use these names:
 
@@ -422,7 +431,7 @@ The relay Migration stays in `Cloning` until you delete it.
 
 ## Start the target database
 
-The operator does not start the target database.
+On the platform `manual`, the operator does not start the target database.
 
 1. Check that the operator deleted the writer Jobs.
    Check that no pod uses a target claim.
@@ -528,3 +537,446 @@ Until a client writes to the target, the rollback loses no data.
    The operator runbook gives this procedure in [Cleanup](proxy-operator-runbook.md#cleanup).
 
 4. Keep the source volumes until you are sure that you do not need a rollback.
+
+## From Crunchy PGO to Percona
+
+This procedure copies a `PostgresCluster` of Crunchy PGO into a `PerconaPGCluster` that exists.
+The sender has `platform: crunchy-pgo`, and the receiver has `platform: percona-pg`.
+The operator stops the source, stops and empties the target, and starts the target with the copied data.
+You give the approvals, and you do the checks that the operator does not do.
+
+The steps use these names:
+
+- The session id is `move-01`.
+- In the source cluster, the namespace is `billing`, and the `PostgresCluster` is `billing`.
+- In the target cluster, the namespace is `billing`, and the `PerconaPGCluster` is `billing`.
+- The Migrations are `billing-relay`, `billing-source` and `billing-target`.
+
+The Migrations are these examples:
+
+- Example [11](../examples/11-proxy-relay.yaml) is the relay Migration.
+- Example [14](../examples/14-proxy-sender-crunchy.yaml) is the sender for a copy of the primary.
+- Example [15](../examples/15-proxy-sender-crunchy-replica.yaml) is the sender for a copy of a replica.
+- Example [16](../examples/16-proxy-receiver-percona.yaml) is the receiver.
+
+Run each command in the Kubernetes cluster of its object.
+
+> [!caution]
+> The receiver deletes the database of the target cluster.
+> After the copy, the target has the data and the system identifier of the source.
+> With a copy of the primary, the source stays stopped until you start it.
+
+### Checks before the date
+
+Do these checks some days before the date.
+
+1. Check that proxy mode is enabled in the three installs, as in step 1 of [Before the date](#before-the-date).
+
+2. Check that the install in the source cluster and the install in the target cluster have the ClusterRole of the connectors.
+
+    ```sh
+    kubectl get clusterrole pgcopydb-operator-proxy
+    ```
+
+    The name is the full name of the release with `-proxy`.
+
+3. Check the source.
+
+    ```sh
+    kubectl -n billing get postgrescluster billing \
+      -o jsonpath='{.spec.postgresVersion}{" "}{.spec.standby.enabled}{" "}{.spec.paused}{" "}{.spec.shutdown}{"\n"}'
+    kubectl -n billing get persistentvolumeclaims -l postgres-operator.crunchydata.com/cluster=billing
+    ```
+
+    The first command prints `17`, and it prints `true` for no other field.
+    The list shows one data claim and one WAL claim for each instance.
+    The operator refuses a source without a WAL volume and a source with a tablespace volume.
+
+4. Check the target.
+
+    ```sh
+    kubectl -n billing get perconapgcluster billing \
+      -o jsonpath='{.spec.postgresVersion}{" "}{.spec.standby.enabled}{" "}{.status.state}{"\n"}'
+    kubectl -n billing get persistentvolumeclaims -l postgres-operator.crunchydata.com/cluster=billing
+    kubectl -n billing get pods \
+      -l postgres-operator.crunchydata.com/cluster=billing,postgres-operator.crunchydata.com/pgbackrest-dedicated
+    kubectl -n billing get endpoints billing-ha-sync
+    ```
+
+    The first command prints `17` and `ready`, and it does not print `true`.
+    The second list shows one data claim and one WAL claim for each instance.
+    The third list shows the repository host pod, and the pod runs.
+    The last command finds no object.
+    If the object `billing-ha-sync` exists, Patroni is in synchronous mode, and the receiver does not stop that target.
+
+5. Do the checks of [Before the downtime](proxy-crunchy-to-percona.md#before-the-downtime).
+   The operator does not compare the two clusters.
+   Those checks include the libraries, the locales, the settings, the databases of the target manifest and the subscriptions.
+
+6. Decide the source mode together with the owner of the source.
+   A copy of the primary stops the full source.
+   A copy of a replica stops one replica, and it does not contain each item of the primary.
+   [Physical copy](physical-copy.md#a-replica-as-the-source) lists those items.
+
+7. Find out if the two namespaces have a memory quota, as in step 10 of [Before the date](#before-the-date).
+
+8. Decide the time of the downtime together with the persons who must accept that time.
+
+> [!warning]
+> Request the session Secrets shortly before the date.
+> The session certificates are valid for 7 days.
+
+### Before a copy of a replica
+
+Skip this section for a copy of the primary.
+The owner of the source must make these statements true before you create the sender Migration.
+The operator does not make them true, and it does not check the first two statements.
+
+1. The source is read-only.
+   Set the parameter through the `PostgresCluster`, because Crunchy PGO applies no change of that object during the copy.
+
+    ```sh
+    kubectl -n billing patch postgrescluster billing --type merge \
+      -p '{"spec":{"patroni":{"dynamicConfiguration":{"postgresql":{"parameters":{"default_transaction_read_only":"on"}}}}}}'
+    ```
+
+2. No application writes to the source.
+   A session can set the parameter off for itself, so also stop the applications that write.
+
+3. The source has one primary and a minimum of one replica that streams from the primary.
+
+    ```sh
+    kubectl -n billing get pods -l postgres-operator.crunchydata.com/cluster=billing,postgres-operator.crunchydata.com/instance
+    ```
+
+4. `spec.paused` and `spec.shutdown` of the `PostgresCluster` are not `true`.
+   The operator sets `spec.paused`, and it does not use a pause that a different person set.
+
+5. The primary has no open transaction and no prepared transaction that has a transaction id.
+   The sender waits with the reason `WaitingForTransactions` while there is one.
+
+6. The owner accepts the items that the copy does not contain.
+   The message of the condition `Approved` lists them for this source.
+
+### Suspend the tools that write the cluster objects
+
+1. Suspend the GitOps tool for the `PostgresCluster` and for the `PerconaPGCluster`.
+   The operator changes `spec.shutdown` or `spec.paused` of the source, and `spec.pause` and `spec.unmanaged` of the target.
+   A tool that sets these fields back starts a database during the copy.
+
+2. Make sure that no backup of the target runs.
+
+    ```sh
+    kubectl -n billing get perconapgbackups
+    ```
+
+    The receiver waits with the reason `BackupRunning` while a backup has the state `Starting` or `Running`.
+
+### Create the Migrations without approvals
+
+Create the Migrations with empty approvals.
+Until you give an approval, the operator stops nothing and changes no cluster object.
+
+1. Check that each cluster has its session Secret, as in step 1 of [Create the three Migrations](#create-the-three-migrations).
+
+2. Create the relay Migration in the relay install.
+
+    ```sh
+    kubectl apply -f docs/examples/11-proxy-relay.yaml
+    ```
+
+3. Create the receiver Migration in the target cluster.
+
+    ```sh
+    kubectl apply -f docs/examples/16-proxy-receiver-percona.yaml
+    ```
+
+4. Create the sender Migration in the source cluster.
+   Use example 15 for a copy of a replica.
+
+    ```sh
+    kubectl apply -f docs/examples/14-proxy-sender-crunchy.yaml
+    ```
+
+5. Read the approval that each side waits for.
+
+    ```sh
+    kubectl -n billing get migration billing-target \
+      -o jsonpath='{.status.conditions[?(@.type=="Approved")].message}{"\n"}'
+    kubectl -n billing get migration billing-source \
+      -o jsonpath='{.status.conditions[?(@.type=="Approved")].message}{"\n"}'
+    ```
+
+    Each message names the cluster object, its UID and the effect of the approval.
+    If a Migration does not show this condition, read the condition `Validated`.
+
+6. Compare the system identifiers of the two clusters.
+
+    ```sh
+    kubectl -n billing get migration billing-source -o jsonpath='{.status.proxy.facts.clusterSystemIdentifier}{"\n"}'
+    kubectl -n billing get migration billing-target -o jsonpath='{.status.proxy.facts.clusterSystemIdentifier}{"\n"}'
+    ```
+
+    The two values must be different.
+    If they are equal, stop here and read [The target has the system identifier of the source](proxy-crunchy-to-percona.md#the-target-has-the-system-identifier-of-the-source).
+
+You can do this section before the date.
+A Migration that waits for an approval has no Job and no time limit.
+
+### Give the approvals
+
+The value of each approval is the `metadata.uid` of the cluster object of that side.
+
+1. Read the UID of the `PerconaPGCluster`, in the target cluster.
+
+    ```sh
+    TARGET_UID=$(kubectl -n billing get perconapgcluster billing -o jsonpath='{.metadata.uid}')
+    echo "$TARGET_UID"
+    ```
+
+2. Approve the stop of the target.
+   The downtime of the target starts here.
+
+    ```sh
+    kubectl -n billing patch migration billing-target --type merge \
+      -p '{"spec":{"proxy":{"approvals":{"stopTarget":"'"$TARGET_UID"'"}}}}'
+    ```
+
+3. Wait until the operator stopped the target and the Percona operator does not reconcile it.
+
+    ```sh
+    kubectl -n billing wait migration billing-target --for=condition=TargetStopped --timeout=10m
+    ```
+
+4. Approve the deletion of the target database.
+   Before this step, you can start the target again with its own data.
+   After this step, only a backup can bring that data back.
+
+    ```sh
+    kubectl -n billing patch migration billing-target --type merge \
+      -p '{"spec":{"proxy":{"approvals":{"dataLoss":"'"$TARGET_UID"'"}}}}'
+    ```
+
+5. Wait until the receiver is in the step `copy`.
+
+    ```sh
+    kubectl -n billing get migration billing-target -o jsonpath='{.status.proxy.step}{"\n"}'
+    ```
+
+    The target is then empty, and the writers wait for the sender.
+
+6. Read the UID of the `PostgresCluster`, in the source cluster.
+
+    ```sh
+    SOURCE_UID=$(kubectl -n billing get postgrescluster billing -o jsonpath='{.metadata.uid}')
+    echo "$SOURCE_UID"
+    ```
+
+7. Stop the clients of the source.
+   Then approve the downtime of the source.
+   The downtime of the source starts here.
+
+    ```sh
+    kubectl -n billing patch migration billing-source --type merge \
+      -p '{"spec":{"proxy":{"approvals":{"downtime":"'"$SOURCE_UID"'"}}}}'
+    ```
+
+    For a copy of a replica, give the two approvals of the sender together.
+
+    ```sh
+    kubectl -n billing patch migration billing-source --type merge \
+      -p '{"spec":{"proxy":{"approvals":{"downtime":"'"$SOURCE_UID"'","replicaLoss":"'"$SOURCE_UID"'"}}}}'
+    ```
+
+An approval with a value that is not the UID has the same effect as no approval: the run waits.
+The operator does not enforce the sequence of the two sides.
+If you approve the sender first, the source stops, and the send Job waits for the receiver.
+
+### What to watch
+
+Watch the step and the conditions of the two sides.
+
+```sh
+kubectl -n billing get migration billing-source -o jsonpath='{.status.phase}{" "}{.status.proxy.step}{"\n"}'
+kubectl -n billing get migration billing-target \
+  -o jsonpath='{.status.phase}{" "}{.status.proxy.step}{" "}{.status.proxy.bytesDone}{" of "}{.status.proxy.bytesTotal}{"\n"}'
+kubectl -n billing describe migration billing-target
+```
+
+The sender has these steps:
+
+1. `validate`
+2. `approve-downtime`
+3. `stop-source`
+4. `copy`
+5. `release-source`
+6. `completed`
+
+The receiver has these steps:
+
+1. `validate`, `approve-stop-target`, `stop-target`, `freeze-target`
+2. `approve-data-loss`, `empty-target`
+3. `copy`
+4. `remove-helpers`, `patroni-state`, `start-target`, `wait-healthy`
+5. `upgrade-stanza`, `reset-status`, `wait-status`, `full-backup`
+6. `release-target`, `completed`
+
+Watch these items:
+
+- A step that does not change.
+  The condition of that step is `False`, and its reason and message give the cause.
+  [The wait reasons](../reference/conditions.md#the-wait-reasons) lists each reason.
+  A wait has no time limit, and the run continues when the cause is gone.
+- The sender in the step `copy`.
+  `status.proxy.clusterState` is `shut down` for a copy of the primary and `shut down in recovery` for a copy of a replica.
+- The phase `Failed`.
+  Read `status.proxy.lastError`, and then read [Proxy mode](../troubleshooting.md#proxy-mode) in the troubleshooting page.
+- The pods of the target after the step `start-target`.
+
+    ```sh
+    kubectl -n billing get pods -l postgres-operator.crunchydata.com/cluster=billing,postgres-operator.crunchydata.com/instance
+    ```
+
+Wait until the two sides complete.
+
+```sh
+kubectl -n billing wait --for=condition=Complete migration/billing-source --timeout=24h
+kubectl -n billing wait --for=condition=Complete migration/billing-target --timeout=24h
+```
+
+The sender completes when the copy ends.
+The receiver completes later, after the target started and the steps after the copy are done.
+
+### Checks after the target started
+
+Do these checks before a client writes to the target.
+Replace `<leader-pod>` with the name of the pod of the leader, and `<repo-host-pod>` with the name of the repository host pod.
+
+1. Check that the target runs and that the operator released it.
+
+    ```sh
+    kubectl -n billing get perconapgcluster billing \
+      -o jsonpath='{.status.state} {.spec.pause} {.spec.unmanaged} {.metadata.annotations}{"\n"}'
+    ```
+
+    The command prints `ready`, `false`, `false` and the annotation `pgcopydb-operator.io/proxy-completed`.
+    It does not print the annotation `pgcopydb-operator.io/proxy-claim`.
+
+2. Check that the target has the system identifier of the source.
+
+    ```sh
+    kubectl -n billing get migration billing-target -o jsonpath='{.status.proxy.systemIdentifier}{"\n"}'
+    kubectl -n billing exec <leader-pod> -c database -- \
+      psql -Atc 'select system_identifier from pg_control_system()'
+    ```
+
+    The two commands print the same value.
+
+3. Check that the leader has a streaming replica for each other instance.
+
+    ```sh
+    kubectl -n billing exec <leader-pod> -c database -- \
+      psql -Atc "select count(*) from pg_stat_replication where state = 'streaming'"
+    ```
+
+4. Check that the archive of the target operates.
+
+    ```sh
+    kubectl -n billing exec <repo-host-pod> -c pgbackrest -- pgbackrest --stanza=db check
+    ```
+
+5. Check the full backup, if the receiver has `postCopy.fullBackup`.
+
+    ```sh
+    kubectl -n billing get perconapgbackup billing-target-proxy-full -o jsonpath='{.status.state}{"\n"}'
+    ```
+
+    The command prints `Succeeded`.
+
+6. Log in with each role of the target manifest and the password in its Secret.
+   Log in with a role that only the source had, and its source password.
+
+7. Check that the rows that you wrote last on the source are on the target.
+
+8. After a copy of a replica, read the number of transaction ids that the primary used after the stop.
+
+    ```sh
+    kubectl -n billing get migration billing-source -o jsonpath='{.status.proxy.facts.primaryXidsAfterStop}{"\n"}'
+    ```
+
+    `0` shows that no transaction got an id after the replica stopped.
+    A different number shows that the primary wrote, and the copy does not contain those changes.
+
+9. After a copy of a replica, set the source to read-write again if the source must continue to operate.
+
+    ```sh
+    kubectl -n billing patch postgrescluster billing --type merge \
+      -p '{"spec":{"patroni":{"dynamicConfiguration":{"postgresql":{"parameters":{"default_transaction_read_only":null}}}}}}'
+    ```
+
+10. Start the GitOps tool again for the two cluster objects.
+    First make sure that its manifests do not set `spec.shutdown` of a source that must stay stopped to `false`.
+
+### Rollback of this procedure
+
+The sender mounts the source volumes read-only, so the copy changes no file of the source.
+The rollback depends on the step of the receiver.
+
+Before you give `dataLoss`, the target has its own data:
+
+1. Delete the receiver Migration and the sender Migration.
+
+    ```sh
+    kubectl -n billing delete migration billing-target
+    kubectl -n billing delete migration billing-source
+    ```
+
+2. If the receiver stopped the target, start the target again.
+   Set `spec.unmanaged` to `false` first, and then `spec.pause`.
+
+    ```sh
+    kubectl -n billing patch perconapgcluster billing --type merge -p '{"spec":{"unmanaged":false}}'
+    kubectl -n billing patch perconapgcluster billing --type merge -p '{"spec":{"pause":false}}'
+    ```
+
+3. If the sender stopped the full source, start the source again with step 2 of the next list.
+
+After you give `dataLoss`, the target does not have its own data.
+Until a client writes to the target, the source has all the data:
+
+1. Delete the sender Migration.
+   For a copy of a replica, the operator then lets Crunchy PGO start the replica again.
+
+    ```sh
+    kubectl -n billing delete migration billing-source
+    ```
+
+2. For a copy of the primary, start the source again.
+   The operator does not do this step.
+
+    ```sh
+    kubectl -n billing patch postgrescluster billing --type merge -p '{"spec":{"shutdown":false}}'
+    ```
+
+3. Decide what you do with the target.
+   You can do the copy again with a new session id, or you can restore the target from a backup.
+   Do not start a target by hand whose receiver did not complete the step `copy`.
+
+> [!caution]
+> After a client wrote to the target, you lose those writes when you go back to the source.
+> This runbook has no rollback for that case.
+> Do not start a stopped source after the target accepts writes, because clients can then write to the two databases.
+
+### Cleanup of this procedure
+
+1. Delete the three Migrations, as in [Cleanup](#cleanup).
+   The operator deletes its claim annotation from each cluster object before a Migration goes.
+
+2. Keep or delete the full backup.
+   The `PerconaPGBackup` `billing-target-proxy-full` stays when you delete the receiver Migration.
+
+3. Tell the person who operates the installs that the session ended.
+
+The annotation `pgcopydb-operator.io/proxy-completed` stays on the two cluster objects.
+A Migration with the session id `move-01` then fails with the reason `SessionAlreadyCompleted`, and it stops nothing.
+A new copy needs a new session id and new session Secrets.

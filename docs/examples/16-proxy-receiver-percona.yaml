@@ -1,0 +1,35 @@
+# Proxy mode, receiver role, platform percona-pg.
+# The target PerconaPGCluster exists already, and the operator does not create it.
+# The operator stops the cluster, empties the data and WAL volumes of each instance, and writes the copy.
+# Then it starts the cluster with the copied data, which has the system identifier of the source.
+# The run waits two times: for approvals.stopTarget before the stop, and for approvals.dataLoss before it empties the volumes.
+# Each value is the metadata.uid of the PerconaPGCluster.
+# Create this Migration after the relay and before the sender.
+# Proxy mode is experimental.
+# For details, see docs/operations/proxy-percona-target.md.
+# For the full procedure with a Crunchy PGO source, see docs/operations/proxy-migration-runbook.md.
+apiVersion: pgcopydb-operator.io/v1beta1
+kind: Migration
+metadata:
+  name: billing-target
+  namespace: billing
+spec:
+  clone:
+    mode: proxy
+  proxy:
+    role: receiver
+    session:
+      id: move-01
+      secretRef: {name: move-01-receiver}  # the receiver directory of keygen
+    platform: percona-pg
+    clusterRef: {name: billing}  # the PerconaPGCluster in this namespace
+    link:
+      mode: dial
+      address: "relay.example.com:5432"
+    approvals:
+      # kubectl get perconapgcluster billing -o jsonpath='{.metadata.uid}'
+      stopTarget: ""  # the operator sets spec.pause and spec.unmanaged to true
+      dataLoss: ""  # the operator deletes the files of the target database
+    postCopy:
+      recreateStanza: true  # required: the archive fails until the stanza accepts the copied cluster
+      fullBackup: true  # one full backup after the copy

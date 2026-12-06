@@ -70,7 +70,11 @@ var _ = BeforeSuite(func() {
 
 	By("bootstrapping test environment")
 	testEnv = &envtest.Environment{
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		CRDDirectoryPaths: []string{
+			filepath.Join("..", "..", "config", "crd", "bases"),
+			// Fakes of the cluster objects of Crunchy PGO and of the Percona operator, for proxy mode.
+			filepath.Join("..", "proxy", "platform", "testdata", "crds"),
+		},
 		ErrorIfCRDPathMissing: true,
 	}
 

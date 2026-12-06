@@ -724,10 +724,13 @@ Admission applies these rules:
 
 - Proxy mode requires `spec.proxy` and forbids `source`, `target`, `follow` and `verification`.
 - Without proxy mode, `source` and `target` stay required, and admission forbids `spec.proxy`.
-- `clone.mode`, `role`, `session`, `platform`, `clusterRef` and `manual` are immutable.
+- `clone.mode`, `role`, `session`, `platform`, `clusterRef`, `sourceInstance` and `manual` are immutable.
 - The role `relay` requires `peers` and forbids `platform`, `clusterRef`, `link` and `manual`.
 - The roles `sender` and `receiver` require `platform` and `link` and forbid `peers`.
 - The platform `manual` requires `manual`, with `volumes` for a sender and `instances` for a receiver.
+- The platforms `crunchy-pgo` and `percona-pg` require `clusterRef` and forbid `manual`.
+- `sourceInstance` requires the role `sender` and the platform `crunchy-pgo`.
+- The platform `percona-pg` requires `postCopy.recreateStanza`.
 - `manual.volumes` and the `volumes` of each instance require `pgdata`, and `pgwal` is optional.
 - Each of these volumes requires `claimName` and `directory`.
 - `directory` is a path relative to the root of the volume.
@@ -744,8 +747,9 @@ The fields of `spec.proxy` are:
 | `role` | all | `relay`, `sender` or `receiver`. |
 | `session.id` | all | The name of the session: a DNS label of 32 characters or less. |
 | `session.secretRef.name` | all | The Secret with the key material of this role. |
-| `platform` | sender, receiver | `crunchy-pgo`, `percona-pg` or `manual`. |
-| `clusterRef.name` | sender, receiver | The object of the platform that describes the database. |
+| `platform` | sender, receiver | `crunchy-pgo`, `percona-pg` or `manual`. `crunchy-pgo` runs for a sender, and `percona-pg` runs for a receiver. |
+| `clusterRef.name` | sender, receiver | The cluster object of the platform: the `PostgresCluster` of `crunchy-pgo` or the `PerconaPGCluster` of `percona-pg`. The platform `manual` does not read it. |
+| `sourceInstance` | sender | `primary` or `replica`, for the platform `crunchy-pgo`. `primary` stops the full source cluster. `replica` stops one replica, and the primary continues to run. The default is `primary`. |
 | `runAsUser` | sender, receiver | The uid of the helper pods. The default is `26`. |
 | `link.mode` | sender, receiver | `listen`: the relay dials this side. `dial`: this side dials the relay. |
 | `link.address` | sender, receiver | With `dial`, the `host:port` of the relay. |
@@ -753,9 +757,9 @@ The fields of `spec.proxy` are:
 | `link.takeover.service` | sender, receiver | With `listen`, a Service of the stopped database that this side listens behind. |
 | `transfer.channels` | sender, relay | The number of data channels, 1 to 64. The default is `4`. |
 | `transfer.chunkSize` | sender | The size of one chunk. A chunk is one piece of a file. The default is `64Mi`. |
-| `approvals` | sender, receiver | The tokens `downtime`, `stopTarget` and `dataLoss`. This field is mutable. |
-| `postCopy` | receiver | `recreateStanza` and `fullBackup`. |
-| `peerFacts` | receiver | The facts that the sender published. This field is mutable. |
+| `approvals` | sender, receiver | The approvals `downtime`, `replicaLoss`, `stopTarget` and `dataLoss`. Each value must be the `metadata.uid` of the cluster object in `clusterRef`. This field is mutable. |
+| `postCopy` | receiver | `recreateStanza` and `fullBackup`: the steps of a `percona-pg` receiver after the target is healthy. The platform `percona-pg` requires `recreateStanza`. |
+| `peerFacts` | receiver | The facts that the sender published. This field is mutable. The operator does not read it in this release. |
 | `peers.sender`, `peers.receiver` | relay | The `mode` and `address` of each leg. |
 | `manual.volumes` | sender | The volumes `pgdata` and `pgwal` that the sender reads, each with `claimName` and `directory`. |
 | `manual.instances` | receiver | The target instances, each with `name` and `volumes`. |
@@ -784,12 +788,136 @@ The session Secret in `session.secretRef` contains, as keys, the files that `man
 - receiver: `relay.key`, `ca.crt`, `tls.crt`, `tls.key`, `writer.crt`, `writer.key`
 
 > [!warning]
-> Before you create the Migrations, stop the source database and the target database.
-> Before you create the Migrations, also free their volumes.
-> The operator runs only the platform `manual`, and it stops and starts no database there.
-> A different platform gets `Validated=False` with the reason `PlatformUnsupported`.
+> On the platform `manual`, the operator stops and starts no database.
+> For that platform, stop the source database and the target database before you create the Migrations.
+> Also free their volumes.
+> `crunchy-pgo` for a receiver and `percona-pg` for a sender get `Validated=False` with the reason `PlatformUnsupported`.
 > `link.takeover` gets `Validated=False` with the reason `TakeoverUnsupported`.
-> The platform `manual` has no approval gates and no post-copy steps, so this platform does not read `approvals` and `postCopy`.
+> The platform `manual` has no approvals and no steps after the copy, so this platform does not read `approvals` and `postCopy`.
+
+### The platforms `crunchy-pgo` and `percona-pg`
+
+On these two platforms, the operator stops the databases and takes their volumes through the database operators.
+A sender on `crunchy-pgo` stops the source, or one replica of the source, and copies the volumes of that instance.
+A receiver on `percona-pg` stops the target, empties the volumes of each target instance, writes the copy, and starts the target with the copied data.
+The target cluster must exist before the copy, and the operator does not create it.
+
+```yaml
+spec:
+  clone: {mode: proxy}
+  proxy:
+    role: sender
+    session: {id: move-01, secretRef: {name: move-01-sender}}
+    platform: crunchy-pgo
+    clusterRef: {name: billing}          # the PostgresCluster in this namespace
+    sourceInstance: primary              # or replica
+    link: {mode: dial, address: "relay.example:5432"}
+    approvals:
+      downtime: ""                       # the metadata.uid of the PostgresCluster
+```
+
+```yaml
+spec:
+  clone: {mode: proxy}
+  proxy:
+    role: receiver
+    session: {id: move-01, secretRef: {name: move-01-receiver}}
+    platform: percona-pg
+    clusterRef: {name: billing}          # the PerconaPGCluster in this namespace
+    link: {mode: dial, address: "relay.example:5432"}
+    approvals:
+      stopTarget: ""                     # the metadata.uid of the PerconaPGCluster
+      dataLoss: ""
+    postCopy: {recreateStanza: true, fullBackup: true}
+```
+
+These fields have a function only on these two platforms:
+
+- `clusterRef.name` names the cluster object in the namespace of the Migration.
+  The operator finds the instances and their volumes from that object.
+  Each instance must have a data volume and a WAL volume, and no tablespace volume.
+- `sourceInstance` selects the instance that a `crunchy-pgo` sender copies.
+  With `primary`, the operator sets `spec.shutdown` of the `PostgresCluster` to `true` and copies the last primary.
+  With `replica`, the operator sets `spec.paused` to `true`, stops one replica, and copies that replica.
+  The field is immutable, and it has no default in the schema.
+  A sender without the field uses `primary`.
+- `approvals` contains the approvals of the run.
+  [The approvals](#the-approvals) gives each field.
+- `postCopy.recreateStanza` makes a `percona-pg` receiver run `pgbackrest stanza-upgrade` and `pgbackrest check` after the target is healthy.
+  The operator creates no new stanza, and the backups of the old database stay.
+  A `percona-pg` receiver requires this field, because each archive push fails until the stanza accepts the copied cluster.
+- `postCopy.fullBackup` makes the receiver create one `PerconaPGBackup` of the type full, and wait for it.
+  The receiver uses the first repository in `spec.backups.pgbackrest.repos` of the `PerconaPGCluster`.
+
+The operator does not read `manual` on these platforms.
+A `crunchy-pgo` sender does not copy the configuration files that Patroni owns, and a `percona-pg` receiver keeps those files of the target.
+[From Crunchy PGO to Percona](operations/proxy-crunchy-to-percona.md#what-the-sender-does-not-copy) lists the entries.
+
+The two platforms need the ClusterRole `<fullname>-proxy`, which the chart adds with `proxy.enabled`.
+The manager also runs commands in the database pods and in the repository host pod, through `pods/exec`.
+
+These pages give the procedure for each platform:
+
+- [Crunchy PGO as the source](operations/proxy-crunchy-source.md)
+- [A replica as the source](operations/proxy-replica-source.md)
+- [A Percona cluster as the target](operations/proxy-percona-target.md)
+- [From Crunchy PGO to Percona](operations/proxy-crunchy-to-percona.md)
+
+#### The approvals
+
+Each effect that stops a database or deletes data needs an approval in `spec.proxy.approvals`.
+The value of an approval is the `metadata.uid` of the cluster object in `clusterRef`.
+Thus an approval does not apply to a cluster object that a person created again.
+
+| Field | Role | The approval permits |
+|---|---|---|
+| `approvals.downtime` | sender | The stop of the source. With `sourceInstance: replica`, it permits the stop of one replica. |
+| `approvals.replicaLoss` | sender | A copy from a replica, which does not contain each item of the primary. Only `sourceInstance: replica` needs it. |
+| `approvals.stopTarget` | receiver | The stop of the target. The operator sets `spec.pause` and `spec.unmanaged` to `true`. |
+| `approvals.dataLoss` | receiver | The deletion of the target database from the volumes of each instance. It does not permit the deletion of a backup. |
+
+While a value is absent or wrong, the run waits and the operator changes nothing.
+The condition `Approved` is then `False`, and its message gives the UID and the effect of each open approval.
+`status.proxy.gates` lists the same open approvals, each with `name` and `allows`.
+The operator examines an approval only in its step.
+[The steps of the proxy platforms](reference/conditions.md#the-steps-of-the-proxy-platforms) lists the steps, the approvals and the wait reasons.
+
+#### The status of a run
+
+On these platforms, `status.proxy.step` is the step of the run, for example `stop-source` or `wait-healthy`.
+While the send Job or the receive Job runs, the step is `copy`, and the message of `CloneCompleted` gives the step of the helper.
+`status.proxy.claim` is the session id while the cluster object has the claim annotation of this session.
+`status.proxy.systemIdentifier` of the receiver is the identifier that the receiver writes into the Patroni state of the target.
+
+`status.proxy.facts` records what the operator found.
+The operator writes only these keys:
+
+- `clusterUID`, `clusterKind`, `postgresVersion` and `clusterSystemIdentifier`: the cluster object at the start of the run.
+  On a receiver, `clusterSystemIdentifier` is the identifier of the target before the copy.
+- `sourceMode` and `sourceInstanceName`: `primary` or `replica`, and the instance that the sender copies.
+- `unloggedRelations` and `enabledSubscriptions`: the counts that a sender found on the primary, with `sourceInstance: replica`.
+- `primaryFlushLSN`, `primaryXmax`, `primaryCaptureEpoch` and `replicaReplayLSN`: the positions and the transaction counter at the stop of the replica.
+- `primaryXidsAfterStop`: the number of transaction ids that the primary used between the stop of the replica and the release.
+- `instances`: the names of the target instances.
+- `previousSystemIdentifier`: the identifier of the target before the copy, which the receiver writes in the step `patroni-state`.
+
+#### The annotations on the cluster objects
+
+The operator writes these annotations on objects of the database operators.
+The value is `spec.proxy.session.id`, except for `proxy-capture`.
+
+| Annotation | Object | Meaning |
+|---|---|---|
+| `pgcopydb-operator.io/proxy-claim` | The cluster object | This session uses the cluster. A Migration of a different session waits with the reason `ClaimedByOtherSession`. |
+| `pgcopydb-operator.io/proxy-completed` | The cluster object | This session completed its copy on the cluster. The operator also writes the annotation when you delete a sender or a receiver after its step `copy`. A new Migration with this session id fails with the reason `SessionAlreadyCompleted`. |
+| `pgcopydb-operator.io/proxy-held` | The StatefulSet of a replica | This session set the StatefulSet to zero replicas. |
+| `pgcopydb-operator.io/proxy-capture` | The StatefulSet of a replica | The facts `primaryFlushLSN`, `primaryXmax` and `replicaReplayLSN` at the stop of the replica, as JSON. A Migration that resumes the copy reads its facts from this annotation. |
+
+A new copy to the same cluster or from the same cluster needs a new session id.
+A sender Migration and a receiver Migration on these platforms have the finalizer `pgcopydb-operator.io/proxy-release`.
+When you delete the Migration, the operator deletes the helper Jobs and then the claim annotation.
+With `sourceInstance: replica`, it also sets `spec.paused` of the source to `false`.
+The operator does not delete the claim while a different Migration has the same role, session, platform and `clusterRef`.
 
 ### The volumes and the directories
 
@@ -883,6 +1011,9 @@ Thus, when you delete the Migration, you also delete these objects.
 - **Receiver**: for each instance, the operator creates the writer Job `<name>-proxy-write-<instance>` and a headless Service with the same name on port 7000.
   Then the operator creates the receive Job `<name>-proxy-receive`, which sends each chunk to all writers.
   With `link.mode: listen`, the operator also creates the Service `<name>-proxy`.
+- **Receiver on `percona-pg`**: before the copy, the operator also creates one empty Job `<name>-proxy-empty-<instance>` for each instance.
+  With `postCopy.fullBackup`, it creates the `PerconaPGBackup` `<name>-proxy-full`.
+  The Migration does not own this backup object, so the object stays when you delete the Migration.
 - **Relay**: the operator creates no object.
   On each pass, the operator registers the session at the relay of its install.
   When you delete the Migration, the operator deletes the session at the relay before the Migration disappears.
@@ -906,17 +1037,21 @@ Only the pods of the writer Jobs set an `fsGroup`, so the kubelet does not chang
 The names of the Jobs and of the Services must be 63 characters or less.
 Thus, keep the Migration name and the instance names short.
 
-A sender or a receiver is `Validating` until its objects exist, and it is `Cloning` while its Job runs.
+On the platform `manual`, a sender or a receiver is `Validating` until its objects exist, and it is `Cloning` while its Job runs.
 It is `Completed` when the send Job or the receive Job succeeds.
 The operator then deletes the writer Jobs and their Services, and this frees the target volumes.
+On the platforms `crunchy-pgo` and `percona-pg`, a run has more steps before and after the copy.
+[The steps of the proxy platforms](reference/conditions.md#the-steps-of-the-proxy-platforms) gives the phase of each step.
+
 A sender or a receiver is `Failed` when one of its Jobs fails, with the reason `ProxyJobFailed`.
 The message names the Job.
-For the send Job and the receive Job, it contains the last log line, if the manager can read the log.
-In all other cases, it contains the failure message of the Job.
+For the send Job, the receive Job and an empty Job, it contains the last log line, if the manager can read the log.
+For a writer Job, and when the manager cannot read the log, it contains the failure message of the Job.
 The operator does not start a failed Job again.
 The operator does not read `spec.suspend` on a proxy Migration.
 
-On a sender or a receiver, `status.proxy` contains the step, the bytes and the chunks from the last progress line of the Job log.
+On a sender or a receiver, `status.proxy` contains the bytes and the chunks from the last progress line of the Job log.
+On the platform `manual`, `status.proxy.step` is the step of that progress line.
 It also contains `lastError`.
 `status.proxy.systemIdentifier` and `status.proxy.clusterState` contain the values that the sender read from `global/pg_control`.
 A sender shows them before its peer connects.

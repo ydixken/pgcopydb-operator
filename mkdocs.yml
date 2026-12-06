@@ -46,6 +46,10 @@ nav:
       - Physical copy (proxy mode): operations/physical-copy.md
       - Proxy mode operator runbook: operations/proxy-operator-runbook.md
       - Proxy mode migration runbook: operations/proxy-migration-runbook.md
+      - Proxy mode, Crunchy PGO as the source: operations/proxy-crunchy-source.md
+      - Proxy mode, a replica as the source: operations/proxy-replica-source.md
+      - Proxy mode, a Percona cluster as the target: operations/proxy-percona-target.md
+      - Proxy mode, from Crunchy PGO to Percona: operations/proxy-crunchy-to-percona.md
       - Verification: operations/verification.md
       - Dry run, suspend, retries, deletion: operations/lifecycle.md
       - Monitoring: operations/monitoring.md

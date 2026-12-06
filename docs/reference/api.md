@@ -451,8 +451,9 @@ _Appears in:_
 
 
 
-ProxyApprovals carries the tokens a human copies from status.proxy.gates.
-A token is valid for one object only, so a token in a stored manifest never matches.
+ProxyApprovals carries the approvals of the gates in status.proxy.gates.
+Each value MUST equal metadata.uid of the cluster object in clusterRef, so an
+approval never applies to a cluster object that was created again.
 
 
 
@@ -462,16 +463,17 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `downtime` _string_ | downtime allows a sender to stop the source. |  | MaxLength: 128 <br />Optional: \{\} <br /> |
-| `stopTarget` _string_ | stopTarget allows a receiver to stop the target and to take over its address. |  | MaxLength: 128 <br />Optional: \{\} <br /> |
-| `dataLoss` _string_ | dataLoss allows a receiver to prune the target volumes and to delete its backups. |  | MaxLength: 128 <br />Optional: \{\} <br /> |
+| `replicaLoss` _string_ | replicaLoss accepts what a copy from a replica does not hold. The condition<br />Approved lists it. |  | MaxLength: 128 <br />Optional: \{\} <br /> |
+| `stopTarget` _string_ | stopTarget allows a receiver to stop the target and to keep it stopped until the copy is verified. |  | MaxLength: 128 <br />Optional: \{\} <br /> |
+| `dataLoss` _string_ | dataLoss allows a receiver to empty the data and WAL volumes of the target. |  | MaxLength: 128 <br />Optional: \{\} <br /> |
 
 
 #### ProxyGate
 
 
 
-ProxyGate is one approval a run waits for. A human copies token into the
-field of spec.proxy.approvals that has the name of the gate.
+ProxyGate is one approval a run waits for. A human writes metadata.uid of
+the cluster object into the field of spec.proxy.approvals that has the name of the gate.
 
 
 
@@ -480,8 +482,8 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `name` _string_ | name is downtime, stopTarget or dataLoss. |  |  |
-| `token` _string_ | token is random, and valid for this object only. |  | Optional: \{\} <br /> |
+| `name` _string_ | name is downtime, replicaLoss, stopTarget or dataLoss. |  |  |
+| `token` _string_ | token is not used: it stays empty. |  | Optional: \{\} <br /> |
 | `allows` _string_ | allows says what the approval permits. |  | Optional: \{\} <br /> |
 
 
@@ -641,8 +643,8 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `recreateStanza` _boolean_ | recreateStanza creates the backup stanza again for the copied cluster. |  | Optional: \{\} <br /> |
-| `fullBackup` _boolean_ | fullBackup runs one full backup of the copied cluster. |  | Optional: \{\} <br /> |
+| `recreateStanza` _boolean_ | recreateStanza upgrades the backup stanza of the target for the copied cluster, right after<br />the target is healthy. The old backups stay. A percona-pg receiver requires it. |  | Optional: \{\} <br /> |
+| `fullBackup` _boolean_ | fullBackup runs one full backup of the copied cluster, and waits for it. |  | Optional: \{\} <br /> |
 
 
 #### ProxySession
@@ -679,12 +681,13 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `role` _string_ | role is what this Migration does in the run. Immutable. |  | Enum: [relay sender receiver] <br />Required: \{\} <br /> |
 | `session` _[ProxySession](#proxysession)_ | session identifies the run and its key material. Immutable. |  | Required: \{\} <br /> |
-| `platform` _string_ | platform names the operator that manages the database, or manual when<br />the Migration names the volumes itself. Sender and receiver only. Immutable. |  | Enum: [crunchy-pgo percona-pg manual] <br />Optional: \{\} <br /> |
-| `clusterRef` _[ProxyLocalRef](#proxylocalref)_ | clusterRef names the cluster object of the platform. Immutable. |  | Optional: \{\} <br /> |
+| `platform` _string_ | platform names the operator that manages the database, or manual when<br />the Migration names the volumes itself. crunchy-pgo runs for a sender,<br />percona-pg for a receiver. Sender and receiver only. Immutable. |  | Enum: [crunchy-pgo percona-pg manual] <br />Optional: \{\} <br /> |
+| `clusterRef` _[ProxyLocalRef](#proxylocalref)_ | clusterRef names the cluster object of the platform: the PostgresCluster of<br />crunchy-pgo or the PerconaPGCluster of percona-pg. Immutable. |  | Optional: \{\} <br /> |
+| `sourceInstance` _string_ | sourceInstance selects the instance of a crunchy-pgo source that a sender<br />copies. primary stops the whole cluster. replica stops one replica and the<br />primary keeps running. Unset means primary. Sender only. Immutable. |  | Enum: [primary replica] <br />Optional: \{\} <br /> |
 | `runAsUser` _integer_ | runAsUser is the uid, and on the writers the fsGroup, of the helper pods.<br />It MUST own the files of the database. | 26 | Minimum: 1 <br />Optional: \{\} <br /> |
 | `link` _[ProxyLink](#proxylink)_ | link configures the connection to the relay. Sender and receiver only. |  | Optional: \{\} <br /> |
 | `transfer` _[ProxyTransfer](#proxytransfer)_ | transfer tunes the copy. |  | Optional: \{\} <br /> |
-| `approvals` _[ProxyApprovals](#proxyapprovals)_ | approvals carries the tokens of the gates in status.proxy.gates. Mutable. |  | Optional: \{\} <br /> |
+| `approvals` _[ProxyApprovals](#proxyapprovals)_ | approvals carries the approvals of the gates in status.proxy.gates. Mutable. |  | Optional: \{\} <br /> |
 | `postCopy` _[ProxyPostCopy](#proxypostcopy)_ | postCopy selects the steps of a receiver after the target has started. |  | Optional: \{\} <br /> |
 | `peerFacts` _object (keys:string, values:string)_ | peerFacts are the facts the sender published in its status.proxy.facts,<br />for a receiver to compare before the relay connects both. Mutable. |  | MaxProperties: 64 <br />Optional: \{\} <br /> |
 | `peers` _[ProxyPeers](#proxypeers)_ | peers configures both legs of a relay. Relay only. |  | Optional: \{\} <br /> |
@@ -704,12 +707,12 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `step` _string_ | step is the step of the procedure the run is in. |  | Optional: \{\} <br /> |
+| `step` _string_ | step is the step of the procedure the run is in. For platform manual it is the step of the helper. |  | Optional: \{\} <br /> |
 | `sessionID` _string_ | sessionID is the spec.proxy.session.id this status belongs to. |  | Optional: \{\} <br /> |
 | `systemIdentifier` _string_ | systemIdentifier is the database system identifier that the sender read from global/pg_control. |  | Optional: \{\} <br /> |
 | `clusterState` _string_ | clusterState is the cluster state that the sender read: "shut down" or "shut down in recovery". |  | Optional: \{\} <br /> |
 | `peers` _[ProxyPeerStatus](#proxypeerstatus) array_ | peers reports both legs of a relay. |  | Optional: \{\} <br /> |
-| `facts` _object (keys:string, values:string)_ | facts are what this side found about its database, for the peer to compare. |  | Optional: \{\} <br /> |
+| `facts` _object (keys:string, values:string)_ | facts are what this side found about its database and its cluster object. |  | Optional: \{\} <br /> |
 | `gates` _[ProxyGate](#proxygate) array_ | gates lists the approvals the run waits for. |  | Optional: \{\} <br /> |
 | `bytesTotal` _integer_ |  |  | Optional: \{\} <br /> |
 | `bytesDone` _integer_ | bytesDone counts the bytes that every writer has acknowledged. In the step<br />verify of a receiver, it counts the bytes that every writer verified, so it<br />starts again from zero. The gauge pgcopydb_migration_clone_copied_bytes shows it. |  | Optional: \{\} <br /> |
@@ -719,7 +722,7 @@ _Appears in:_
 | `filesDone` _integer_ |  |  | Optional: \{\} <br /> |
 | `writers` _[ProxyWriterStatus](#proxywriterstatus) array_ | writers holds one entry per target instance of a receiver. |  | Optional: \{\} <br /> |
 | `takeover` _[ProxyTakeoverStatus](#proxytakeoverstatus)_ | takeover records the address takeover of a listening helper. |  | Optional: \{\} <br /> |
-| `claim` _string_ | claim is the claim this run wrote on the cluster object, empty before<br />the claim and after the release. |  | Optional: \{\} <br /> |
+| `claim` _string_ | claim is the session id while the cluster object carries the claim of this<br />session, empty before the claim and after the release. |  | Optional: \{\} <br /> |
 | `resumes` _integer_ | resumes counts how often the copy went on after an interruption. |  | Optional: \{\} <br /> |
 | `held` _boolean_ | held is true while a failure after a gate keeps the run waiting. The run<br />continues by itself when the cause is gone. |  | Optional: \{\} <br /> |
 | `heldReason` _string_ | heldReason is the cause of the hold. |  | Optional: \{\} <br /> |

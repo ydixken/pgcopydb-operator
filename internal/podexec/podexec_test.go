@@ -381,6 +381,19 @@ func TestInPod_RequestShape(t *testing.T) {
 	}
 }
 
+// A connector runs SQL in the database container of a pod that is not a worker.
+func TestInContainer_NamesTheContainer(t *testing.T) {
+	srv := newAPIServer(t)
+	e := newExec(t, srv.URL)
+	if _, err := e.InContainer(context.Background(), "ns", "db-0", "database", []string{"psql", "-c", "select 1"}); err == nil {
+		t.Fatal("want stream error from a non-SPDY server")
+	}
+	req := srv.lastRequest(t)
+	if !strings.HasSuffix(req.Path, "/pods/db-0/exec") || req.Query().Get("container") != "database" {
+		t.Fatalf("exec request = %s?%s, want pod db-0 and container database", req.Path, req.RawQuery)
+	}
+}
+
 // TestInPod_Success drives the whole websocket exec path: the fake API
 // upgrades the connection, streams stdout, and closes cleanly, so the bytes
 // the "pod" wrote come back with a nil error.

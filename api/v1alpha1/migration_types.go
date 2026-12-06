@@ -840,6 +840,12 @@ const (
 	ProxyPlatformManual     = "manual"
 )
 
+// The spec.proxy.sourceInstance values.
+const (
+	ProxySourcePrimary = "primary"
+	ProxySourceReplica = "replica"
+)
+
 // The modes of spec.proxy.link and of the legs under spec.proxy.peers.
 const (
 	ProxyLinkListen = "listen"
@@ -943,20 +949,27 @@ type ProxyTransfer struct {
 	ChunkSize *resource.Quantity `json:"chunkSize,omitempty"`
 }
 
-// ProxyApprovals carries the tokens a human copies from status.proxy.gates.
-// A token is valid for one object only, so a token in a stored manifest never matches.
+// ProxyApprovals carries the approvals of the gates in status.proxy.gates.
+// Each value MUST equal metadata.uid of the cluster object in clusterRef, so an
+// approval never applies to a cluster object that was created again.
 type ProxyApprovals struct {
 	// downtime allows a sender to stop the source.
 	// +kubebuilder:validation:MaxLength=128
 	// +optional
 	Downtime string `json:"downtime,omitempty"`
 
-	// stopTarget allows a receiver to stop the target and to take over its address.
+	// replicaLoss accepts what a copy from a replica does not hold. The condition
+	// Approved lists it.
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	ReplicaLoss string `json:"replicaLoss,omitempty"`
+
+	// stopTarget allows a receiver to stop the target and to keep it stopped until the copy is verified.
 	// +kubebuilder:validation:MaxLength=128
 	// +optional
 	StopTarget string `json:"stopTarget,omitempty"`
 
-	// dataLoss allows a receiver to prune the target volumes and to delete its backups.
+	// dataLoss allows a receiver to empty the data and WAL volumes of the target.
 	// +kubebuilder:validation:MaxLength=128
 	// +optional
 	DataLoss string `json:"dataLoss,omitempty"`
@@ -964,11 +977,12 @@ type ProxyApprovals struct {
 
 // ProxyPostCopy selects what a receiver does after the target has started.
 type ProxyPostCopy struct {
-	// recreateStanza creates the backup stanza again for the copied cluster.
+	// recreateStanza upgrades the backup stanza of the target for the copied cluster, right after
+	// the target is healthy. The old backups stay. A percona-pg receiver requires it.
 	// +optional
 	RecreateStanza bool `json:"recreateStanza,omitempty"`
 
-	// fullBackup runs one full backup of the copied cluster.
+	// fullBackup runs one full backup of the copied cluster, and waits for it.
 	// +optional
 	FullBackup bool `json:"fullBackup,omitempty"`
 }
@@ -1080,6 +1094,10 @@ type ProxyManual struct {
 // +kubebuilder:validation:XValidation:rule="self.role != 'relay' || (has(self.peers) && !has(self.platform) && !has(self.clusterRef) && !has(self.link) && !has(self.manual))",message="role relay requires peers and forbids platform, clusterRef, link and manual"
 // +kubebuilder:validation:XValidation:rule="self.role == 'relay' || (has(self.platform) && has(self.link) && !has(self.peers))",message="roles sender and receiver require platform and link and forbid peers"
 // +kubebuilder:validation:XValidation:rule="!(has(self.platform) && self.platform == 'manual') || (has(self.manual) && (self.role != 'sender' || has(self.manual.volumes)) && (self.role != 'receiver' || has(self.manual.instances)))",message="platform manual requires manual, with volumes for a sender and instances for a receiver"
+// +kubebuilder:validation:XValidation:rule="!has(self.platform) || self.platform == 'manual' || (has(self.clusterRef) && !has(self.manual))",message="platforms crunchy-pgo and percona-pg require clusterRef and forbid manual"
+// +kubebuilder:validation:XValidation:rule="!has(self.sourceInstance) || (self.role == 'sender' && has(self.platform) && self.platform == 'crunchy-pgo')",message="sourceInstance requires role sender and platform crunchy-pgo"
+// +kubebuilder:validation:XValidation:rule="has(self.sourceInstance) == has(oldSelf.sourceInstance) && (!has(self.sourceInstance) || self.sourceInstance == oldSelf.sourceInstance)",message="sourceInstance is immutable: create a separate Migration"
+// +kubebuilder:validation:XValidation:rule="!has(self.platform) || self.platform != 'percona-pg' || (has(self.postCopy) && has(self.postCopy.recreateStanza) && self.postCopy.recreateStanza)",message="platform percona-pg requires postCopy.recreateStanza: the archive of the target fails without a sign until the stanza is upgraded"
 type ProxySpec struct {
 	// role is what this Migration does in the run. Immutable.
 	// +kubebuilder:validation:Enum=relay;sender;receiver
@@ -1091,14 +1109,23 @@ type ProxySpec struct {
 	Session ProxySession `json:"session"`
 
 	// platform names the operator that manages the database, or manual when
-	// the Migration names the volumes itself. Sender and receiver only. Immutable.
+	// the Migration names the volumes itself. crunchy-pgo runs for a sender,
+	// percona-pg for a receiver. Sender and receiver only. Immutable.
 	// +kubebuilder:validation:Enum=crunchy-pgo;percona-pg;manual
 	// +optional
 	Platform string `json:"platform,omitempty"`
 
-	// clusterRef names the cluster object of the platform. Immutable.
+	// clusterRef names the cluster object of the platform: the PostgresCluster of
+	// crunchy-pgo or the PerconaPGCluster of percona-pg. Immutable.
 	// +optional
 	ClusterRef *ProxyLocalRef `json:"clusterRef,omitempty"`
+
+	// sourceInstance selects the instance of a crunchy-pgo source that a sender
+	// copies. primary stops the whole cluster. replica stops one replica and the
+	// primary keeps running. Unset means primary. Sender only. Immutable.
+	// +kubebuilder:validation:Enum=primary;replica
+	// +optional
+	SourceInstance string `json:"sourceInstance,omitempty"`
 
 	// runAsUser is the uid, and on the writers the fsGroup, of the helper pods.
 	// It MUST own the files of the database.
@@ -1115,7 +1142,7 @@ type ProxySpec struct {
 	// +optional
 	Transfer ProxyTransfer `json:"transfer,omitzero"`
 
-	// approvals carries the tokens of the gates in status.proxy.gates. Mutable.
+	// approvals carries the approvals of the gates in status.proxy.gates. Mutable.
 	// +optional
 	Approvals ProxyApprovals `json:"approvals,omitzero"`
 
@@ -1461,12 +1488,12 @@ type ProxyPeerStatus struct {
 	Connected bool `json:"connected"`
 }
 
-// ProxyGate is one approval a run waits for. A human copies token into the
-// field of spec.proxy.approvals that has the name of the gate.
+// ProxyGate is one approval a run waits for. A human writes metadata.uid of
+// the cluster object into the field of spec.proxy.approvals that has the name of the gate.
 type ProxyGate struct {
-	// name is downtime, stopTarget or dataLoss.
+	// name is downtime, replicaLoss, stopTarget or dataLoss.
 	Name string `json:"name"`
-	// token is random, and valid for this object only.
+	// token is not used: it stays empty.
 	// +optional
 	Token string `json:"token,omitempty"`
 	// allows says what the approval permits.
@@ -1502,7 +1529,7 @@ type ProxyTakeoverStatus struct {
 
 // ProxyStatus is the observed state of a run with clone.mode proxy.
 type ProxyStatus struct {
-	// step is the step of the procedure the run is in.
+	// step is the step of the procedure the run is in. For platform manual it is the step of the helper.
 	// +optional
 	Step string `json:"step,omitempty"`
 
@@ -1524,7 +1551,7 @@ type ProxyStatus struct {
 	// +optional
 	Peers []ProxyPeerStatus `json:"peers,omitempty"`
 
-	// facts are what this side found about its database, for the peer to compare.
+	// facts are what this side found about its database and its cluster object.
 	// +optional
 	Facts map[string]string `json:"facts,omitempty"`
 
@@ -1561,8 +1588,8 @@ type ProxyStatus struct {
 	// +optional
 	Takeover *ProxyTakeoverStatus `json:"takeover,omitempty"`
 
-	// claim is the claim this run wrote on the cluster object, empty before
-	// the claim and after the release.
+	// claim is the session id while the cluster object carries the claim of this
+	// session, empty before the claim and after the release.
 	// +optional
 	Claim string `json:"claim,omitempty"`
 
