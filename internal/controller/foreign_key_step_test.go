@@ -110,6 +110,16 @@ func TestBuildForeignKeyStepJob(t *testing.T) {
 	}
 }
 
+// The progress sampler counts backends named pgcopydb% as pgcopydb workers, so
+// a step session with such a name would read as a copy still running.
+func TestForeignKeyStepSessionsAreNoPgcopydbWorkers(t *testing.T) {
+	for line := range strings.SplitSeq(foreignKeyStepBody, "\n") {
+		if _, name, ok := strings.Cut(line, "application_name = '"); ok && strings.HasPrefix(name, "pgcopydb") {
+			t.Fatalf("step session named like a pgcopydb worker: %s", line)
+		}
+	}
+}
+
 const fkSchemaSQL = `CREATE TABLE ref (id int PRIMARY KEY);
 CREATE TABLE ref_p (id int PRIMARY KEY) PARTITION BY HASH (id);
 CREATE TABLE ref_p0 PARTITION OF ref_p FOR VALUES WITH (MODULUS 2, REMAINDER 0);

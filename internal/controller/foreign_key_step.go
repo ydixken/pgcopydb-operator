@@ -149,9 +149,11 @@ psql "$PGCOPYDB_TARGET_PGURI" -Xq -v ON_ERROR_STOP=1 -At -F "$(printf '\t')" \
 
 # run_unit kind key relation nested sql runs one statement in its own session
 # and transaction, and retries it while it waits for a lock.
+# The application_name must not start with pgcopydb: the progress sampler
+# counts those backends as pgcopydb workers.
 run_unit() {
   local kind=$1 key=$2 rel=$3 nested=$4 sql=$5 try=0 out set
-  set="SET lock_timeout = '$FK_LOCK_TIMEOUT'; SET statement_timeout = 0; SET application_name = 'pgcopydb-operator-fkeys';"
+  set="SET lock_timeout = '$FK_LOCK_TIMEOUT'; SET statement_timeout = 0; SET application_name = 'operator-fkeys-step';"
   [ "$nested" = t ] && set="$set SET enable_hashjoin = off; SET enable_mergejoin = off;"
   while :; do
     if out=$(psql "$PGCOPYDB_TARGET_PGURI" -Xq -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -c "$set" -c "$sql" 2>&1); then

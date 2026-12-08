@@ -76,7 +76,7 @@ Each statement runs in its own session and transaction, with `lock_timeout` set 
 A statement that does not get its lock in this time starts again after a pause, up to 30 times.
 Thus the step does not hold the apply for long.
 `VALIDATE CONSTRAINT` blocks no writes of the apply.
-The sessions use `application_name = pgcopydb-operator-fkeys`, so you can find them in `pg_stat_activity`.
+The sessions use `application_name = operator-fkeys-step`, so you can find them in `pg_stat_activity`.
 
 ### Plan of the validation query
 
