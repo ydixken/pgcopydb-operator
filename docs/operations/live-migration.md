@@ -317,6 +317,9 @@ Approval does not stop source writes or freeze the stream while catch-up is pend
 
 6. A cleanup Job (`<name>-cleanup`) drops the replication slot, the auto-created publication, and the target origin.
     With `spec.follow.walWorkers` above 1, it also drops each WAL worker slot and each per-table publication on the source, and each WAL worker origin on the target.
+    The Job sets `PGOPTIONS=-c default_transaction_read_only=off`.
+    Thus it can drop the publication when you made the source read-only for the cutover with `ALTER DATABASE ... SET default_transaction_read_only = on` or with the same setting on a role.
+    A connection URI that sets its own `options` replaces this default.
     After any requested [post-transfer verification](verification.md), `Complete` becomes True and the phase is `Completed`.
 
 7. Connect the application to the target.

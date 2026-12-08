@@ -4427,3 +4427,25 @@ func TestPreflightScript_SkipFKValidation(t *testing.T) {
 		})
 	}
 }
+
+// TestBuildCleanupJob_WritesOnReadOnlySource: a cutover that makes the source
+// read-only must not leave the slot and publication behind, so every cleanup
+// shape opens its sessions with read-write transactions by default.
+func TestBuildCleanupJob_WritesOnReadOnlySource(t *testing.T) {
+	plain := passwordMigration()
+	workers := passwordMigration()
+	workers.Spec.Follow = &v1beta1.FollowOptions{Enabled: true, Plugin: pgoutputPlugin, WalWorkers: 3}
+	for name, m := range map[string]*v1beta1.Migration{
+		"plain":          plain,
+		"wal workers":    workers,
+		"partial tables": partialTableMigration(),
+	} {
+		job, err := buildCleanupJob(m, testRunnerImage)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := envValue(job.Spec.Template.Spec.Containers[0].Env, "PGOPTIONS"); got != cleanupPGOptions {
+			t.Errorf("%s: cleanup PGOPTIONS = %q, want %q", name, got, cleanupPGOptions)
+		}
+	}
+}

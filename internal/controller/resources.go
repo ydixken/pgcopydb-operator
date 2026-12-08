@@ -264,6 +264,23 @@ PUBLICATION_RETRY`
 // origins after a live migration, abort or deletion. It reuses the worker pod
 // shape for the work-dir catalogs. Job retries are safe: it is idempotent.
 func buildCleanupJob(m *v1beta1.Migration, runnerImage string) (*batchv1.Job, error) {
+	job, err := cleanupJob(m, runnerImage)
+	if err != nil {
+		return nil, err
+	}
+	// A cutover often makes the source read-only for its users. DROP PUBLICATION
+	// is DDL, so it fails in a read-only transaction and leaves the slot behind.
+	// This only changes the default: a URI that sets options keeps its own.
+	c := &job.Spec.Template.Spec.Containers[0]
+	c.Env = append(c.Env, corev1.EnvVar{Name: "PGOPTIONS", Value: cleanupPGOptions})
+	return job, nil
+}
+
+// cleanupPGOptions lets the cleanup sessions write on a source whose database
+// or role defaults to read-only transactions.
+const cleanupPGOptions = "-c default_transaction_read_only=off"
+
+func cleanupJob(m *v1beta1.Migration, runnerImage string) (*batchv1.Job, error) {
 	if sweep := walWorkersSweep(m); hasPartialTables(m) || sweep != "" {
 		script := "set -eu\n" + managedPublicationCleanup(m, false) +
 			"pgcopydb " + strings.Join(cleanupArgs(m), " ") + "\n" + managedPublicationCleanup(m, true) + sweep
