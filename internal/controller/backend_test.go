@@ -98,6 +98,9 @@ func TestValidateNativeConfigRejectsUnqualifiedOptions(t *testing.T) {
 			m.Spec.Follow = &v1beta1.FollowOptions{Enabled: true, Plugin: "test_decoding"}
 		}},
 		{"rehearsal", func(m *v1beta1.Migration) { m.Spec.Verification = &v1beta1.VerificationOptions{Rehearsal: true} }},
+		{"compare table jobs", func(m *v1beta1.Migration) {
+			m.Spec.Verification = &v1beta1.VerificationOptions{Data: true, TableJobs: 16}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := nativeMigration()

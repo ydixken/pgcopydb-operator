@@ -324,10 +324,11 @@ pgcopydb list tables --dir ` + dataCompareDir + ` --filters ` + dataFiltersPath 
 }
 
 func dataComparisonStrict(m *v1beta1.Migration) string {
+	wrapper := compareDataStrictWith(verificationTableJobs(m))
 	if !hasPartialTables(m) {
-		return compareDataStrict
+		return wrapper
 	}
-	return strings.ReplaceAll(compareDataStrict, pgcopydb.WorkDir, dataCompareDir)
+	return strings.ReplaceAll(wrapper, pgcopydb.WorkDir, dataCompareDir)
 }
 
 func unloggedPolicyMessage(m *v1beta1.Migration) string {

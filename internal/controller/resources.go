@@ -395,10 +395,10 @@ const (
 // trap ends the compare's queries on both sides, which pgcopydb alone does not.
 func rehearsalScript(m *v1beta1.Migration) string {
 	list := append([]string{"list", "tables", flagDir, pgcopydb.WorkDir}, pgcopydb.FiltersArgs(m.Spec.Clone.Filters)...)
-	compare := pgcopydb.CompareDataArgs()
+	compare := pgcopydb.CompareDataArgs(verificationTableJobs(m))
 	if hasPartialTables(m) {
 		list = []string{"list", "tables", flagDir, dataCompareDir, "--filters", dataFiltersPath}
-		compare = []string{"compare", "data", flagDir, dataCompareDir, "--json"}
+		compare[slices.Index(compare, pgcopydb.WorkDir)] = dataCompareDir
 	}
 	return `set -u
 pid=
