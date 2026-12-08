@@ -398,6 +398,15 @@ var _ = Describe("Migration", func() {
 			psqlDB(cluster, postgresContainer,
 				"CREATE DATABASE "+db+" OWNER "+sqlIdent(appRole(cluster))+" TEMPLATE template0")
 		}
+		// EXECUTE on the replication origin functions is granted per database,
+		// so the fresh target database needs what the follow preflight checks.
+		psqlDB(targetCluster, db, "DO $grant$ DECLARE f regprocedure; BEGIN "+
+			"FOR f IN SELECT p.oid::regprocedure FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "+
+			"WHERE n.nspname = 'pg_catalog' AND p.proname IN ('pg_replication_origin_oid', 'pg_replication_origin_create', "+
+			"'pg_replication_origin_drop', 'pg_replication_origin_session_setup', 'pg_replication_origin_xact_setup', "+
+			"'pg_replication_origin_advance', 'pg_replication_origin_progress') LOOP "+
+			"EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO %I', f, "+sqlLiteral(appRole(targetCluster))+"); "+
+			"END LOOP; END $grant$")
 		owner := sqlIdent(appRole(sourceCluster))
 		psqlDB(sourceCluster, db, "CREATE TABLE fk_ref (id int PRIMARY KEY); "+
 			"CREATE TABLE fk_child (id int PRIMARY KEY, ref_id int REFERENCES fk_ref (id)); "+
