@@ -1020,6 +1020,7 @@ _Appears in:_
 | `schema` _boolean_ | schema runs pgcopydb compare schema: tables, columns, indexes,<br />constraints, and sequence values as pgcopydb models them. Not a full<br />DDL diff (no functions, triggers, ACLs, defaults). |  | Optional: \{\} <br /> |
 | `data` _boolean_ | data runs pgcopydb compare data: per-table row counts and full-table<br />checksums. Expensive: budget a sequential scan of every table on both<br />sides. |  | Optional: \{\} <br /> |
 | `rehearsal` _boolean_ | rehearsal runs pgcopydb compare data once while a live migration streams,<br />to measure how long the compare in the cutover window takes. It needs<br />follow.enabled and cutover.mode Manual. Each change from false to true<br />starts one run; the run never sets Verified or the phase, and differing<br />tables are expected while the target still applies changes. |  | Optional: \{\} <br /> |
+| `tableJobs` _integer_ | tableJobs is the number of tables pgcopydb compare data checks at the same<br />time (--table-jobs), in the drain verify of the cutover, in the data check,<br />and in the rehearsal. Unset keeps pgcopydb's default of four. Each job<br />holds one checksum query on the source and one on the target, so the<br />servers need a free core per job on each side. A change reaches the next<br />compare Job that starts, not one that runs. |  | Maximum: 64 <br />Minimum: 1 <br />Optional: \{\} <br /> |
 
 
 #### VerificationProgress

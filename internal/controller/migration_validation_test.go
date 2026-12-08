@@ -301,7 +301,28 @@ var _ = Describe("Migration CRD validation", func() {
 			rehearse(&v1beta1.FollowOptions{Enabled: true}, v1beta1.CutoverAutomatic)(m)
 			m.Spec.Verification.Rehearsal = false
 		}, ""),
+		Entry("verification tableJobs at the maximum", "cel-verify-jobs-max", func(m *v1beta1.Migration) {
+			m.Spec.Verification = &v1beta1.VerificationOptions{TableJobs: 64}
+		}, ""),
+		Entry("verification tableJobs above the maximum", "cel-verify-jobs-over", func(m *v1beta1.Migration) {
+			m.Spec.Verification = &v1beta1.VerificationOptions{TableJobs: 65}
+		}, "less than or equal to 64"),
+		Entry("verification tableJobs below one", "cel-verify-jobs-negative", func(m *v1beta1.Migration) {
+			m.Spec.Verification = &v1beta1.VerificationOptions{TableJobs: -1}
+		}, "greater than or equal to 1"),
 	)
+
+	// The field exists to be raised before the cutover, once the copy shows how
+	// long the compare would take, so a running Migration must accept the change.
+	It("lets verification.tableJobs change on an existing Migration", func() {
+		m := validMigration("cel-verify-jobs-raise")
+		m.Spec.Verification = &v1beta1.VerificationOptions{TableJobs: 4}
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, m) })
+
+		m.Spec.Verification.TableJobs = 16
+		Expect(k8sClient.Update(ctx, m)).To(Succeed())
+	})
 
 	It("keeps a rehearsing Migration from switching to an Automatic cutover", func() {
 		m := validMigration("cel-rehearsal-switch")

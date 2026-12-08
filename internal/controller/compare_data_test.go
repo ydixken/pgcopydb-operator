@@ -27,6 +27,9 @@ import (
 	"testing"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
+
+	v1beta1 "github.com/ydixken/pgcopydb-operator/api/v1beta1"
 	"github.com/ydixken/pgcopydb-operator/internal/pgcopydb"
 )
 
@@ -467,5 +470,47 @@ func TestVerifyScript_ComparesThroughTheWrapper(t *testing.T) {
 	// refusal line and stays the thing that reports DrainIncomplete.
 	if strings.Contains(compareDataStrict, "exit ") {
 		t.Fatalf("the wrapper must return, not exit, or the drain verdict line is lost:\n%s", compareDataStrict)
+	}
+}
+
+// TestCompareTableJobs: spec.verification.tableJobs reaches every compare data
+// run (drain verify, data check, rehearsal), also on the partial-table path that
+// compares in its own directory, and an unset field leaves pgcopydb its default.
+func TestCompareTableJobs(t *testing.T) {
+	scripts := func(m *v1beta1.Migration) map[string]string {
+		t.Helper()
+		out := map[string]string{}
+		for name, build := range map[string]func() (*batchv1.Job, error){
+			"drain verify":  func() (*batchv1.Job, error) { return buildVerifyJob(m, testRunnerImage, "") },
+			"data check":    func() (*batchv1.Job, error) { return buildCompareJob(m, testRunnerImage, compareData) },
+			"rehearsal job": func() (*batchv1.Job, error) { return buildRehearsalJob(m, testRunnerImage, 1) },
+		} {
+			job, err := build()
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			out[name] = job.Spec.Template.Spec.Containers[0].Args[1]
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name string
+		m    *v1beta1.Migration
+		dir  string
+	}{
+		{"whole database", passwordMigration(), pgcopydb.WorkDir},
+		{"partial tables", partialTableMigration(), dataCompareDir},
+	} {
+		unset := scripts(tc.m)
+		tc.m.Spec.Verification = &v1beta1.VerificationOptions{TableJobs: 16}
+		want := "compare data --dir " + tc.dir + " --json --table-jobs 16"
+		for name, script := range scripts(tc.m) {
+			if strings.Contains(unset[name], "--table-jobs") {
+				t.Errorf("%s, %s: unset tableJobs must keep the pgcopydb default:\n%s", tc.name, name, unset[name])
+			}
+			if !strings.Contains(script, want) {
+				t.Errorf("%s, %s: want %q in:\n%s", tc.name, name, want, script)
+			}
+		}
 	}
 }

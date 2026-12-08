@@ -33,9 +33,14 @@ func CompareSchemaArgs(allDatabases bool) []string {
 }
 
 // CompareDataArgs requests JSON so compare_data_strict can reject empty or
-// incomplete reports even when the comparator exits successfully.
-func CompareDataArgs() []string {
-	return []string{"compare", "data", flagDir, WorkDir, "--json"}
+// incomplete reports even when the comparator exits successfully. A tableJobs
+// of 0 leaves --table-jobs to pgcopydb's default.
+func CompareDataArgs(tableJobs int32) []string {
+	args := []string{"compare", "data", flagDir, WorkDir, "--json"}
+	if tableJobs > 0 {
+		args = append(args, "--table-jobs", itoa(tableJobs))
+	}
+	return args
 }
 
 // CompareProgressPrefix opens the compare progress message the bundled runner's
