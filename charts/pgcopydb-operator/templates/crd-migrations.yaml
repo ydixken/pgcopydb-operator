@@ -615,6 +615,14 @@ spec:
                       keys NOT VALID or not created. Without it the cutover waits until a
                       retry finds them all valid.
                     type: boolean
+                  analyzePartitionedTables:
+                    description: |-
+                      analyzePartitionedTables runs ANALYZE on each partitioned table of the
+                      target before the step validates. Autovacuum never analyzes a
+                      partitioned table, so without this the planner has no statistics for it,
+                      both in the validation and after the cutover. Before PostgreSQL 18 the
+                      ANALYZE of a parent also reads all its partitions.
+                    type: boolean
                   createWhileStreaming:
                     description: |-
                       createWhileStreaming lets the step create the foreign keys that pgcopydb
@@ -3022,6 +3030,11 @@ spec:
                   foreignKeyStep reports the latest run of the foreign key step
                   (spec.foreignKeys.mode Operator).
                 properties:
+                  analyzedTables:
+                    description: analyzedTables is how many partitioned tables the
+                      run analyzed.
+                    format: int32
+                    type: integer
                   completedAt:
                     format: date-time
                     type: string
@@ -4346,6 +4359,14 @@ spec:
                       keys NOT VALID or not created. Without it the cutover waits until a
                       retry finds them all valid.
                     type: boolean
+                  analyzePartitionedTables:
+                    description: |-
+                      analyzePartitionedTables runs ANALYZE on each partitioned table of the
+                      target before the step validates. Autovacuum never analyzes a
+                      partitioned table, so without this the planner has no statistics for it,
+                      both in the validation and after the cutover. Before PostgreSQL 18 the
+                      ANALYZE of a parent also reads all its partitions.
+                    type: boolean
                   createWhileStreaming:
                     description: |-
                       createWhileStreaming lets the step create the foreign keys that pgcopydb
@@ -6753,6 +6774,11 @@ spec:
                   foreignKeyStep reports the latest run of the foreign key step
                   (spec.foreignKeys.mode Operator).
                 properties:
+                  analyzedTables:
+                    description: analyzedTables is how many partitioned tables the
+                      run analyzed.
+                    format: int32
+                    type: integer
                   completedAt:
                     format: date-time
                     type: string

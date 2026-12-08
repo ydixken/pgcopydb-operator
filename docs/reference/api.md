@@ -254,6 +254,7 @@ _Appears in:_
 | `lockTimeout` _string_ | lockTimeout is the lock_timeout of each statement, as a PostgreSQL<br />interval. A statement that waits longer starts again after a pause, up<br />to 30 times. Default 5s. |  | Pattern: `^[1-9][0-9]*(ms\|s\|min)$` <br />Optional: \{\} <br /> |
 | `nestedLoop` _string_ | nestedLoop sets enable_hashjoin and enable_mergejoin off in the<br />validating session. Auto (the default) does so when the referenced table<br />is partitioned: the check then reads one partition per row instead of<br />all of them. |  | Enum: [Auto Always Never] <br />Optional: \{\} <br /> |
 | `createWhileStreaming` _boolean_ | createWhileStreaming lets the step create the foreign keys that pgcopydb<br />keeps back until endpos when follow.walWorkers is above 1. pgcopydb<br />then finds them validated and skips them. Set it only when the source<br />truncates no referenced table until the cutover: a WAL worker replays<br />such a TRUNCATE alone, and the key makes it fail. |  | Optional: \{\} <br /> |
+| `analyzePartitionedTables` _boolean_ | analyzePartitionedTables runs ANALYZE on each partitioned table of the<br />target before the step validates. Autovacuum never analyzes a<br />partitioned table, so without this the planner has no statistics for it,<br />both in the validation and after the cutover. Before PostgreSQL 18 the<br />ANALYZE of a parent also reads all its partitions. |  | Optional: \{\} <br /> |
 | `acceptNotValid` _boolean_ | acceptNotValid lets the cutover start although the step left foreign<br />keys NOT VALID or not created. Without it the cutover waits until a<br />retry finds them all valid. |  | Optional: \{\} <br /> |
 | `retry` _integer_ | retry starts the step again when it changes, for example after the<br />rows that violate a key were repaired. The new run skips the keys that<br />are valid already. |  | Minimum: 0 <br />Optional: \{\} <br /> |
 
@@ -282,6 +283,7 @@ _Appears in:_
 | `violated` _integer_ | violated is how many stay NOT VALID or not created because rows of the<br />target violate them. |  | Optional: \{\} <br /> |
 | `failed` _integer_ | failed is how many stay NOT VALID or not created for another reason. |  | Optional: \{\} <br /> |
 | `deferred` _integer_ | deferred is how many the run left to pgcopydb at endpos. |  | Optional: \{\} <br /> |
+| `analyzedTables` _integer_ | analyzedTables is how many partitioned tables the run analyzed. |  | Optional: \{\} <br /> |
 | `problems` _[ForeignKeyProblem](#foreignkeyproblem) array_ | problems lists up to 10 keys that are violated or failed. |  | Optional: \{\} <br /> |
 | `message` _string_ |  |  | Optional: \{\} <br /> |
 

@@ -67,6 +67,9 @@ const foreignKeyStepBody = `set -u
 #   FKUNIT<TAB>outcome<TAB>key<TAB>relation<TAB>detail
 # and one closing line:
 #   FKSUMMARY<TAB>keys<TAB>validated<TAB>violated<TAB>failed<TAB>deferred
+# With FK_ANALYZE=1, one line per partitioned table and one count line come first:
+#   FKANALYZE<TAB>ok|failed<TAB>relation[<TAB>error]
+#   FKANALYZED<TAB>analyzed<TAB>failed
 # The script exits 0 whenever it wrote the summary.
 : "${FK_JOBS:=4}" "${FK_LOCK_TIMEOUT:=5s}" "${FK_LOCK_RETRIES:=30}" "${FK_CREATE:=0}" "${FK_NESTED_LOOP:=auto}"
 work=$(mktemp -d)
@@ -191,6 +194,46 @@ run_group() {
 }
 export -f run_group
 
+# analyze_table relation: Phase 0 with FK_ANALYZE=1. Autovacuum never analyzes
+# a partitioned table, and the plans of the validation need its statistics.
+# ANALYZE and VALIDATE lock the same partitions, so all of phase 0 comes first.
+analyze_table() {
+  local try=0 out
+  while :; do
+    if out=$(psql "$PGCOPYDB_TARGET_PGURI" -Xq -v ON_ERROR_STOP=1 -v VERBOSITY=verbose \
+      -c "SET lock_timeout = '$FK_LOCK_TIMEOUT'; SET statement_timeout = 0; SET application_name = 'operator-fkeys-step';" \
+      -c "ANALYZE $1" 2>&1); then
+      printf 'FKANALYZE\tok\t%s\n' "$1"
+      return 0
+    fi
+    case "$out" in
+      *"ERROR:  55P03"*)
+        try=$((try + 1))
+        if [ "$try" -lt "$FK_LOCK_RETRIES" ]; then
+          sleep $((try < 6 ? 1 << try : 60))
+          continue
+        fi ;;
+    esac
+    printf 'FKANALYZE\tfailed\t%s\t%s\n' "$1" "$(printf '%s\n' "$out" | grep -m1 'ERROR:' | tr '\t' ' ')"
+    return 1
+  done
+}
+export -f analyze_table
+
+if [ "${FK_ANALYZE:-0}" = 1 ]; then
+  psql "$PGCOPYDB_TARGET_PGURI" -Xq -v ON_ERROR_STOP=1 -At -c "
+SELECT format('%I.%I', n.nspname, c.relname)
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+ WHERE c.relkind = 'p' AND NOT c.relispartition
+   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+ ORDER BY (SELECT sum(pg_catalog.pg_total_relation_size(t.relid))
+             FROM pg_catalog.pg_partition_tree(c.oid) t) DESC NULLS LAST" >"$work/analyze.txt" || {
+    printf 'FKERROR\tcannot list the partitioned tables of the target\n'; exit 1; }
+  xargs -r -d '\n' -P "$FK_JOBS" -I{} bash -c 'analyze_table "$1"' _ {} <"$work/analyze.txt" | tee "$work/analyze.tsv"
+  awk -F'\t' '{n[$2]++} END {printf "FKANALYZED\t%d\t%d\n", n["ok"], n["failed"]}' "$work/analyze.tsv"
+fi
+
 awk -F'\t' '$1 == 0 && $6 == "done"     {print "FKUNIT\tvalidated\t" $4 "\t" $5 "\t"}
             $1 == 0 && $6 == "deferred" {print "FKUNIT\tdeferred\t" $4 "\t" $5 "\tpgcopydb creates it at endpos"}' \
   "$work/plan.tsv" | tee "$work/units.tsv"
@@ -254,6 +297,10 @@ func buildForeignKeyStepJob(m *v1beta1.Migration, runnerImage string, run int32)
 	if fk.CreateWhileStreaming {
 		create = "1"
 	}
+	analyze := "0"
+	if fk.AnalyzePartitionedTables {
+		analyze = "1"
+	}
 	nested := strings.ToLower(fk.NestedLoop)
 	if nested == "" {
 		nested = "auto"
@@ -264,6 +311,7 @@ func buildForeignKeyStepJob(m *v1beta1.Migration, runnerImage string, run int32)
 		corev1.EnvVar{Name: "FK_LOCK_TIMEOUT", Value: lockTimeout},
 		corev1.EnvVar{Name: "FK_CREATE", Value: create},
 		corev1.EnvVar{Name: "FK_NESTED_LOOP", Value: nested},
+		corev1.EnvVar{Name: "FK_ANALYZE", Value: analyze},
 	)
 	return job, nil
 }
@@ -377,12 +425,22 @@ func (r *MigrationReconciler) cancelForeignKeyStep(ctx context.Context, m *v1bet
 func recordForeignKeyStep(st *v1beta1.ForeignKeyStepStatus, tail, jobFailure string) {
 	st.Problems = nil
 	var summary []string
-	var lastError string
+	var lastError, analyzeNote string
 	for line := range strings.SplitSeq(tail, "\n") {
 		f := strings.Split(strings.TrimRight(line, "\r"), "\t")
 		switch f[0] {
 		case "FKSUMMARY":
 			summary = f
+		case "FKANALYZED":
+			if len(f) == 3 {
+				analyzed, _ := strconv.ParseInt(f[1], 10, 32)
+				failed, _ := strconv.ParseInt(f[2], 10, 32)
+				st.AnalyzedTables = int32(analyzed)
+				analyzeNote = fmt.Sprintf("; analyzed %d partitioned tables", analyzed)
+				if failed > 0 {
+					analyzeNote += fmt.Sprintf(", %d failed (see the Job log)", failed)
+				}
+			}
 		case "FKERROR":
 			if len(f) > 1 {
 				lastError = f[1]
@@ -419,7 +477,7 @@ func recordForeignKeyStep(st *v1beta1.ForeignKeyStepStatus, tail, jobFailure str
 		took = " in " + st.CompletedAt.Sub(st.StartedAt.Time).Round(time.Second).String()
 	}
 	st.Message = fmt.Sprintf("the foreign key step finished%s: %d keys, %d valid, %d violated, %d failed, %d left to pgcopydb at endpos",
-		took, st.Keys, st.Validated, st.Violated, st.Failed, st.Deferred)
+		took, st.Keys, st.Validated, st.Violated, st.Failed, st.Deferred) + analyzeNote
 }
 
 // setForeignKeysReady derives the condition the cutover waits for from the
