@@ -41,6 +41,8 @@ func TestRecordForeignKeyStep(t *testing.T) {
 		"a violated key": {violated + "FKSUMMARY\t3\t2\t1\t0\t0", v1beta1.ForeignKeyStepCompleted, 2, 1, 1, "1 violated"},
 		"no summary": {"FKERROR\tcannot plan the foreign keys on the target", v1beta1.ForeignKeyStepFailed, 0, 0, 0,
 			"wrote no summary: BackoffLimitExceeded; cannot plan"},
+		"partitioned tables analyzed": {"FKANALYZE\tok\tpublic.cp\nFKANALYZED\t2\t1\nFKSUMMARY\t1\t1\t0\t0\t0", v1beta1.ForeignKeyStepCompleted, 1, 0, 0,
+			"analyzed 2 partitioned tables, 1 failed"},
 		"more problems than status keeps": {strings.Repeat(violated, 12) + "FKSUMMARY\t12\t0\t12\t0\t0",
 			v1beta1.ForeignKeyStepCompleted, 0, 12, maxForeignKeyProblems, "12 violated"},
 	} {
@@ -98,14 +100,14 @@ func TestBuildForeignKeyStepJob(t *testing.T) {
 		t.Fatalf("defaults: %s %v", job.Name, env)
 	}
 	m.Spec.ForeignKeys = &v1beta1.ForeignKeyStepOptions{Mode: v1beta1.ForeignKeysOperator, Jobs: 16, LockTimeout: "2s",
-		NestedLoop: "Never", CreateWhileStreaming: true}
+		NestedLoop: "Never", CreateWhileStreaming: true, AnalyzePartitionedTables: true}
 	job, err = buildForeignKeyStepJob(m, testRunnerImage, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	env = job.Spec.Template.Spec.Containers[0].Env
 	if envValue(env, "FK_JOBS") != "16" || envValue(env, "FK_LOCK_TIMEOUT") != "2s" ||
-		envValue(env, "FK_CREATE") != "1" || envValue(env, "FK_NESTED_LOOP") != "never" {
+		envValue(env, "FK_CREATE") != "1" || envValue(env, "FK_NESTED_LOOP") != "never" || envValue(env, "FK_ANALYZE") != "1" {
 		t.Fatalf("set: %v", env)
 	}
 }
@@ -183,11 +185,12 @@ func TestForeignKeyStepScript(t *testing.T) {
 	psql(t, uris["src"], fkSourceKeysSQL)
 	psql(t, uris["tgt"], fkTargetSQL)
 
-	step := func(t *testing.T, create string) string {
+	step := func(t *testing.T, create string, extra ...string) string {
 		t.Helper()
 		cmd := exec.Command("bash", "-c", foreignKeyStepBody)
 		cmd.Env = append(os.Environ(), "PGCOPYDB_SOURCE_PGURI="+uris["src"], "PGCOPYDB_TARGET_PGURI="+uris["tgt"],
 			"FK_CREATE="+create, "FK_JOBS=3", "FK_LOCK_TIMEOUT=2s")
+		cmd.Env = append(cmd.Env, extra...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("step: %v\n%s", err, out)
@@ -199,7 +202,15 @@ func TestForeignKeyStepScript(t *testing.T) {
 	if out := step(t, "0"); !strings.Contains(out, "FKSUMMARY\t5\t1\t0\t0\t4") {
 		t.Fatalf("validate only:\n%s", out)
 	}
-	out := step(t, "1")
+	// Autovacuum never analyzes a partitioned table: before the step, neither parent has statistics.
+	parentStats := `SELECT count(DISTINCT tablename) FROM pg_stats WHERE tablename IN ('cp', 'ref_p') AND inherited`
+	if got := psql(t, uris["tgt"], parentStats); got != "0" {
+		t.Fatalf("parents with statistics before the step: %s", got)
+	}
+	out := step(t, "1", "FK_ANALYZE=1")
+	if !strings.Contains(out, "FKANALYZED\t2\t0") || psql(t, uris["tgt"], parentStats) != "2" {
+		t.Fatalf("analyze:\n%s", out)
+	}
 	if !strings.Contains(out, "FKSUMMARY\t5\t4\t1\t0\t0") ||
 		!strings.Contains(out, "FKUNIT\tviolated\tpublic.corph.corph_ref_fk\tpublic.corph\tDETAIL:  Key (ref_id)=(4242)") {
 		t.Fatalf("create:\n%s", out)

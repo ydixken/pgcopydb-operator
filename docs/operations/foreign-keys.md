@@ -85,6 +85,18 @@ When the referenced table is partitioned, a hash join or a merge join can read a
 The validation then reads one partition for each row.
 `Always` does this for every key, and `Never` for no key.
 
+### Statistics of partitioned tables
+
+Autovacuum never analyzes a partitioned table.
+After a migration, the planner thus has no statistics for the parent tables, in the validation and in the queries of the application.
+`foreignKeys.analyzePartitionedTables: true` runs `ANALYZE` on each partitioned table of the target before the step validates.
+`ANALYZE` and `VALIDATE` lock the same partitions, so the step runs all `ANALYZE` statements first.
+Before PostgreSQL 18, the `ANALYZE` of a parent also reads all its partitions, so it can take some minutes on a large table.
+The step runs it while the Migration streams, so it adds no write downtime.
+`status.foreignKeyStep.analyzedTables` gives the count.
+The statistics of the parents become old after the cutover, because autovacuum does not refresh them.
+Thus run `ANALYZE` on the partitioned tables again at regular intervals.
+
 ## Gate and status
 
 The condition `ForeignKeysReady` controls the cutover.
@@ -120,5 +132,5 @@ spec:
     retry: 1   # any change starts a new run
 ```
 
-The fields `jobs`, `lockTimeout`, `nestedLoop`, `acceptNotValid` and `retry` can change while the Migration runs.
+The fields `jobs`, `lockTimeout`, `nestedLoop`, `analyzePartitionedTables`, `acceptNotValid` and `retry` can change while the Migration runs.
 The next run uses the new values.

@@ -704,6 +704,14 @@ type ForeignKeyStepOptions struct {
 	// +optional
 	CreateWhileStreaming bool `json:"createWhileStreaming,omitempty"`
 
+	// analyzePartitionedTables runs ANALYZE on each partitioned table of the
+	// target before the step validates. Autovacuum never analyzes a
+	// partitioned table, so without this the planner has no statistics for it,
+	// both in the validation and after the cutover. Before PostgreSQL 18 the
+	// ANALYZE of a parent also reads all its partitions.
+	// +optional
+	AnalyzePartitionedTables bool `json:"analyzePartitionedTables,omitempty"`
+
 	// acceptNotValid lets the cutover start although the step left foreign
 	// keys NOT VALID or not created. Without it the cutover waits until a
 	// retry finds them all valid.
@@ -783,6 +791,10 @@ type ForeignKeyStepStatus struct {
 	// deferred is how many the run left to pgcopydb at endpos.
 	// +optional
 	Deferred int32 `json:"deferred,omitempty"`
+
+	// analyzedTables is how many partitioned tables the run analyzed.
+	// +optional
+	AnalyzedTables int32 `json:"analyzedTables,omitempty"`
 
 	// problems lists up to 10 keys that are violated or failed.
 	// +listType=atomic
