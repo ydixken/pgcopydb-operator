@@ -372,6 +372,8 @@ The fast path passes only when every origin is on the cutover LSN.
 
 ## Foreign keys that the target violates
 
+The [foreign key step](foreign-keys.md) moves the foreign key scans before the cutover and runs several tables at the same time.
+
 pgcopydb creates the foreign keys of the source in the post-data step.
 On a clone that is the end of the run, and with WAL workers it follows the cutover LSN.
 PostgreSQL checks the rows of the target at that moment.

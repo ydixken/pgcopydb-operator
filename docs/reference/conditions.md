@@ -110,6 +110,7 @@ Six are abnormal-true: True reports a problem.
 | `RetryHeld` | abnormal-true | The [retry gate](../operations/lifecycle.md#the-retry-gate) holds the next attempt. The condition is present from the first retry or resume on. |
 | `ForeignKeysViolated` | abnormal-true | Rows of the target violate a foreign key of the source. pgcopydb created that foreign key `NOT VALID`, and the run can still succeed. Or PostgreSQL refused `NOT VALID` for it, and then the attempt fails with `ForeignKeyNotCreated`. True stays, because a later attempt reports nothing about a foreign key that is already on the target. |
 | `ForeignKeysUnvalidated` | abnormal-true | `spec.clone.skip: [foreignKeyValidation]` asked for the foreign keys without the validation scan, and an attempt reported what it left. True stays, because no attempt runs that scan later, so none can clear it. The condition is absent on a Migration without the entry, and that absence reads as "not requested". Thus a dashboard shows this tile for the Migrations that asked for the mode, and for no others. |
+| `ForeignKeysReady` | normal-true | The [foreign key step](../operations/foreign-keys.md) finished, and every foreign key is valid on the target, or `spec.foreignKeys.acceptNotValid` accepts the rest. The cutover waits for it. The condition is present only with `spec.foreignKeys.mode: Operator`.
 
 ## Reasons
 
@@ -182,6 +183,13 @@ This table lists every reason that the controller sets, spelled exactly as it ap
 | `ForeignKeysViolated` | `False` | `NoViolationReported` | The attempt's log holds no such summary. This reports the log, not the target: an attempt that finds such a foreign key already on the target logs nothing. |
 | `ForeignKeysUnvalidated` | `True` | `ForeignKeyValidationSkipped` | An attempt created foreign keys without the validation scan. The message gives the counts, the report file on the work volume, and the statement that finishes each one. `status.foreignKeysUnvalidated` keeps the attempt that reported the counts. The reason stays. See [Unvalidated foreign keys on the target](../troubleshooting.md#unvalidated-foreign-keys-on-the-target). |
 | `ForeignKeysUnvalidated` | `False` | `NoUnvalidatedReported` | The attempt's log holds no such summary, which pgcopydb writes whenever the mode left a foreign key `NOT VALID`, a resume included. This reports the log, not the catalog: read `pg_constraint` on the target to be sure. A runner without `--skip-fk-validation` never gets this far, because preflight refuses it. |
+| `ForeignKeysReady` | `False` | `WaitingForBaseCopy` | The step starts after the base copy. The cutover waits. |
+| `ForeignKeysReady` | `False` | `StepRunning` | The step runs as the Job `<name>-fkeys-<run>`. The cutover waits. |
+| `ForeignKeysReady` | `False` | `RetryPending` | `spec.foreignKeys.retry` changed. The next run starts while the Migration streams. |
+| `ForeignKeysReady` | `False` | `StepFailed` | The run wrote no summary, or the cutover canceled it. The message gives the cause. Change `spec.foreignKeys.retry` to run the step again. |
+| `ForeignKeysReady` | `False` | `ForeignKeysNotValid` | Foreign keys stay `NOT VALID` or are not on the target. `status.foreignKeyStep.problems` names them. Fix the rows and change `spec.foreignKeys.retry`, or set `spec.foreignKeys.acceptNotValid`. |
+| `ForeignKeysReady` | `True` | `AllValid` | Every foreign key that the step found is valid on the target. |
+| `ForeignKeysReady` | `True` | `NotValidAccepted` | Some foreign keys are not valid, and `spec.foreignKeys.acceptNotValid` lets the cutover start. |
 | `Failed` | `True` | `InvalidSpec` | Spec validation failed. A retry cannot help (source and target are immutable, except `target.synchronousCommit`). |
 | `Failed` | `True` | `PreflightFailed` | The preflight failed before any data moved. |
 | `Failed` | `True` | `BackoffLimitExceeded` | The Migration has no retry budget left: `backoffLimit` + 1 counted attempts. Attempts that the retry gate exempted (`status.exemptAttempts`) do not count. The message reads `retry budget exhausted after N attempts (M exempt)`, followed by the last failed attempt's error when the gate recorded one. |

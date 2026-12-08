@@ -88,6 +88,8 @@ Both take `--dir` on a scratch emptyDir, because the live worker holds the work 
 The Job succeeds whenever `compare data` wrote a report, so a table that differs does not fail it.
 
 `spec.verification.tableJobs` renders to `--table-jobs` on every `compare data` run: in the cutover, after completion, and in the rehearsal.
+
+`spec.foreignKeys.mode: Operator` runs no pgcopydb command: the [foreign key step](../operations/foreign-keys.md) uses `psql` on the source and the target.
 Without it, pgcopydb uses its default of 4.
 See [Table jobs](../operations/verification.md#table-jobs).
 

@@ -626,13 +626,8 @@ func (r *MigrationReconciler) observeRunningJob(
 		r.reconcileFollowRunning(ctx, m, job.Name, cloneDone, followDone)
 		r.reconcileCutoverStalled(m, job, followDone)
 		record("follow_control", started)
-		// After the follow step, which may have started the cutover this pass. Best
-		// effort like the sample: a failed step must not stop the worker's observation.
-		started = r.currentTime()
-		if err := r.reconcileRehearsal(ctx, m); err != nil {
-			logf.FromContext(ctx).Info("verification rehearsal step failed, retrying next pass", "error", err)
-		}
-		record("rehearsal", started)
+		// After the follow step, which may have started the cutover this pass.
+		r.reconcileStreamingSteps(ctx, m, record)
 	}
 	// A pass working from a stale cache can rewrite the conditions after this worker started.
 	r.endHold(m, reasonGatePassed, fmt.Sprintf("Attempt %d runs as Job %s", m.Status.Attempts, job.Name))
@@ -1481,6 +1476,22 @@ func (r *MigrationReconciler) readJobLog(ctx context.Context, namespace, jobName
 		return "", err
 	}
 	return strings.TrimSpace(string(raw)), nil
+}
+
+// reconcileStreamingSteps runs the Jobs that work beside the follow worker: the
+// verification rehearsal and the foreign key step. Best effort like the sample:
+// a failed step must not stop the worker's observation.
+func (r *MigrationReconciler) reconcileStreamingSteps(ctx context.Context, m *v1beta1.Migration, record func(string, time.Time)) {
+	started := r.currentTime()
+	if err := r.reconcileRehearsal(ctx, m); err != nil {
+		logf.FromContext(ctx).Info("verification rehearsal step failed, retrying next pass", "error", err)
+	}
+	record("rehearsal", started)
+	started = r.currentTime()
+	if err := r.reconcileForeignKeyStep(ctx, m); err != nil {
+		logf.FromContext(ctx).Info("foreign key step failed, retrying next pass", "error", err)
+	}
+	record("foreign_key_step", started)
 }
 
 // truncate caps s for contexts with server-side size limits (event notes).

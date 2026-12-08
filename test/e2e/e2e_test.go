@@ -382,6 +382,46 @@ var _ = Describe("Migration", func() {
 		Expect(psqlDB(targetCluster, db, "SELECT count(*) FROM pg_extension WHERE extname = 'pg_trgm'")).To(Equal("0"))
 	})
 
+	// The foreign key step validates the keys that the skip left NOT VALID
+	// while the migration streams, and the cutover gate opens only after it.
+	It("validates the foreign keys before a manual cutover", func() {
+		requireCNPGFixtures()
+		db := fmt.Sprintf("e2e_fkstep_%d", time.Now().UnixNano())
+		name := "e2e-foreign-key-step"
+		DeferCleanup(func() {
+			deleteMigration(name)
+			for _, cluster := range []string{sourceCluster, targetCluster} {
+				psqlDB(cluster, postgresContainer, "DROP DATABASE IF EXISTS "+db+" WITH (FORCE)")
+			}
+		})
+		for _, cluster := range []string{sourceCluster, targetCluster} {
+			psqlDB(cluster, postgresContainer,
+				"CREATE DATABASE "+db+" OWNER "+sqlIdent(appRole(cluster))+" TEMPLATE template0")
+		}
+		owner := sqlIdent(appRole(sourceCluster))
+		psqlDB(sourceCluster, db, "CREATE TABLE fk_ref (id int PRIMARY KEY); "+
+			"CREATE TABLE fk_child (id int PRIMARY KEY, ref_id int REFERENCES fk_ref (id)); "+
+			"INSERT INTO fk_ref SELECT g FROM generate_series(1, 1000) g; "+
+			"INSERT INTO fk_child SELECT g, g FROM generate_series(1, 1000) g; "+
+			"ALTER TABLE fk_ref OWNER TO "+owner+"; ALTER TABLE fk_child OWNER TO "+owner)
+		m := newFollowMigration(name, v1beta1.CutoverManual)
+		m.Spec.Source.Database = db
+		m.Spec.Target.Database = db
+		m.Spec.Clone.Skip = []v1beta1.SkipOption{v1beta1.SkipForeignKeyValidation}
+		m.Spec.ForeignKeys = &v1beta1.ForeignKeyStepOptions{Mode: v1beta1.ForeignKeysOperator}
+		create(m)
+
+		pending := waitPhase(name, nsE2E, lagConvergeTimeout, v1beta1.PhaseCutoverPending)
+		expectConditionTrue(pending, v1beta1.ConditionForeignKeysReady)
+		Expect(pending.Status.ForeignKeyStep).NotTo(BeNil())
+		Expect(pending.Status.ForeignKeyStep.Validated).To(Equal(int32(1)))
+		Expect(psqlDB(targetCluster, db,
+			"SELECT bool_and(convalidated) FROM pg_constraint WHERE contype = 'f'")).To(Equal("t"))
+
+		approveCutover(name)
+		waitCompleted(name, nsE2E)
+	})
+
 	// Labelled flaky, not skipped: it fails about three runs in four at
 	// E2E_SCALE=0.1 (see issue 88), which is often enough to stop every
 	// automated release, and it still passes reliably enough by hand to be

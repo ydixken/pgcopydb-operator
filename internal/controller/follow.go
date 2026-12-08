@@ -214,12 +214,15 @@ func (r *MigrationReconciler) reconcileFollowRunning(ctx context.Context, m *v1b
 		r.setCondition(m, v1beta1.ConditionCaughtUp, metav1.ConditionFalse, reasonLagging,
 			"replication lag is above spec.follow.maxCatchupLag or unknown")
 	}
+	// The foreign key step holds the cutover as a lag would: no approval
+	// counts, and the phase stays Streaming.
+	ready := caughtUp && foreignKeyStepReady(m)
 
 	switch {
 	case sentinel.EndposSet(rs.Endpos):
 		// Cutover already triggered; the worker drains and exits 0.
 		m.Status.Phase = v1beta1.PhaseCuttingOver
-	case cutoverWanted(m, caughtUp):
+	case cutoverWanted(m, ready):
 		lsn, err := r.Sentinel.SetEndposCurrent(ctx, m.Namespace, jobName)
 		if err != nil {
 			// Transient (pod restarting): the next pass retries. Setting
@@ -234,7 +237,7 @@ func (r *MigrationReconciler) reconcileFollowRunning(ctx context.Context, m *v1b
 		m.Status.Phase = v1beta1.PhaseCuttingOver
 		r.Recorder.Eventf(m, nil, corev1.EventTypeNormal, "CutoverStarted", "Cutover",
 			"stream frozen at endpos %s, draining", lsn)
-	case caughtUp:
+	case ready:
 		// Manual mode, waiting for approval.
 		m.Status.Phase = v1beta1.PhaseCutoverPending
 	}

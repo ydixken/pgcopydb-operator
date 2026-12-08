@@ -654,6 +654,145 @@ const (
 	RehearsalFailed    = "Failed"
 )
 
+// Who validates the foreign keys of a live migration.
+const (
+	// ForeignKeysPgcopydb leaves the foreign keys to pgcopydb: post-data, or
+	// with follow.walWorkers above 1 its pass at endpos.
+	ForeignKeysPgcopydb = "Pgcopydb"
+	// ForeignKeysOperator runs the foreign key step while the migration streams.
+	ForeignKeysOperator = "Operator"
+)
+
+// ForeignKeyStepOptions configures the foreign key step: after the base copy
+// and before the cutover, the operator validates the foreign keys on the
+// target, several tables at the same time, while the stream keeps the target
+// current. The cutover waits for the step. See
+// docs/operations/foreign-keys.md.
+type ForeignKeyStepOptions struct {
+	// mode Operator runs the step. Pgcopydb (the default) runs none.
+	// +kubebuilder:validation:Enum=Pgcopydb;Operator
+	// +optional
+	Mode string `json:"mode,omitempty"`
+
+	// jobs is how many tables (or leaf partitions) the step works on at the
+	// same time. Each holds one session on the target. Default 4.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=64
+	// +optional
+	Jobs int32 `json:"jobs,omitempty"`
+
+	// lockTimeout is the lock_timeout of each statement, as a PostgreSQL
+	// interval. A statement that waits longer starts again after a pause, up
+	// to 30 times. Default 5s.
+	// +kubebuilder:validation:Pattern=`^[1-9][0-9]*(ms|s|min)$`
+	// +optional
+	LockTimeout string `json:"lockTimeout,omitempty"`
+
+	// nestedLoop sets enable_hashjoin and enable_mergejoin off in the
+	// validating session. Auto (the default) does so when the referenced table
+	// is partitioned: the check then reads one partition per row instead of
+	// all of them.
+	// +kubebuilder:validation:Enum=Auto;Always;Never
+	// +optional
+	NestedLoop string `json:"nestedLoop,omitempty"`
+
+	// createWhileStreaming lets the step create the foreign keys that pgcopydb
+	// keeps back until endpos when follow.walWorkers is above 1. pgcopydb
+	// then finds them validated and skips them. Set it only when the source
+	// truncates no referenced table until the cutover: a WAL worker replays
+	// such a TRUNCATE alone, and the key makes it fail.
+	// +optional
+	CreateWhileStreaming bool `json:"createWhileStreaming,omitempty"`
+
+	// acceptNotValid lets the cutover start although the step left foreign
+	// keys NOT VALID or not created. Without it the cutover waits until a
+	// retry finds them all valid.
+	// +optional
+	AcceptNotValid bool `json:"acceptNotValid,omitempty"`
+
+	// retry starts the step again when it changes, for example after the
+	// rows that violate a key were repaired. The new run skips the keys that
+	// are valid already.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	Retry int32 `json:"retry,omitempty"`
+}
+
+// The outcomes of a foreign key step run.
+const (
+	ForeignKeyStepRunning   = "Running"
+	ForeignKeyStepCompleted = "Completed"
+	ForeignKeyStepFailed    = "Failed"
+)
+
+// ForeignKeyProblem is one foreign key that the step did not leave valid.
+type ForeignKeyProblem struct {
+	// key is the schema-qualified table and the constraint name.
+	Key string `json:"key"`
+	// relation is the table or leaf partition of the unit that failed.
+	// +optional
+	Relation string `json:"relation,omitempty"`
+	// outcome is violated (rows of the target violate it), failed (another
+	// error or no lock), or deferred (left to pgcopydb at endpos).
+	Outcome string `json:"outcome"`
+	// detail is the PostgreSQL DETAIL or ERROR line, for example the key value
+	// of one violating row.
+	// +optional
+	Detail string `json:"detail,omitempty"`
+}
+
+// ForeignKeyStepStatus records the latest run of the foreign key step.
+type ForeignKeyStepStatus struct {
+	// run counts the runs. Run n is the Job named after the Migration plus -fkeys-n.
+	// +optional
+	Run int32 `json:"run,omitempty"`
+
+	// retry is the spec.foreignKeys.retry value that started this run.
+	// +optional
+	Retry int32 `json:"retry,omitempty"`
+
+	// +optional
+	JobName string `json:"jobName,omitempty"`
+
+	// +optional
+	StartedAt *metav1.Time `json:"startedAt,omitempty"`
+
+	// +optional
+	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
+
+	// outcome is Completed when the run wrote its summary, whatever the
+	// summary says, and Failed when it wrote none.
+	// +kubebuilder:validation:Enum=Running;Completed;Failed
+	// +optional
+	Outcome string `json:"outcome,omitempty"`
+
+	// keys is how many foreign keys of the source the run found with both
+	// tables on the target.
+	// +optional
+	Keys int32 `json:"keys,omitempty"`
+	// validated is how many of them are valid on the target.
+	// +optional
+	Validated int32 `json:"validated,omitempty"`
+	// violated is how many stay NOT VALID or not created because rows of the
+	// target violate them.
+	// +optional
+	Violated int32 `json:"violated,omitempty"`
+	// failed is how many stay NOT VALID or not created for another reason.
+	// +optional
+	Failed int32 `json:"failed,omitempty"`
+	// deferred is how many the run left to pgcopydb at endpos.
+	// +optional
+	Deferred int32 `json:"deferred,omitempty"`
+
+	// problems lists up to 10 keys that are violated or failed.
+	// +listType=atomic
+	// +optional
+	Problems []ForeignKeyProblem `json:"problems,omitempty"`
+
+	// +optional
+	Message string `json:"message,omitempty"`
+}
+
 // VerificationRehearsalStatus records the latest spec.verification.rehearsal run.
 type VerificationRehearsalStatus struct {
 	// armed is true from the start of a run until rehearsal is set back to
@@ -1198,6 +1337,10 @@ type ProxySpec struct {
 // +kubebuilder:validation:XValidation:rule="(has(self.clone) && has(self.clone.mode) && self.clone.mode == 'proxy') || !has(self.proxy)",message="spec.proxy requires clone.mode proxy"
 // +kubebuilder:validation:XValidation:rule="(has(self.clone) && has(self.clone.mode) ? self.clone.mode : 'pgcopydb') == (has(oldSelf.clone) && has(oldSelf.clone.mode) ? oldSelf.clone.mode : 'pgcopydb')",message="clone.mode is immutable: create a separate Migration"
 // +kubebuilder:validation:XValidation:rule="has(self.source) == has(oldSelf.source) && has(self.target) == has(oldSelf.target)",message="source and target cannot be added or removed"
+// +kubebuilder:validation:XValidation:rule="!(has(self.foreignKeys) && has(self.foreignKeys.mode) && self.foreignKeys.mode == 'Operator') || (has(self.follow) && has(self.follow.enabled) && self.follow.enabled)",message="foreignKeys.mode Operator requires follow.enabled: the step runs while the migration streams"
+// +kubebuilder:validation:XValidation:rule="!(has(self.foreignKeys) && has(self.foreignKeys.mode) && self.foreignKeys.mode == 'Operator' && has(self.clone) && has(self.clone.failOnForeignKeyViolation) && self.clone.failOnForeignKeyViolation)",message="foreignKeys.mode Operator cannot be combined with clone.failOnForeignKeyViolation: pgcopydb then drops and creates every foreign key again at endpos"
+// +kubebuilder:validation:XValidation:rule="!(has(self.foreignKeys) && has(self.foreignKeys.createWhileStreaming) && self.foreignKeys.createWhileStreaming) || (has(self.foreignKeys.mode) && self.foreignKeys.mode == 'Operator' && has(self.follow) && has(self.follow.walWorkers) && self.follow.walWorkers > 1)",message="foreignKeys.createWhileStreaming requires foreignKeys.mode Operator and follow.walWorkers above 1"
+// +kubebuilder:validation:XValidation:rule="!(has(self.foreignKeys) && has(self.foreignKeys.mode) && self.foreignKeys.mode == 'Operator') || (has(self.follow) && has(self.follow.walWorkers) && self.follow.walWorkers > 1 ? (has(self.foreignKeys.createWhileStreaming) && self.foreignKeys.createWhileStreaming) : (has(self.clone) && has(self.clone.skip) && 'foreignKeyValidation' in self.clone.skip))",message="foreignKeys.mode Operator needs keys to validate: with follow.walWorkers above 1 set foreignKeys.createWhileStreaming, otherwise add foreignKeyValidation to clone.skip"
 type MigrationSpec struct {
 	// engine defaults to pgcopydb; rpgmigrate requires explicit selection.
 	// The effective engine is immutable, including for existing Migrations that omit it.
@@ -1244,6 +1387,10 @@ type MigrationSpec struct {
 	// data compare while a live migration streams.
 	// +optional
 	Verification *VerificationOptions `json:"verification,omitempty"`
+
+	// foreignKeys configures the foreign key step of a live migration.
+	// +optional
+	ForeignKeys *ForeignKeyStepOptions `json:"foreignKeys,omitempty"`
 
 	// workVolume configures the work-directory PVC.
 	// +optional
@@ -1339,6 +1486,10 @@ const (
 	// requested". It is independent of ConditionForeignKeysViolated, and one run
 	// can set both.
 	ConditionForeignKeysUnvalidated = "ForeignKeysUnvalidated"
+	// ConditionForeignKeysReady is normal-true, unlike the conditions above it.
+	// It is present only with spec.foreignKeys.mode Operator. It is True when the foreign key step finished with every key
+	// valid, or with spec.foreignKeys.acceptNotValid. The cutover waits for it.
+	ConditionForeignKeysReady = "ForeignKeysReady"
 )
 
 // CloneProgress carries how far the base copy has got. While the copy runs
@@ -1668,6 +1819,11 @@ type MigrationStatus struct {
 	// constraints stay as the attempts left them, and only the target says so.
 	// +optional
 	ForeignKeysUnvalidated *ForeignKeysUnvalidatedStatus `json:"foreignKeysUnvalidated,omitempty"`
+
+	// foreignKeyStep reports the latest run of the foreign key step
+	// (spec.foreignKeys.mode Operator).
+	// +optional
+	ForeignKeyStep *ForeignKeyStepStatus `json:"foreignKeyStep,omitempty"`
 
 	// progress reports base-copy progress.
 	// +optional

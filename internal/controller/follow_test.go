@@ -436,6 +436,62 @@ var _ = Describe("Migration Controller follow mode", func() {
 		Entry("malformed replay", "mig-early-malformed", &sentinel.State{WriteLSN: caughtUpLSN, ReplayLSN: "invalid", SourceHead: caughtUpLSN}),
 	)
 
+	It("holds an approved cutover until the foreign key step leaves every key valid", func() {
+		const name = "mig-fk-gate"
+		defer removeMigration(ctx, name)
+		fake := &fakeSentinel{state: &sentinel.State{WriteLSN: caughtUpLSN, ReplayLSN: caughtUpLSN, SourceHead: caughtUpLSN}}
+		r := followReconciler(fake)
+		logs := cloneDoneLogs()
+		logs.byJob = map[string]string{}
+		r.Logs = logs
+		m := followMigration(name, v1beta1.CutoverManual)
+		m.Spec.Cutover.Approved = true
+		m.Spec.Clone.Skip = []v1beta1.SkipOption{v1beta1.SkipForeignKeyValidation}
+		m.Spec.ForeignKeys = &v1beta1.ForeignKeyStepOptions{Mode: v1beta1.ForeignKeysOperator}
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		passPreflight(r, name)
+		for range 4 {
+			m = reconcileAndGet(ctx, r, name)
+		}
+		readyCondition := func() *metav1.Condition {
+			return meta.FindStatusCondition(m.Status.Conditions, v1beta1.ConditionForeignKeysReady)
+		}
+
+		// Caught up and approved, but the step runs: the stream stays open.
+		Expect(meta.IsStatusConditionTrue(m.Status.Conditions, v1beta1.ConditionCaughtUp)).To(BeTrue())
+		Expect(m.Status.Phase).To(Equal(v1beta1.PhaseStreaming))
+		Expect(fake.setCount()).To(BeZero())
+		Expect(fetchJob(ctx, name+"-fkeys-1")).NotTo(BeNil())
+		Expect(readyCondition().Reason).To(Equal(reasonForeignKeyStepRunning))
+
+		// A violated key keeps the cutover closed and names the row.
+		logs.byJob[name+"-fkeys-1"] = "FKUNIT\tviolated\tpublic.t.t_fk\tpublic.t\tDETAIL:  Key (r)=(7) is not present in table \"r\".\n" +
+			"FKSUMMARY\t2\t1\t1\t0\t0"
+		finishJob(ctx, name+"-fkeys-1", true)
+		m = reconcileAndGet(ctx, r, name)
+		m = reconcileAndGet(ctx, r, name)
+		Expect(m.Status.ForeignKeyStep.Outcome).To(Equal(v1beta1.ForeignKeyStepCompleted))
+		Expect(m.Status.ForeignKeyStep.Violated).To(Equal(int32(1)))
+		Expect(m.Status.ForeignKeyStep.Problems).To(ConsistOf(HaveField("Detail", ContainSubstring("(r)=(7)"))))
+		Expect(readyCondition().Reason).To(Equal(reasonForeignKeysNotValid))
+		Expect(m.Status.Phase).To(Equal(v1beta1.PhaseStreaming))
+		Expect(fake.setCount()).To(BeZero())
+
+		// After the repair, a retry runs the step again; its clean run opens the cutover.
+		m.Spec.ForeignKeys.Retry = 1
+		Expect(k8sClient.Update(ctx, m)).To(Succeed())
+		m = reconcileAndGet(ctx, r, name)
+		Expect(m.Status.ForeignKeyStep.Run).To(Equal(int32(2)))
+		Expect(fetchJob(ctx, name+"-fkeys-2")).NotTo(BeNil())
+		logs.byJob[name+"-fkeys-2"] = "FKSUMMARY\t2\t2\t0\t0\t0"
+		finishJob(ctx, name+"-fkeys-2", true)
+		m = reconcileAndGet(ctx, r, name)
+		m = reconcileAndGet(ctx, r, name)
+		Expect(readyCondition().Status).To(Equal(metav1.ConditionTrue))
+		Expect(fake.endposSet).To(BeTrue())
+		Expect(m.Status.Phase).To(Equal(v1beta1.PhaseCuttingOver))
+	})
+
 	It("arms early manual approval through clone and confirms catch-up before cutting over once", func() {
 		const name = "mig-early-confirm"
 		defer removeMigration(ctx, name)

@@ -51,6 +51,7 @@ nav:
       - Proxy mode, a Percona cluster as the target: operations/proxy-percona-target.md
       - Proxy mode, from Crunchy PGO to Percona: operations/proxy-crunchy-to-percona.md
       - Verification: operations/verification.md
+      - Foreign key step: operations/foreign-keys.md
       - Dry run, suspend, retries, deletion: operations/lifecycle.md
       - Monitoring: operations/monitoring.md
       - OpenTelemetry: operations/opentelemetry.md
