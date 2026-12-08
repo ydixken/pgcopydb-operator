@@ -213,6 +213,79 @@ _Appears in:_
 | `maxCatchupLag` _[Quantity](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.36/#quantity-resource-api)_ | maxCatchupLag is the replication lag under which the migration counts<br />as caught up (the CaughtUp condition and Automatic cutover trigger). | 16Mi | Optional: \{\} <br /> |
 
 
+#### ForeignKeyProblem
+
+
+
+ForeignKeyProblem is one foreign key that the step did not leave valid.
+
+
+
+_Appears in:_
+- [ForeignKeyStepStatus](#foreignkeystepstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `key` _string_ | key is the schema-qualified table and the constraint name. |  |  |
+| `relation` _string_ | relation is the table or leaf partition of the unit that failed. |  | Optional: \{\} <br /> |
+| `outcome` _string_ | outcome is violated (rows of the target violate it), failed (another<br />error or no lock), or deferred (left to pgcopydb at endpos). |  |  |
+| `detail` _string_ | detail is the PostgreSQL DETAIL or ERROR line, for example the key value<br />of one violating row. |  | Optional: \{\} <br /> |
+
+
+#### ForeignKeyStepOptions
+
+
+
+ForeignKeyStepOptions configures the foreign key step: after the base copy
+and before the cutover, the operator validates the foreign keys on the
+target, several tables at the same time, while the stream keeps the target
+current. The cutover waits for the step. See
+docs/operations/foreign-keys.md.
+
+
+
+_Appears in:_
+- [MigrationSpec](#migrationspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `mode` _string_ | mode Operator runs the step. Pgcopydb (the default) runs none. |  | Enum: [Pgcopydb Operator] <br />Optional: \{\} <br /> |
+| `jobs` _integer_ | jobs is how many tables (or leaf partitions) the step works on at the<br />same time. Each holds one session on the target. Default 4. |  | Maximum: 64 <br />Minimum: 1 <br />Optional: \{\} <br /> |
+| `lockTimeout` _string_ | lockTimeout is the lock_timeout of each statement, as a PostgreSQL<br />interval. A statement that waits longer starts again after a pause, up<br />to 30 times. Default 5s. |  | Pattern: `^[1-9][0-9]*(ms\|s\|min)$` <br />Optional: \{\} <br /> |
+| `nestedLoop` _string_ | nestedLoop sets enable_hashjoin and enable_mergejoin off in the<br />validating session. Auto (the default) does so when the referenced table<br />is partitioned: the check then reads one partition per row instead of<br />all of them. |  | Enum: [Auto Always Never] <br />Optional: \{\} <br /> |
+| `createWhileStreaming` _boolean_ | createWhileStreaming lets the step create the foreign keys that pgcopydb<br />keeps back until endpos when follow.walWorkers is above 1. pgcopydb<br />then finds them validated and skips them. Set it only when the source<br />truncates no referenced table until the cutover: a WAL worker replays<br />such a TRUNCATE alone, and the key makes it fail. |  | Optional: \{\} <br /> |
+| `acceptNotValid` _boolean_ | acceptNotValid lets the cutover start although the step left foreign<br />keys NOT VALID or not created. Without it the cutover waits until a<br />retry finds them all valid. |  | Optional: \{\} <br /> |
+| `retry` _integer_ | retry starts the step again when it changes, for example after the<br />rows that violate a key were repaired. The new run skips the keys that<br />are valid already. |  | Minimum: 0 <br />Optional: \{\} <br /> |
+
+
+#### ForeignKeyStepStatus
+
+
+
+ForeignKeyStepStatus records the latest run of the foreign key step.
+
+
+
+_Appears in:_
+- [MigrationStatus](#migrationstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `run` _integer_ | run counts the runs. Run n is the Job named after the Migration plus -fkeys-n. |  | Optional: \{\} <br /> |
+| `retry` _integer_ | retry is the spec.foreignKeys.retry value that started this run. |  | Optional: \{\} <br /> |
+| `jobName` _string_ |  |  | Optional: \{\} <br /> |
+| `startedAt` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.36/#time-v1-meta)_ |  |  | Optional: \{\} <br /> |
+| `completedAt` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.36/#time-v1-meta)_ |  |  | Optional: \{\} <br /> |
+| `outcome` _string_ | outcome is Completed when the run wrote its summary, whatever the<br />summary says, and Failed when it wrote none. |  | Enum: [Running Completed Failed] <br />Optional: \{\} <br /> |
+| `keys` _integer_ | keys is how many foreign keys of the source the run found with both<br />tables on the target. |  | Optional: \{\} <br /> |
+| `validated` _integer_ | validated is how many of them are valid on the target. |  | Optional: \{\} <br /> |
+| `violated` _integer_ | violated is how many stay NOT VALID or not created because rows of the<br />target violate them. |  | Optional: \{\} <br /> |
+| `failed` _integer_ | failed is how many stay NOT VALID or not created for another reason. |  | Optional: \{\} <br /> |
+| `deferred` _integer_ | deferred is how many the run left to pgcopydb at endpos. |  | Optional: \{\} <br /> |
+| `problems` _[ForeignKeyProblem](#foreignkeyproblem) array_ | problems lists up to 10 keys that are violated or failed. |  | Optional: \{\} <br /> |
+| `message` _string_ |  |  | Optional: \{\} <br /> |
+
+
 #### ForeignKeysUnvalidatedStatus
 
 
@@ -358,6 +431,7 @@ _Appears in:_
 | `follow` _[FollowOptions](#followoptions)_ | follow enables live migration (CDC after the base copy). Immutable:<br />a one-shot clone cannot become a live migration after the fact. |  | Optional: \{\} <br /> |
 | `cutover` _[CutoverSpec](#cutoverspec)_ | cutover controls how a live migration ends; ignored without follow. |  | Optional: \{\} <br /> |
 | `verification` _[VerificationOptions](#verificationoptions)_ | verification runs pgcopydb compare checks. schema and data run once the<br />migration reaches its success path (clone: after the copy; follow: after<br />cutover drained and replication state is cleaned up); rehearsal runs a<br />data compare while a live migration streams. |  | Optional: \{\} <br /> |
+| `foreignKeys` _[ForeignKeyStepOptions](#foreignkeystepoptions)_ | foreignKeys configures the foreign key step of a live migration. |  | Optional: \{\} <br /> |
 | `workVolume` _[WorkVolume](#workvolume)_ | workVolume configures the work-directory PVC. |  | Optional: \{\} <br /> |
 | `runner` _[RunnerSpec](#runnerspec)_ | runner configures the worker pod. |  | Optional: \{\} <br /> |
 | `suspend` _boolean_ | suspend stops the worker while preserving the work volume. |  | Optional: \{\} <br /> |
@@ -389,6 +463,7 @@ _Appears in:_
 | `snapshotHolder` _[SnapshotHolderStatus](#snapshotholderstatus)_ | snapshotHolder records the holder Job of spec.follow.holdSnapshot. |  | Optional: \{\} <br /> |
 | `foreignKeysViolated` _[ForeignKeysViolatedStatus](#foreignkeysviolatedstatus)_ | foreignKeysViolated records the foreign keys an attempt could not create<br />normally. The operator never clears it, because a later attempt reports<br />nothing while the constraints stay as that attempt left them. |  | Optional: \{\} <br /> |
 | `foreignKeysUnvalidated` _[ForeignKeysUnvalidatedStatus](#foreignkeysunvalidatedstatus)_ | foreignKeysUnvalidated records the foreign keys an attempt left NOT VALID<br />because spec.clone.skip asked for it. The operator never clears it: the<br />constraints stay as the attempts left them, and only the target says so. |  | Optional: \{\} <br /> |
+| `foreignKeyStep` _[ForeignKeyStepStatus](#foreignkeystepstatus)_ | foreignKeyStep reports the latest run of the foreign key step<br />(spec.foreignKeys.mode Operator). |  | Optional: \{\} <br /> |
 | `progress` _[CloneProgress](#cloneprogress)_ | progress reports base-copy progress. |  | Optional: \{\} <br /> |
 | `proxy` _[ProxyStatus](#proxystatus)_ | proxy reports a run with clone.mode proxy. |  | Optional: \{\} <br /> |
 | `replication` _[ReplicationStatus](#replicationstatus)_ | replication reports streaming state while following. |  | Optional: \{\} <br /> |

@@ -600,6 +600,66 @@ spec:
                     || self.walWorkers <= 1) && (!has(self.unloggedTables) || size(self.unloggedTables)
                     == 0) && (!has(self.insertOnlyTables) || size(self.insertOnlyTables)
                     == 0))'
+              foreignKeys:
+                description: foreignKeys configures the foreign key step of a live
+                  migration.
+                properties:
+                  acceptNotValid:
+                    description: |-
+                      acceptNotValid lets the cutover start although the step left foreign
+                      keys NOT VALID or not created. Without it the cutover waits until a
+                      retry finds them all valid.
+                    type: boolean
+                  createWhileStreaming:
+                    description: |-
+                      createWhileStreaming lets the step create the foreign keys that pgcopydb
+                      keeps back until endpos when follow.walWorkers is above 1. pgcopydb
+                      then finds them validated and skips them. Set it only when the source
+                      truncates no referenced table until the cutover: a WAL worker replays
+                      such a TRUNCATE alone, and the key makes it fail.
+                    type: boolean
+                  jobs:
+                    description: |-
+                      jobs is how many tables (or leaf partitions) the step works on at the
+                      same time. Each holds one session on the target. Default 4.
+                    format: int32
+                    maximum: 64
+                    minimum: 1
+                    type: integer
+                  lockTimeout:
+                    description: |-
+                      lockTimeout is the lock_timeout of each statement, as a PostgreSQL
+                      interval. A statement that waits longer starts again after a pause, up
+                      to 30 times. Default 5s.
+                    pattern: ^[1-9][0-9]*(ms|s|min)$
+                    type: string
+                  mode:
+                    description: mode Operator runs the step. Pgcopydb (the default)
+                      runs none.
+                    enum:
+                    - Pgcopydb
+                    - Operator
+                    type: string
+                  nestedLoop:
+                    description: |-
+                      nestedLoop sets enable_hashjoin and enable_mergejoin off in the
+                      validating session. Auto (the default) does so when the referenced table
+                      is partitioned: the check then reads one partition per row instead of
+                      all of them.
+                    enum:
+                    - Auto
+                    - Always
+                    - Never
+                    type: string
+                  retry:
+                    description: |-
+                      retry starts the step again when it changes, for example after the
+                      rows that violate a key were repaired. The new run skips the keys that
+                      are valid already.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                type: object
               preflight:
                 description: preflight tunes optional preflight gates.
                 properties:
@@ -2850,6 +2910,30 @@ spec:
             - message: source and target cannot be added or removed
               rule: has(self.source) == has(oldSelf.source) && has(self.target) ==
                 has(oldSelf.target)
+            - message: 'foreignKeys.mode Operator requires follow.enabled: the step
+                runs while the migration streams'
+              rule: '!(has(self.foreignKeys) && has(self.foreignKeys.mode) && self.foreignKeys.mode
+                == ''Operator'') || (has(self.follow) && has(self.follow.enabled)
+                && self.follow.enabled)'
+            - message: 'foreignKeys.mode Operator cannot be combined with clone.failOnForeignKeyViolation:
+                pgcopydb then drops and creates every foreign key again at endpos'
+              rule: '!(has(self.foreignKeys) && has(self.foreignKeys.mode) && self.foreignKeys.mode
+                == ''Operator'' && has(self.clone) && has(self.clone.failOnForeignKeyViolation)
+                && self.clone.failOnForeignKeyViolation)'
+            - message: foreignKeys.createWhileStreaming requires foreignKeys.mode
+                Operator and follow.walWorkers above 1
+              rule: '!(has(self.foreignKeys) && has(self.foreignKeys.createWhileStreaming)
+                && self.foreignKeys.createWhileStreaming) || (has(self.foreignKeys.mode)
+                && self.foreignKeys.mode == ''Operator'' && has(self.follow) && has(self.follow.walWorkers)
+                && self.follow.walWorkers > 1)'
+            - message: 'foreignKeys.mode Operator needs keys to validate: with follow.walWorkers
+                above 1 set foreignKeys.createWhileStreaming, otherwise add foreignKeyValidation
+                to clone.skip'
+              rule: '!(has(self.foreignKeys) && has(self.foreignKeys.mode) && self.foreignKeys.mode
+                == ''Operator'') || (has(self.follow) && has(self.follow.walWorkers)
+                && self.follow.walWorkers > 1 ? (has(self.foreignKeys.createWhileStreaming)
+                && self.foreignKeys.createWhileStreaming) : (has(self.clone) && has(self.clone.skip)
+                && ''foreignKeyValidation'' in self.clone.skip))'
           status:
             description: status reports progress. Conditions are authoritative; phase
               summarizes them.
@@ -2928,6 +3012,98 @@ spec:
                   or spec.suspend stopped their worker.
                 format: int32
                 type: integer
+              foreignKeyStep:
+                description: |-
+                  foreignKeyStep reports the latest run of the foreign key step
+                  (spec.foreignKeys.mode Operator).
+                properties:
+                  completedAt:
+                    format: date-time
+                    type: string
+                  deferred:
+                    description: deferred is how many the run left to pgcopydb at
+                      endpos.
+                    format: int32
+                    type: integer
+                  failed:
+                    description: failed is how many stay NOT VALID or not created
+                      for another reason.
+                    format: int32
+                    type: integer
+                  jobName:
+                    type: string
+                  keys:
+                    description: |-
+                      keys is how many foreign keys of the source the run found with both
+                      tables on the target.
+                    format: int32
+                    type: integer
+                  message:
+                    type: string
+                  outcome:
+                    description: |-
+                      outcome is Completed when the run wrote its summary, whatever the
+                      summary says, and Failed when it wrote none.
+                    enum:
+                    - Running
+                    - Completed
+                    - Failed
+                    type: string
+                  problems:
+                    description: problems lists up to 10 keys that are violated or
+                      failed.
+                    items:
+                      description: ForeignKeyProblem is one foreign key that the step
+                        did not leave valid.
+                      properties:
+                        detail:
+                          description: |-
+                            detail is the PostgreSQL DETAIL or ERROR line, for example the key value
+                            of one violating row.
+                          type: string
+                        key:
+                          description: key is the schema-qualified table and the constraint
+                            name.
+                          type: string
+                        outcome:
+                          description: |-
+                            outcome is violated (rows of the target violate it), failed (another
+                            error or no lock), or deferred (left to pgcopydb at endpos).
+                          type: string
+                        relation:
+                          description: relation is the table or leaf partition of
+                            the unit that failed.
+                          type: string
+                      required:
+                      - key
+                      - outcome
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  retry:
+                    description: retry is the spec.foreignKeys.retry value that started
+                      this run.
+                    format: int32
+                    type: integer
+                  run:
+                    description: run counts the runs. Run n is the Job named after
+                      the Migration plus -fkeys-n.
+                    format: int32
+                    type: integer
+                  startedAt:
+                    format: date-time
+                    type: string
+                  validated:
+                    description: validated is how many of them are valid on the target.
+                    format: int32
+                    type: integer
+                  violated:
+                    description: |-
+                      violated is how many stay NOT VALID or not created because rows of the
+                      target violate them.
+                    format: int32
+                    type: integer
+                type: object
               foreignKeysUnvalidated:
                 description: |-
                   foreignKeysUnvalidated records the foreign keys an attempt left NOT VALID
@@ -4155,6 +4331,66 @@ spec:
                     || self.walWorkers <= 1) && (!has(self.unloggedTables) || size(self.unloggedTables)
                     == 0) && (!has(self.insertOnlyTables) || size(self.insertOnlyTables)
                     == 0))'
+              foreignKeys:
+                description: foreignKeys configures the foreign key step of a live
+                  migration.
+                properties:
+                  acceptNotValid:
+                    description: |-
+                      acceptNotValid lets the cutover start although the step left foreign
+                      keys NOT VALID or not created. Without it the cutover waits until a
+                      retry finds them all valid.
+                    type: boolean
+                  createWhileStreaming:
+                    description: |-
+                      createWhileStreaming lets the step create the foreign keys that pgcopydb
+                      keeps back until endpos when follow.walWorkers is above 1. pgcopydb
+                      then finds them validated and skips them. Set it only when the source
+                      truncates no referenced table until the cutover: a WAL worker replays
+                      such a TRUNCATE alone, and the key makes it fail.
+                    type: boolean
+                  jobs:
+                    description: |-
+                      jobs is how many tables (or leaf partitions) the step works on at the
+                      same time. Each holds one session on the target. Default 4.
+                    format: int32
+                    maximum: 64
+                    minimum: 1
+                    type: integer
+                  lockTimeout:
+                    description: |-
+                      lockTimeout is the lock_timeout of each statement, as a PostgreSQL
+                      interval. A statement that waits longer starts again after a pause, up
+                      to 30 times. Default 5s.
+                    pattern: ^[1-9][0-9]*(ms|s|min)$
+                    type: string
+                  mode:
+                    description: mode Operator runs the step. Pgcopydb (the default)
+                      runs none.
+                    enum:
+                    - Pgcopydb
+                    - Operator
+                    type: string
+                  nestedLoop:
+                    description: |-
+                      nestedLoop sets enable_hashjoin and enable_mergejoin off in the
+                      validating session. Auto (the default) does so when the referenced table
+                      is partitioned: the check then reads one partition per row instead of
+                      all of them.
+                    enum:
+                    - Auto
+                    - Always
+                    - Never
+                    type: string
+                  retry:
+                    description: |-
+                      retry starts the step again when it changes, for example after the
+                      rows that violate a key were repaired. The new run skips the keys that
+                      are valid already.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                type: object
               preflight:
                 description: preflight tunes optional preflight gates.
                 properties:
@@ -6405,6 +6641,30 @@ spec:
             - message: source and target cannot be added or removed
               rule: has(self.source) == has(oldSelf.source) && has(self.target) ==
                 has(oldSelf.target)
+            - message: 'foreignKeys.mode Operator requires follow.enabled: the step
+                runs while the migration streams'
+              rule: '!(has(self.foreignKeys) && has(self.foreignKeys.mode) && self.foreignKeys.mode
+                == ''Operator'') || (has(self.follow) && has(self.follow.enabled)
+                && self.follow.enabled)'
+            - message: 'foreignKeys.mode Operator cannot be combined with clone.failOnForeignKeyViolation:
+                pgcopydb then drops and creates every foreign key again at endpos'
+              rule: '!(has(self.foreignKeys) && has(self.foreignKeys.mode) && self.foreignKeys.mode
+                == ''Operator'' && has(self.clone) && has(self.clone.failOnForeignKeyViolation)
+                && self.clone.failOnForeignKeyViolation)'
+            - message: foreignKeys.createWhileStreaming requires foreignKeys.mode
+                Operator and follow.walWorkers above 1
+              rule: '!(has(self.foreignKeys) && has(self.foreignKeys.createWhileStreaming)
+                && self.foreignKeys.createWhileStreaming) || (has(self.foreignKeys.mode)
+                && self.foreignKeys.mode == ''Operator'' && has(self.follow) && has(self.follow.walWorkers)
+                && self.follow.walWorkers > 1)'
+            - message: 'foreignKeys.mode Operator needs keys to validate: with follow.walWorkers
+                above 1 set foreignKeys.createWhileStreaming, otherwise add foreignKeyValidation
+                to clone.skip'
+              rule: '!(has(self.foreignKeys) && has(self.foreignKeys.mode) && self.foreignKeys.mode
+                == ''Operator'') || (has(self.follow) && has(self.follow.walWorkers)
+                && self.follow.walWorkers > 1 ? (has(self.foreignKeys.createWhileStreaming)
+                && self.foreignKeys.createWhileStreaming) : (has(self.clone) && has(self.clone.skip)
+                && ''foreignKeyValidation'' in self.clone.skip))'
           status:
             description: status reports progress. Conditions are authoritative; phase
               summarizes them.
@@ -6483,6 +6743,98 @@ spec:
                   or spec.suspend stopped their worker.
                 format: int32
                 type: integer
+              foreignKeyStep:
+                description: |-
+                  foreignKeyStep reports the latest run of the foreign key step
+                  (spec.foreignKeys.mode Operator).
+                properties:
+                  completedAt:
+                    format: date-time
+                    type: string
+                  deferred:
+                    description: deferred is how many the run left to pgcopydb at
+                      endpos.
+                    format: int32
+                    type: integer
+                  failed:
+                    description: failed is how many stay NOT VALID or not created
+                      for another reason.
+                    format: int32
+                    type: integer
+                  jobName:
+                    type: string
+                  keys:
+                    description: |-
+                      keys is how many foreign keys of the source the run found with both
+                      tables on the target.
+                    format: int32
+                    type: integer
+                  message:
+                    type: string
+                  outcome:
+                    description: |-
+                      outcome is Completed when the run wrote its summary, whatever the
+                      summary says, and Failed when it wrote none.
+                    enum:
+                    - Running
+                    - Completed
+                    - Failed
+                    type: string
+                  problems:
+                    description: problems lists up to 10 keys that are violated or
+                      failed.
+                    items:
+                      description: ForeignKeyProblem is one foreign key that the step
+                        did not leave valid.
+                      properties:
+                        detail:
+                          description: |-
+                            detail is the PostgreSQL DETAIL or ERROR line, for example the key value
+                            of one violating row.
+                          type: string
+                        key:
+                          description: key is the schema-qualified table and the constraint
+                            name.
+                          type: string
+                        outcome:
+                          description: |-
+                            outcome is violated (rows of the target violate it), failed (another
+                            error or no lock), or deferred (left to pgcopydb at endpos).
+                          type: string
+                        relation:
+                          description: relation is the table or leaf partition of
+                            the unit that failed.
+                          type: string
+                      required:
+                      - key
+                      - outcome
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  retry:
+                    description: retry is the spec.foreignKeys.retry value that started
+                      this run.
+                    format: int32
+                    type: integer
+                  run:
+                    description: run counts the runs. Run n is the Job named after
+                      the Migration plus -fkeys-n.
+                    format: int32
+                    type: integer
+                  startedAt:
+                    format: date-time
+                    type: string
+                  validated:
+                    description: validated is how many of them are valid on the target.
+                    format: int32
+                    type: integer
+                  violated:
+                    description: |-
+                      violated is how many stay NOT VALID or not created because rows of the
+                      target violate them.
+                    format: int32
+                    type: integer
+                type: object
               foreignKeysUnvalidated:
                 description: |-
                   foreignKeysUnvalidated records the foreign keys an attempt left NOT VALID

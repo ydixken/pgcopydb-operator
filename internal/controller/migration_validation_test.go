@@ -310,6 +310,43 @@ var _ = Describe("Migration CRD validation", func() {
 		Entry("verification tableJobs below one", "cel-verify-jobs-negative", func(m *v1beta1.Migration) {
 			m.Spec.Verification = &v1beta1.VerificationOptions{TableJobs: -1}
 		}, "greater than or equal to 1"),
+		Entry("foreign key step with skip and one stream", "cel-fk-skip", func(m *v1beta1.Migration) {
+			m.Spec.Follow = &v1beta1.FollowOptions{Enabled: true}
+			m.Spec.Clone.Skip = []v1beta1.SkipOption{v1beta1.SkipForeignKeyValidation}
+			m.Spec.ForeignKeys = &v1beta1.ForeignKeyStepOptions{Mode: v1beta1.ForeignKeysOperator, Jobs: 16, LockTimeout: "2s"}
+		}, ""),
+		Entry("foreign key step creating keys beside WAL workers", "cel-fk-create", func(m *v1beta1.Migration) {
+			m.Spec.Follow = &v1beta1.FollowOptions{Enabled: true, WalWorkers: 4}
+			m.Spec.ForeignKeys = &v1beta1.ForeignKeyStepOptions{Mode: v1beta1.ForeignKeysOperator, CreateWhileStreaming: true}
+		}, ""),
+		Entry("foreign key step without follow", "cel-fk-nofollow", func(m *v1beta1.Migration) {
+			m.Spec.Clone.Skip = []v1beta1.SkipOption{v1beta1.SkipForeignKeyValidation}
+			m.Spec.ForeignKeys = &v1beta1.ForeignKeyStepOptions{Mode: v1beta1.ForeignKeysOperator}
+		}, "requires follow.enabled"),
+		Entry("foreign key step with nothing to validate", "cel-fk-noskip", func(m *v1beta1.Migration) {
+			m.Spec.Follow = &v1beta1.FollowOptions{Enabled: true}
+			m.Spec.ForeignKeys = &v1beta1.ForeignKeyStepOptions{Mode: v1beta1.ForeignKeysOperator}
+		}, "add foreignKeyValidation to clone.skip"),
+		Entry("foreign key step beside WAL workers without creating", "cel-fk-nocreate", func(m *v1beta1.Migration) {
+			m.Spec.Follow = &v1beta1.FollowOptions{Enabled: true, WalWorkers: 2}
+			m.Spec.ForeignKeys = &v1beta1.ForeignKeyStepOptions{Mode: v1beta1.ForeignKeysOperator}
+		}, "set foreignKeys.createWhileStreaming"),
+		Entry("createWhileStreaming with one stream", "cel-fk-create-one", func(m *v1beta1.Migration) {
+			m.Spec.Follow = &v1beta1.FollowOptions{Enabled: true}
+			m.Spec.Clone.Skip = []v1beta1.SkipOption{v1beta1.SkipForeignKeyValidation}
+			m.Spec.ForeignKeys = &v1beta1.ForeignKeyStepOptions{Mode: v1beta1.ForeignKeysOperator, CreateWhileStreaming: true}
+		}, "createWhileStreaming requires"),
+		Entry("foreign key step with failOnForeignKeyViolation", "cel-fk-failon", func(m *v1beta1.Migration) {
+			m.Spec.Follow = &v1beta1.FollowOptions{Enabled: true}
+			m.Spec.Clone.Skip = []v1beta1.SkipOption{v1beta1.SkipForeignKeyValidation}
+			m.Spec.Clone.FailOnForeignKeyViolation = true
+			m.Spec.ForeignKeys = &v1beta1.ForeignKeyStepOptions{Mode: v1beta1.ForeignKeysOperator}
+		}, "cannot be combined with clone.failOnForeignKeyViolation"),
+		Entry("foreign key step lockTimeout without unit", "cel-fk-lock", func(m *v1beta1.Migration) {
+			m.Spec.Follow = &v1beta1.FollowOptions{Enabled: true}
+			m.Spec.Clone.Skip = []v1beta1.SkipOption{v1beta1.SkipForeignKeyValidation}
+			m.Spec.ForeignKeys = &v1beta1.ForeignKeyStepOptions{Mode: v1beta1.ForeignKeysOperator, LockTimeout: "5"}
+		}, "should match"),
 	)
 
 	// The field exists to be raised before the cutover, once the copy shows how

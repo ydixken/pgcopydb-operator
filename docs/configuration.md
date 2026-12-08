@@ -72,6 +72,8 @@ Admission rejects the field beside [`clone.skip: [foreignKeyValidation]`](#forei
 
 ### Foreign keys without the validation scan
 
+The [foreign key step](operations/foreign-keys.md) runs this scan for these keys while a live migration streams, before the cutover.
+
 Post-data creates the foreign keys at the end of the clone.
 PostgreSQL then reads every row of each table that has a foreign key, to prove that the rows hold.
 On a large database this scan is the last hours of the migration, and it copies nothing.

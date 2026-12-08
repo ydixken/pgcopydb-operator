@@ -44,6 +44,9 @@ func validateNativeConfig(m *v1beta1.Migration, capabilities []native.Capability
 		return err
 	}
 	c := m.Spec.Clone
+	if foreignKeyStepRequested(m) {
+		return errors.New("native foreignKeys mode Operator is not qualified")
+	}
 	if c.TableJobs < 0 || c.SplitMaxParts < 0 || (c.SplitTablesLargerThan != nil && c.SplitTablesLargerThan.Sign() < 0) {
 		return errors.New("invalid native clone parallelism")
 	}

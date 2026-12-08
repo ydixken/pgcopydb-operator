@@ -101,6 +101,9 @@ func TestValidateNativeConfigRejectsUnqualifiedOptions(t *testing.T) {
 		{"compare table jobs", func(m *v1beta1.Migration) {
 			m.Spec.Verification = &v1beta1.VerificationOptions{Data: true, TableJobs: 16}
 		}},
+		{"foreign key step", func(m *v1beta1.Migration) {
+			m.Spec.ForeignKeys = &v1beta1.ForeignKeyStepOptions{Mode: v1beta1.ForeignKeysOperator}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := nativeMigration()
