@@ -349,6 +349,39 @@ var _ = Describe("Migration", func() {
 		Expect(targetOriginCount()).To(Equal("0"))
 	})
 
+	// Extension filters alone leave pgcopydb's work-dir catalog marked as
+	// unfiltered, and pgcopydb then refuses the compares in that directory.
+	It("verifies a clone whose filters exclude only an extension", func() {
+		requireCNPGFixtures()
+		db := fmt.Sprintf("e2e_extfilter_%d", time.Now().UnixNano())
+		name := "e2e-extension-filters"
+		DeferCleanup(func() {
+			deleteMigration(name)
+			for _, cluster := range []string{sourceCluster, targetCluster} {
+				psqlDB(cluster, postgresContainer, "DROP DATABASE IF EXISTS "+db+" WITH (FORCE)")
+			}
+		})
+		for _, cluster := range []string{sourceCluster, targetCluster} {
+			psqlDB(cluster, postgresContainer,
+				"CREATE DATABASE "+db+" OWNER "+sqlIdent(appRole(cluster))+" TEMPLATE template0")
+		}
+		psqlDB(sourceCluster, db, "CREATE EXTENSION pg_trgm; "+
+			"CREATE TABLE ext_rows (id int PRIMARY KEY, v text); "+
+			"INSERT INTO ext_rows SELECT g, md5(g::text) FROM generate_series(1, 1000) g; "+
+			"ALTER TABLE ext_rows OWNER TO "+sqlIdent(appRole(sourceCluster)))
+		m := newMigration(name, nsE2E, v1beta1.CloneOptions{
+			Filters: &v1beta1.Filters{ExcludeExtensions: []string{"pg_trgm"}},
+		})
+		m.Spec.Source.Database = db
+		m.Spec.Target.Database = db
+		m.Spec.Verification = &v1beta1.VerificationOptions{Schema: true, Data: true}
+		create(m)
+		done := waitCompleted(name, nsE2E)
+		expectConditionTrue(done, v1beta1.ConditionVerified)
+		Expect(psqlDB(targetCluster, db, "SELECT count(*) FROM ext_rows")).To(Equal("1000"))
+		Expect(psqlDB(targetCluster, db, "SELECT count(*) FROM pg_extension WHERE extname = 'pg_trgm'")).To(Equal("0"))
+	})
+
 	// Labelled flaky, not skipped: it fails about three runs in four at
 	// E2E_SCALE=0.1 (see issue 88), which is often enough to stop every
 	// automated release, and it still passes reliably enough by hand to be

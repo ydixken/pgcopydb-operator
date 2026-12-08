@@ -255,3 +255,60 @@ CREATE UNLOGGED TABLE partial_policy.cache (id int);
 	run(managedPublicationCleanup(m, true), true)
 	run(managedPublicationCleanup(m, true), true)
 }
+
+// TestCompareExtensionFiltersOnly: pgcopydb refuses compare data, compare schema
+// and list tables in a work dir whose catalog holds extension filters alone, so
+// every compare of such a Migration reads a scratch directory that list tables
+// fills without filters. Filters that also select relations keep the work dir.
+func TestCompareExtensionFiltersOnly(t *testing.T) {
+	scripts := func(m *v1beta1.Migration) map[string]string {
+		t.Helper()
+		out := map[string]string{}
+		verify, err := buildVerifyJob(m, testRunnerImage, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		out["drain verify"] = verify.Spec.Template.Spec.Containers[0].Args[1]
+		data, err := buildCompareJob(m, testRunnerImage, compareData)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out["data check"] = data.Spec.Template.Spec.Containers[0].Args[1]
+		schema, err := buildCompareJob(m, testRunnerImage, compareSchema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out["schema check"] = strings.Join(schema.Spec.Template.Spec.Containers[0].Args, " ")
+		out["rehearsal script"] = rehearsalScript(m)
+		return out
+	}
+
+	m := passwordMigration()
+	m.Spec.Clone.Filters = &v1beta1.Filters{ExcludeExtensions: []string{"pg_trgm"}}
+	got := scripts(m)
+	for _, name := range []string{"drain verify", "data check"} {
+		if !strings.Contains(got[name], "pgcopydb list tables --dir "+dataCompareDir+" >/dev/null\n") {
+			t.Errorf("%s must seed the scratch catalog without filters:\n%s", name, got[name])
+		}
+		if !strings.Contains(got[name], "compare data --dir "+dataCompareDir) {
+			t.Errorf("%s must compare in the scratch directory:\n%s", name, got[name])
+		}
+	}
+	if got["schema check"] != "compare schema --dir "+dataCompareDir {
+		t.Errorf("schema check argv = %q", got["schema check"])
+	}
+	if strings.Contains(got["rehearsal script"], "--filters") {
+		t.Errorf("rehearsal must list tables without the extension filters:\n%s", got["rehearsal script"])
+	}
+
+	m.Spec.Clone.Filters.ExcludeSchemas = []string{"reporting"}
+	got = scripts(m)
+	for name, script := range got {
+		if strings.Contains(script, dataCompareDir) {
+			t.Errorf("%s: filters that select relations keep the work dir:\n%s", name, script)
+		}
+	}
+	if !strings.Contains(got["rehearsal script"], "--filters") {
+		t.Errorf("rehearsal must keep --filters for relation filters:\n%s", got["rehearsal script"])
+	}
+}

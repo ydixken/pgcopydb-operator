@@ -180,7 +180,13 @@ func buildCompareJob(m *v1beta1.Migration, runnerImage, check string) (*batchv1.
 		script := "set -eu\n" + dataComparisonPrelude(m) + dataComparisonStrict(m) + "compare_data_strict\n"
 		return scriptJob(m, runnerImage, compareJobName(m, check), script, false)
 	}
-	job, err := jobSkeleton(m, runnerImage, compareJobName(m, check), pgcopydb.CompareSchemaArgs(m.Spec.Clone.AllDatabases), "", 1, false)
+	args := pgcopydb.CompareSchemaArgs(m.Spec.Clone.AllDatabases)
+	if extensionFiltersOnly(m.Spec.Clone.Filters) {
+		// The work-dir catalog refuses compare schema (see extensionFiltersOnly);
+		// an empty directory under /tmp lets it read both catalogs afresh.
+		args[slices.Index(args, pgcopydb.WorkDir)] = dataCompareDir
+	}
+	job, err := jobSkeleton(m, runnerImage, compareJobName(m, check), args, "", 1, false)
 	if err != nil {
 		return nil, err
 	}
