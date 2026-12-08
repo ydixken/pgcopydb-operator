@@ -95,9 +95,11 @@ const (
 // and an empty array needs both databases to have no data-bearing objects.
 // psql parses JSON because the runner image ships no jq or python.
 // The progress and clone-progress lines go last because the report can push
-// them out of the log window the operator reads.
-var compareDataStrict = `compare_data_strict() {
-  { rc=0; pgcopydb ` + strings.Join(pgcopydb.CompareDataArgs(), " ") + ` 2>&1 >` + compareReportPath + ` || rc=$?; echo "$rc" >` + compareStatusPath + `; } | tee ` + compareLogPath + ` >&2
+// them out of the log window the operator reads. tableJobs 0 keeps pgcopydb's
+// default; spec.verification.tableJobs reaches it through dataComparisonStrict.
+func compareDataStrictWith(tableJobs int32) string {
+	return `compare_data_strict() {
+  { rc=0; pgcopydb ` + strings.Join(pgcopydb.CompareDataArgs(tableJobs), " ") + ` 2>&1 >` + compareReportPath + ` || rc=$?; echo "$rc" >` + compareStatusPath + `; } | tee ` + compareLogPath + ` >&2
   rc=$(cat ` + compareStatusPath + `) || rc=
   cat ` + compareReportPath + ` || :
   verdict=1
@@ -132,6 +134,18 @@ var compareDataStrict = `compare_data_strict() {
   return "$verdict"
 }
 `
+}
+
+// compareDataStrict is the wrapper with pgcopydb's default --table-jobs.
+var compareDataStrict = compareDataStrictWith(0)
+
+// verificationTableJobs is spec.verification.tableJobs, 0 when unset.
+func verificationTableJobs(m *v1beta1.Migration) int32 {
+	if m.Spec.Verification == nil {
+		return 0
+	}
+	return m.Spec.Verification.TableJobs
+}
 
 // compareDataScript is the whole program of the data compare Job: the
 // wrapper's return status is the last command's, so it becomes the Job's.

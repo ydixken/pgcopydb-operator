@@ -2748,6 +2748,18 @@ spec:
                       constraints, and sequence values as pgcopydb models them. Not a full
                       DDL diff (no functions, triggers, ACLs, defaults).
                     type: boolean
+                  tableJobs:
+                    description: |-
+                      tableJobs is the number of tables pgcopydb compare data checks at the same
+                      time (--table-jobs), in the drain verify of the cutover, in the data check,
+                      and in the rehearsal. Unset keeps pgcopydb's default of four. Each job
+                      holds one checksum query on the source and one on the target, so the
+                      servers need a free core per job on each side. A change reaches the next
+                      compare Job that starts, not one that runs.
+                    format: int32
+                    maximum: 64
+                    minimum: 1
+                    type: integer
                 type: object
               workVolume:
                 description: workVolume configures the work-directory PVC.
@@ -6291,6 +6303,18 @@ spec:
                       constraints, and sequence values as pgcopydb models them. Not a full
                       DDL diff (no functions, triggers, ACLs, defaults).
                     type: boolean
+                  tableJobs:
+                    description: |-
+                      tableJobs is the number of tables pgcopydb compare data checks at the same
+                      time (--table-jobs), in the drain verify of the cutover, in the data check,
+                      and in the rehearsal. Unset keeps pgcopydb's default of four. Each job
+                      holds one checksum query on the source and one on the target, so the
+                      servers need a free core per job on each side. A change reaches the next
+                      compare Job that starts, not one that runs.
+                    format: int32
+                    maximum: 64
+                    minimum: 1
+                    type: integer
                 type: object
               workVolume:
                 description: workVolume configures the work-directory PVC.

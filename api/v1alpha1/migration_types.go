@@ -615,6 +615,17 @@ type VerificationOptions struct {
 	// tables are expected while the target still applies changes.
 	// +optional
 	Rehearsal bool `json:"rehearsal,omitempty"`
+
+	// tableJobs is the number of tables pgcopydb compare data checks at the same
+	// time (--table-jobs), in the drain verify of the cutover, in the data check,
+	// and in the rehearsal. Unset keeps pgcopydb's default of four. Each job
+	// holds one checksum query on the source and one on the target, so the
+	// servers need a free core per job on each side. A change reaches the next
+	// compare Job that starts, not one that runs.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=64
+	// +optional
+	TableJobs int32 `json:"tableJobs,omitempty"`
 }
 
 // VerificationResult is one compare check's outcome.

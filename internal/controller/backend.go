@@ -81,6 +81,9 @@ func validateNativeConfig(m *v1beta1.Migration, capabilities []native.Capability
 		if v.Rehearsal {
 			return errors.New("native verification rehearsal is not qualified")
 		}
+		if v.TableJobs != 0 {
+			return errors.New("native verification tableJobs is not qualified")
+		}
 		if v.Schema || v.Data {
 			required = append(required, native.CapVerify)
 		}
