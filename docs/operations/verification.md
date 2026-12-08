@@ -61,6 +61,15 @@ A failed catalog query or a nonempty database keeps the empty report invalid.
 This exception does not apply to empty filtered selections in nonempty databases.
 Keep source and target writes stopped while the compare runs.
 
+### Extension filters
+
+`spec.clone.filters` can contain only `includeOnlyExtensions` or `excludeExtensions`, for example to skip an extension that the target does not have.
+pgcopydb then records the work directory as unfiltered, and it refuses `compare data`, `compare schema` and `list tables` in that directory.
+Extension filters do not change which tables the clone copies.
+Thus the operator runs every compare of such a Migration in an empty directory below `/tmp`, and `pgcopydb list tables` reads the source catalog there without filters.
+This applies to the drain verify, the schema compare, the data compare, and the rehearsal.
+Filters that also select schemas or tables keep the work directory, because pgcopydb accepts the compares there.
+
 ## Table jobs
 
 `pgcopydb compare data` compares several tables at the same time.
@@ -113,6 +122,7 @@ An Automatic cutover starts as soon as the stream catches up, and the cutover ca
 When the phase is `Streaming` or `CutoverPending`, the operator starts the Job `<name>-rehearsal-<n>`, where `n` counts the runs.
 The Job runs beside the worker and does not mount the work volume, which the worker holds.
 In a scratch directory, `pgcopydb list tables` reads the current source catalog with the `spec.clone.filters` of the Migration.
+When the filters select only extensions, `pgcopydb list tables` runs without them (see [Extension filters](#extension-filters)).
 Then, in the same scratch directory, `pgcopydb compare data` compares the tables that `pgcopydb list tables` lists.
 The compare scans every selected table on both databases, as the drain verify does.
 
