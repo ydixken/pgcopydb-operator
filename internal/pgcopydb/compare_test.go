@@ -32,7 +32,8 @@ func TestCompareArgs(t *testing.T) {
 	}{
 		{"schema", CompareSchemaArgs(false), "compare schema --dir /work/pgcopydb"},
 		{"all databases schema", CompareSchemaArgs(true), "compare schema --dir /work/pgcopydb --all-databases"},
-		{"data", CompareDataArgs(), "compare data --dir /work/pgcopydb --json"},
+		{"data", CompareDataArgs(0), "compare data --dir /work/pgcopydb --json"},
+		{"data with table jobs", CompareDataArgs(16), "compare data --dir /work/pgcopydb --json --table-jobs 16"},
 	} {
 		if got := strings.Join(tc.got, " "); got != tc.want {
 			t.Errorf("compare %s argv = %q, want %q", tc.name, got, tc.want)

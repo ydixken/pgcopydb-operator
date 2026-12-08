@@ -87,6 +87,10 @@ The wrapper prints the report it evaluates, so the Job log keeps the per-table d
 Both take `--dir` on a scratch emptyDir, because the live worker holds the work PVC.
 The Job succeeds whenever `compare data` wrote a report, so a table that differs does not fail it.
 
+`spec.verification.tableJobs` renders to `--table-jobs` on every `compare data` run: in the cutover, after completion, and in the rehearsal.
+Without it, pgcopydb uses its default of 4.
+See [Table jobs](../operations/verification.md#table-jobs).
+
 ## PostgreSQL feature coverage
 
 Every release candidate migrates a catalog of PostgreSQL features and holds the target to the source.

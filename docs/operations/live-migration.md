@@ -302,6 +302,7 @@ Approval does not stop source writes or freeze the stream while catch-up is pend
     With one WAL stream, nearly every cutover takes the compare path, and the exact-LSN pass is the exception.
     Size the write-downtime window for `compare data` over the selected storage tables.
     A [rehearsal](verification.md#rehearsal) measures the duration of that compare while the migration still streams.
+    [`spec.verification.tableJobs`](verification.md#table-jobs) sets how many tables that compare reads at the same time.
 
     With `spec.follow.walWorkers` above 1, each WAL worker has its own replication origin, and the fast path needs all of them exactly on the cutover LSN.
     Each worker moves its origin to the cutover LSN when it finishes, also when its tables got no changes.

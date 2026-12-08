@@ -61,6 +61,42 @@ A failed catalog query or a nonempty database keeps the empty report invalid.
 This exception does not apply to empty filtered selections in nonempty databases.
 Keep source and target writes stopped while the compare runs.
 
+### Extension filters
+
+`spec.clone.filters` can contain only `includeOnlyExtensions` or `excludeExtensions`, for example to skip an extension that the target does not have.
+pgcopydb then records the work directory as unfiltered, and it refuses `compare data`, `compare schema` and `list tables` in that directory.
+Extension filters do not change which tables the clone copies.
+Thus the operator runs every compare of such a Migration in an empty directory below `/tmp`, and `pgcopydb list tables` reads the source catalog there without filters.
+This applies to the drain verify, the schema compare, the data compare, and the rehearsal.
+Filters that also select schemas or tables keep the work directory, because pgcopydb accepts the compares there.
+
+## Table jobs
+
+`pgcopydb compare data` compares several tables at the same time.
+`spec.verification.tableJobs` sets how many (`--table-jobs`).
+When you do not set it, pgcopydb uses 4.
+The value applies to every data compare: the drain verify of the cutover, the data compare after completion, and the [rehearsal](#rehearsal).
+
+```yaml
+spec:
+  verification:
+    tableJobs: 16   # compares 16 tables at the same time
+```
+
+Each table job runs one checksum query on the source and one on the target.
+The query hashes each row as text, so it uses the CPU of the database servers, not the CPU of the pod.
+Thus give each job one free core on the source and one free core on the target.
+The duration of a compare is approximately the sum of the table durations divided by `tableJobs`.
+One job compares one table or one partition from start to end.
+Thus the largest table sets the shortest possible duration, and more jobs cannot make the compare shorter than that table.
+In one measured compare of several terabytes, 16 table jobs finished in 76 minutes.
+At the same rate for each job, the default of 4 jobs would take approximately four times as long.
+
+You can change `tableJobs` while the Migration runs.
+The next compare Job that starts uses the new value.
+A compare Job that already runs keeps its value.
+Thus you can let the copy run with its own settings and raise `tableJobs` before the cutover, for example after a rehearsal shows the duration.
+
 ## Rehearsal
 
 On a live migration, the drain verify runs `pgcopydb compare data` inside the write-downtime window ([runbook](live-migration.md#manual-cutover-runbook)).
@@ -86,6 +122,7 @@ An Automatic cutover starts as soon as the stream catches up, and the cutover ca
 When the phase is `Streaming` or `CutoverPending`, the operator starts the Job `<name>-rehearsal-<n>`, where `n` counts the runs.
 The Job runs beside the worker and does not mount the work volume, which the worker holds.
 In a scratch directory, `pgcopydb list tables` reads the current source catalog with the `spec.clone.filters` of the Migration.
+When the filters select only extensions, `pgcopydb list tables` runs without them (see [Extension filters](#extension-filters)).
 Then, in the same scratch directory, `pgcopydb compare data` compares the tables that `pgcopydb list tables` lists.
 The compare scans every selected table on both databases, as the drain verify does.
 

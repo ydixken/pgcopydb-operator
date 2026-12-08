@@ -314,8 +314,32 @@ UNLOGGED_CLEANUP
 `
 }
 
+// extensionFiltersOnly reports filters that select extensions and nothing else.
+// pgcopydb stores them in the work-dir catalog as no filtering at all, and then
+// refuses compare data, compare schema and list tables there, which take no
+// --filters ("have been setup for a different filtering"). Extension filters
+// leave the table selection as it is, so the compares read a scratch directory
+// that list tables fills without filters.
+func extensionFiltersOnly(f *v1beta1.Filters) bool {
+	if f.IsEmpty() {
+		return false
+	}
+	rest := *f
+	rest.IncludeOnlyExtensions, rest.ExcludeExtensions = nil, nil
+	return rest.IsEmpty()
+}
+
+// compareInScratch reports whether the data compare reads dataCompareDir rather
+// than the work dir.
+func compareInScratch(m *v1beta1.Migration) bool {
+	return hasPartialTables(m) || extensionFiltersOnly(m.Spec.Clone.Filters)
+}
+
 func dataComparisonPrelude(m *v1beta1.Migration) string {
 	if !hasPartialTables(m) {
+		if extensionFiltersOnly(m.Spec.Clone.Filters) {
+			return "pgcopydb list tables --dir " + dataCompareDir + " >/dev/null\n"
+		}
 		return ""
 	}
 	return `echo "Partial-table policy: content verification excludes the explicitly acknowledged tables"
@@ -324,10 +348,11 @@ pgcopydb list tables --dir ` + dataCompareDir + ` --filters ` + dataFiltersPath 
 }
 
 func dataComparisonStrict(m *v1beta1.Migration) string {
-	if !hasPartialTables(m) {
-		return compareDataStrict
+	wrapper := compareDataStrictWith(verificationTableJobs(m))
+	if !compareInScratch(m) {
+		return wrapper
 	}
-	return strings.ReplaceAll(compareDataStrict, pgcopydb.WorkDir, dataCompareDir)
+	return strings.ReplaceAll(wrapper, pgcopydb.WorkDir, dataCompareDir)
 }
 
 func unloggedPolicyMessage(m *v1beta1.Migration) string {
